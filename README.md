@@ -246,6 +246,7 @@ typ = "limity"
 # waznosc = "2h"        # najdłuższy termin ważności sygnału
 # rozbieznosc = 3       # pp; większa różnica między kolektorami = sprzeczność
 # margines = 1.25       # mnożnik ostrożności tempa zużycia
+# min_czas_uzyteczny = "2h"   # tylko przy oknach ciszy: najmniej czasu poza nimi do resetu
 
 [[czujka.zrodlo.kolektor]]
 nazwa = "host-a"
@@ -448,6 +449,71 @@ jednym tygodniu pominięte – to nie błąd; powtórzona jesienią godzina licz
 obu wystąpieniach. Gdy końca ciszy nie da się wyznaczyć, demon sprawdza ją co
 kwadrans i odnotowuje to w dzienniku.
 
+### Okna ciszy (`okno_ciszy`)
+
+Cotygodniowe okna, w których czujki nikogo nie budzą (np. stały dzień wolny od
+zachodu słońca w piątek do sobotniego wieczora). Lista na poziomie pliku
+obowiązuje wszystkie czujki; czujka może mieć własną listę, która zastępuje
+listę pliku (`okno_ciszy = []` wyłącza okna dla tej czujki).
+
+```toml
+[[okno_ciszy]]                       # dla wszystkich czujek z pliku
+strefa = "Europe/Berlin"             # strefa IANA
+szerokosc = 50.0                     # współrzędne: tylko przy granicy `zachod`
+dlugosc = 10.0
+od = { dzien = "pt", zachod = -20 }  # 20 min przed zachodem w piątek
+do = { dzien = "sb", zachod = 60 }   # godzinę po zachodzie w sobotę
+
+[[okno_ciszy]]
+strefa = "Europe/Berlin"
+od = { dzien = "nd", godzina = "23:00" }   # przez północ…
+do = { dzien = "pn", godzina = "06:00" }   # …i przez granicę tygodnia
+
+[[czujka]]
+nazwa = "poczta-nocna"
+okno_ciszy = []                      # ta czujka budzi także w oknach pliku
+# … (reszta czujki jak zwykle, `okno_ciszy` przed `[czujka.zrodlo]`)
+```
+
+- Granica okna to dzień tygodnia (`pn wt sr cz pt sb nd`, także z polskimi
+  znakami) i albo stała godzina w strefie (`godzina = "HH:MM"`), albo zachód
+  słońca ± minuty (`zachod`, liczba całkowita, najwyżej ±720). Zachód liczy się
+  lokalnie ze współrzędnych, bez sieci (dokładność kilku minut). Koniec okna to
+  najbliższy dzień `do` po początku, więc okno może przechodzić przez północ i
+  przez niedzielę. Zachodzące na siebie okna łączą się w jedno.
+- `sprawdz` odrzuca złe dni i godziny, brak współrzędnych przy `zachod`, okna
+  zakrywające cały tydzień i okna, których długość zależałaby od pory roku tak,
+  że koniec byłby niejednoznaczny. Miejsce, gdzie w któryś dzień słońce nie
+  zachodzi, to błąd tej czujki; gdyby mimo to zachodu zabrakło w chwili
+  obliczeń, granica przypada na północ (okno obejmuje cały ten dzień). Gdy okien
+  nie da się obliczyć, demon zapisuje błąd w dzienniku i zachowuje się jak w
+  ciszy – nie budzi. Błąd okien pliku dotyczy tylko czujek bez własnej listy.
+- W oknie demon nie wysyła żadnych wybudzeń; okno sprawdza się jeszcze raz tuż
+  przed wysyłką (po ponownej ocenie).
+- Źródła `poczta`, `zulip` i `plik` w oknie **zbierają** zdarzenia normalnie, a
+  wybudzenia czekają w kolejce do końca okna. Po oknie wybudzenia zebrane w
+  oknie wychodzą jako jedno łączne wybudzenie („wybudzenia zebrane w oknie ciszy
+  (N), po kolei:”), do 24 000 znaków; reszta w kolejnych. Te wybudzenia nie mają
+  terminu ważności, więc cisza niczego nie unieważnia.
+- Źródło `limity` w oknie nie tworzy sygnałów (historia zbiera się dalej).
+  Sygnał, który czekał w kolejce, po oknie przechodzi zwykłą ponowną ocenę przed
+  wysyłką; ma swój zwykły termin ważności (`waznosc`) – gdy minie w ciszy,
+  wybudzenie jest porzucane, a nowy sygnał powstaje zwykłą drogą.
+- Prognoza `limity` przy oknach ciszy: tempo zużycia i prognoza przy resecie
+  liczą się tylko za czas poza oknami (historia obejmująca ciszę nie zaniża
+  tempa, a cisza przed resetem nie zawyża prognozy). Czas użyteczny to czas do
+  resetu minus cisza; sygnał powstaje tylko, gdy wynosi co najmniej
+  `min_czas_uzyteczny` (domyślnie `"2h"`) i jest realna nadwyżka. Treść sygnału
+  podaje czas użyteczny i początek najbliższej ciszy przed resetem (twardy stop:
+  nie zaczynać pracy, która nie skończy się przed nią).
+- Bez okien wszystko działa i brzmi dokładnie jak wcześniej. Starsza
+  `[czujka.cisza]` (godziny aktywności i szabat) działa niezależnie: w niej
+  czujka w ogóle nie sprawdza źródła.
+- `status` pokazuje okna, czy cisza trwa i do kiedy oraz kiedy następna;
+  `czujka-botow test <plik> --cisza-na 2027-03-26` pokazuje granice okien od
+  podanej daty (`RRRR-MM-DD` albo `RRRR-MM-DDTHH:MM`, w strefie pierwszego okna)
+  przez 8 dni, niczego nie wysyłając.
+
 ## Polecenia
 
 - `czujka-botow sprawdz <czujki.toml> [--bez-t3]` – składnia, plan przebiegów i
@@ -459,6 +525,10 @@ kwadrans i odnotowuje to w dzienniku.
   ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, pasujące linie
   pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi, nie zmienia
   stanu i nie patrzy na okno ciszy.
+- `czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka
+  NAZWA]`
+  – granice okien ciszy (`okno_ciszy`) przez 8 dni od podanej daty, bez
+  sprawdzania źródeł i bez wysyłki.
 - `czujka-botow status` – puls demona, błędy plików i katalogu, konto i wątek
   każdej czujki, plan i okno ciszy (czy czujka jest w ciszy i do kiedy), stan
   czujek i kolejka wybudzeń (próby, następna próba, błąd). Dla źródła `limity`
