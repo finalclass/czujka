@@ -161,10 +161,13 @@ export class StateStore {
     if (missing === 2) return emptyState();
     if (!repair) throw new Error(problems.join("; "));
     // Znacznik przed odłożeniem plików: przerwa w tym miejscu nie gubi nadrabiania.
-    if (await this.recovery() === undefined) {
-      const since = new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString();
+    // Data uzyskana po błędzie odczytu znacznika (`unsaved`) nie jest trwała.
+    const known = await this.recovery();
+    if (known === undefined || this.unsaved) {
+      const since = known ??
+        new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString();
       try {
-        await this.writeRecovery(since);
+        await this.secureRecovery(since);
       } catch (error) {
         // Złe pliki zostają na miejscu: następny start znów wykryje utratę.
         this.unsaved = since;
@@ -205,7 +208,8 @@ export class StateStore {
   /**
    * Trwające odzyskiwanie po utracie stanu: od kiedy czujki mają nadrabiać (ISO).
    * Nieczytelny znacznik (zły JSON, brak praw, błąd we/wy) = odzyskiwanie od
-   * {@link LOST_DAYS} dni wstecz (w razie wątpliwości nadrabiamy).
+   * {@link LOST_DAYS} dni wstecz (w razie wątpliwości nadrabiamy); taka data nie
+   * jest trwała, więc {@link save} najpierw zapisze znacznik.
    */
   async recovery(): Promise<string | undefined> {
     let text = "";
@@ -226,7 +230,26 @@ export class StateStore {
     this.log(
       `czujka: nieczytelny ${this.recoveryPath}; nadrabianie ${LOST_DAYS} dni`,
     );
-    return new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString();
+    this.unsaved ??= new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString();
+    return this.unsaved;
+  }
+
+  /**
+   * Zapewnia trwały znacznik: czytelny, poprawny znacznik zostaje (jego data
+   * jest wcześniejsza), w przeciwnym razie zapis `since`.
+   */
+  private async secureRecovery(since: string): Promise<void> {
+    try {
+      const old = JSON.parse(await Deno.readTextFile(this.recoveryPath))?.since;
+      if (typeof old === "string" && Number.isFinite(Date.parse(old))) {
+        this.unsaved = undefined;
+        return;
+      }
+    } catch {
+      // brak albo nieczytelny: zapis niżej
+    }
+    await this.writeRecovery(since);
+    this.unsaved = undefined;
   }
 
   /** Koniec odzyskiwania: każda czujka nadrobiła, a jej stan jest trwale zapisany. */
@@ -274,10 +297,7 @@ export class StateStore {
           }); nie zapisano`,
         );
       }
-      if (this.unsaved) {
-        await this.writeRecovery(this.unsaved);
-        this.unsaved = undefined;
-      }
+      if (this.unsaved) await this.secureRecovery(this.unsaved);
       await Deno.mkdir(this.dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.path}.tmp`;
       await Deno.writeTextFile(tmp, text, { mode: 0o600 });

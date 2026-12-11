@@ -229,3 +229,42 @@ Deno.test("stan: znacznika nie da się zapisać – nadrabianie w pamięci, złe
   );
   assertEquals((await store.load()).dirError, "x");
 });
+
+Deno.test("stan: data nadrabiania po błędzie odczytu znacznika nie jest trwała – znacznik zapisany przed stanem", async () => {
+  const dir = await Deno.makeTempDir();
+  const locked = `${dir}/zamkniety`;
+  await Deno.mkdir(locked);
+  class Locked extends StateStore {
+    override get recoveryPath(): string {
+      return `${locked}/odzyskiwanie.json`;
+    }
+  }
+  // Odczyt nieistniejącego znacznika kończy się PermissionDenied.
+  await Deno.chmod(locked, 0o600);
+  try {
+    const store = new Locked(dir, () => {});
+    const since = await store.recovery();
+    assert(since);
+    await Deno.chmod(locked, 0o700); // dostęp wraca
+    await store.save(marked("po"));
+    assertEquals(
+      await new Locked(dir, () => {}).recovery(),
+      since,
+      "znacznik trwały przed zapisem stanu",
+    );
+    // Oba pliki złe, znacznika nie da się ani odczytać, ani zapisać: pliki zostają.
+    await Deno.writeTextFile(store.path, "{zły");
+    await Deno.writeTextFile(store.previous, "{zły");
+    await Deno.remove(`${locked}/odzyskiwanie.json`);
+    await Deno.chmod(locked, 0o600);
+    const again = new Locked(dir, () => {});
+    assertEquals(await again.load(), emptyState());
+    assertEquals(
+      await Deno.readTextFile(again.path),
+      "{zły",
+      "plik na miejscu",
+    );
+  } finally {
+    await Deno.chmod(locked, 0o700);
+  }
+});
