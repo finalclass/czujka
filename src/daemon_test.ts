@@ -1728,7 +1728,9 @@ Deno.test("demon: błąd źródła w trakcie serii porcji nie gubi zaległego te
   env.clock.now = iso("2026-12-10T09:00:00Z");
   await d.tick();
   assertEquals(env.woken.length, 1);
-  // Druga porcja: plik chwilowo nieczytelny, ponowienia aż do 09:20.
+  // Druga porcja: plik chwilowo nieczytelny (i zmieniony, więc migawka
+  // pierwszej porcji nie wystarczy), ponowienia aż do 09:20.
+  await Deno.utime(path, new Date(), new Date(Date.now() + 5_000));
   await Deno.chmod(path, 0o000);
   later(env, 10_000);
   await d.tick();
