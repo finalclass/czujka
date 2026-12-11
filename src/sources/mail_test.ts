@@ -416,3 +416,21 @@ Deno.test("poczta: punkt ustalony w odrzuconym przebiegu (base) – ponowienie n
   assertEquals(cursorOf(again).notes, undefined, "notatka zgłoszona raz");
   assertEquals(again.base, undefined, "zwykły przebieg nie ustala punktu");
 });
+
+Deno.test("poczta: pusty SEARCH SINCE – base z granicą i uwagą, ponowienie od tej granicy", async () => {
+  const server = new FakeImap();
+  server.add(4, mail({}));
+  server.since = [];
+  const { src } = source(server);
+  const first = await src.poll({ since: "2026-12-03T12:00:00Z" }, 50);
+  const base = first.base as MailCursor;
+  assert(base, "punkt nadrabiania przetrwa odrzucenie");
+  assertEquals(base.uid, 4);
+  assertEquals(base.catchUp, undefined);
+  assertStringIncludes(base.notes!.join(), "Ciągłość przerwana");
+  // Wynik odrzucony, w oknie przychodzi mail: ponowienie od granicy, z uwagą.
+  server.add(5, mail({ subject: "W oknie" }));
+  const again = await src.poll(base, 50);
+  assertEquals(again.items.map((i) => i.fields.temat), ["W oknie"]);
+  assertStringIncludes(again.notes.join(), "Ciągłość przerwana");
+});

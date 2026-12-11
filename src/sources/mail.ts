@@ -154,6 +154,7 @@ export class MailSource implements Source {
       let seen = saved?.seen ?? [];
       // Nadrabianie: tylko do granicy i tylko wobec maili sprzed przerwy.
       let catchUp = same ? saved.catchUp : undefined;
+      let restarted = false;
       const first = this.config.start_uid;
       const firstMatches = first !== undefined &&
         (this.config.start_uidvalidity === undefined ||
@@ -199,6 +200,7 @@ export class MailSource implements Source {
         catchUp = boundary > start
           ? { until: boundary, seen: [...seen] }
           : undefined;
+        restarted = true;
       } else if (firstMatches) {
         start = first;
       }
@@ -224,14 +226,15 @@ export class MailSource implements Source {
       }
       // Nowy początek nadrabiania (granica i zamrożone `seen`) przetrwa odrzucenie
       // wyniku; zwykły przebieg i `start_uid` z pliku nie potrzebują tego.
-      const base: MailCursor | undefined = !same && catchUp
+      // Także przy pustym SEARCH SINCE (granica = punkt, bez catchUp).
+      const base: MailCursor | undefined = restarted
         ? {
           mailbox,
           uidvalidity: validity,
           uid: start,
           checked: saved?.checked ?? at,
           seen,
-          catchUp,
+          ...(catchUp ? { catchUp } : {}),
           ...pending,
           unconfirmed: true,
         }
