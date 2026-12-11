@@ -1214,6 +1214,56 @@ Deno.test("limity (L1-12): udany odczyt starego pomiaru to PROBLEM, wiek pomiaru
   assertStringIncludes(text, "kolektor uslugi (usage): zdrowy; odczyt udany");
 });
 
+Deno.test("limity (L1-12, runda 2): świeża odpowiedź z samymi nieświeżymi danymi to nie „zdrowy”", async () => {
+  const w = world();
+  const src = source(w);
+  await run(w, src, 0, 0, (h) => linear(w, h));
+  assertStringIncludes(
+    await report(src),
+    "kolektor uslugi (usage): zdrowy; odczyt udany",
+  );
+  // Pięć minut później usługa odpowiada, ale wszystkie mierniki są `stale`;
+  // poprzedni wiarygodny pomiar jest wciąż w oknie świeżości.
+  w.usageStale = true;
+  await run(w, src, 5 / 60, 5 / 60, (h) => linear(w, h));
+  const text = await report(src);
+  assertStringIncludes(
+    text,
+    "kolektor uslugi (usage): PROBLEM (odpowiada, dane nieświeże); odczyt udany",
+  );
+  assert(!text.includes("kolektor uslugi (usage): zdrowy"));
+});
+
+Deno.test("limity (L2-1): świeżość liczona zegarem po odczycie kolektorów", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir, config: USAGE_ONLY });
+  // Usługa odpowiada pomiarem z chwili zapytania, ale odpowiedź idzie 25 min
+  // (świeżość 20 min): pomiar jest już nieświeży i nie trafia do historii.
+  w.respond = () => {
+    const body = {
+      version: 1,
+      meters: [{
+        id: "alfa",
+        stale: false,
+        error: null,
+        updatedAt: new Date(w.now).toISOString(),
+        windows: [{
+          label: "weekly",
+          usedPercent: 20,
+          resetsAt: new Date(T0 + 3 * 24 * HOUR).toISOString(),
+        }],
+      }],
+    };
+    w.now += 25 * MIN;
+    return Response.json(body);
+  };
+  await src.poll(null);
+  const saved = await savedHistory(dir);
+  assertEquals(saved.windows.tydzien.current, undefined);
+  assertEquals(saved.collectors.uslugi.lastTry, T0 + 25 * MIN);
+});
+
 Deno.test("limity: wspólne konto na dwóch maszynach – jedno okno, sprzeczne pomiary blokują", async () => {
   const w = world();
   const src = source(w);
@@ -1613,7 +1663,10 @@ Deno.test("limity (U-1): nieaktualny miernik z błędem i minionym resetem – L
   assertStringIncludes(text, "źródło nie ma danych logowania do dostawcy");
   assertStringIncludes(text, "tydzien [budzet, limit nieznany]");
   assertStringIncludes(text, "krotkie [ograniczenie, limit nieznany]");
-  assertStringIncludes(text, "kolektor uslugi (usage): PROBLEM; odczyt udany");
+  assertStringIncludes(
+    text,
+    "kolektor uslugi (usage): PROBLEM (odpowiada, dane nieświeże); odczyt udany",
+  );
   assertStringIncludes(text, "najnowszy wiarygodny pomiar — (brak)");
   assertStringIncludes(text, "pomiar 1440 min temu");
   let saved = await savedHistory(dir);

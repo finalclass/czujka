@@ -362,15 +362,20 @@ export class LimitsSource implements Source {
     }
   }
 
-  /** Zbiera odczyty i dopisuje próbki do `history` (w miejscu). */
+  /**
+   * Zbiera odczyty i dopisuje próbki do `history` (w miejscu). Zwraca też
+   * chwilę po zebraniu odczytów: od niej liczy się świeżość i ocena (odczyt
+   * kolektorów może trwać).
+   */
   private async gather(
     history: History,
-    now: number,
-  ): Promise<Map<string, Reading[]>> {
+  ): Promise<{ readings: Map<string, Reading[]>; now: number }> {
+    const start = this.now();
     const results = await Promise.all(
-      this.config.collectors.map((c) => this.collect(c, now)),
+      this.config.collectors.map((c) => this.collect(c, start)),
     );
     await this.sameSources(results);
+    const now = Math.max(start, this.now());
     const readings = new Map<string, Reading[]>();
     for (const r of results) {
       const prev = history.collectors[r.name];
@@ -387,6 +392,7 @@ export class LimitsSource implements Source {
           : {}),
         discovered: r.discovered.slice(0, 40),
         readings: r.readings.length,
+        reliable: reliable.length,
         ...(newest !== undefined ? { newest } : {}),
       };
       for (const reading of r.readings) {
@@ -418,7 +424,7 @@ export class LimitsSource implements Source {
       }
       addSample(wh, m.measure.at, m.measure.used, m.measure.reset);
     }
-    return readings;
+    return { readings, now };
   }
 
   private assess(
@@ -505,9 +511,8 @@ export class LimitsSource implements Source {
   }
 
   async poll(cursor: unknown): Promise<PollResult> {
-    const now = this.now();
     const history = await this.load();
-    const readings = await this.gather(history, now);
+    const { readings, now } = await this.gather(history);
     const { windows, pools, found } = this.assess(history, readings, now);
     const prev = asCursor(cursor);
     const next: Cursor = { signals: {} };
@@ -555,9 +560,8 @@ export class LimitsSource implements Source {
   async revalidate(text: string): Promise<string | null> {
     const check = parseCheck(text);
     if (!check) return "nieczytelne dane sygnału";
-    const now = this.now();
     const history = structuredClone(await this.load());
-    const readings = await this.gather(history, now);
+    const { readings, now } = await this.gather(history);
     const { windows, found } = this.assess(history, readings, now);
     const w = windows.get(check.window);
     if (!w || w.window.identity !== check.identity) {
@@ -589,9 +593,8 @@ export class LimitsSource implements Source {
    * bez zapisu i bez deduplikacji. Zwraca okazje, które dałyby sygnał teraz.
    */
   async dryRun(): Promise<{ items: Item[]; lines: string[] }> {
-    const now = this.now();
     const history = structuredClone(await this.load());
-    const readings = await this.gather(history, now);
+    const { readings, now } = await this.gather(history);
     const { windows, pools, found } = this.assess(history, readings, now);
     return {
       items: found.map((o) => this.item(o, now)),
@@ -659,9 +662,18 @@ export class LimitsSource implements Source {
       }
       const read = !h.error && h.lastOk !== undefined && h.lastOk === h.lastTry;
       const measured = h.newest !== undefined && now - h.newest <= fresh;
+      // Udana odpowiedź bez ani jednego świeżego odczytu to nie zdrowie, nawet
+      // gdy wcześniejszy pomiar jest jeszcze w oknie świeżości.
+      const stale = read && h.reliable === 0;
       lines.push(
         `kolektor ${c.name} (${c.type}): ${
-          read && measured ? "zdrowy" : "PROBLEM"
+          stale
+            ? `PROBLEM (odpowiada, ${
+              h.readings ? "dane nieświeże" : "brak odczytów okien"
+            })`
+            : read && measured
+            ? "zdrowy"
+            : "PROBLEM"
         }; odczyt ${read ? "udany" : "nieudany"} (ostatnia próba ${
           iso(h.lastTry)
         }, ostatni sukces ${

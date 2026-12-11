@@ -44,6 +44,11 @@ export interface CollectorHealth {
   readings: number;
   /** Czas najnowszego wiarygodnego (nie nieaktualnego) pomiaru z tego kolektora. */
   newest?: number;
+  /**
+   * Ile z odczytów ostatniego przebiegu było wiarygodnych (świeżych). Brak
+   * pola – stan sprzed tej zmiany.
+   */
+  reliable?: number;
 }
 
 export interface History {
@@ -111,7 +116,8 @@ export function validateHistory(value: unknown): History {
   for (const c of Object.values(value.collectors)) {
     if (
       !isObject(c) || !finite(c.lastTry) || !Array.isArray(c.discovered) ||
-      !finite(c.readings) || (c.newest !== undefined && !finite(c.newest))
+      !finite(c.readings) || (c.newest !== undefined && !finite(c.newest)) ||
+      (c.reliable !== undefined && !finite(c.reliable))
     ) throw new Error("uszkodzony stan kolektora");
   }
   if (!isObject(value.assessments)) value.assessments = {};

@@ -11,7 +11,7 @@ import { runChain } from "./filters/filter.ts";
 import { digest } from "./hash.ts";
 import { formatMessage, type Match } from "./message.ts";
 import { redact } from "./secrets.ts";
-import type { State, StateStore, WatchState } from "./state.ts";
+import type { Delivery, State, StateStore, WatchState } from "./state.ts";
 import type { PollResult } from "./types.ts";
 import type { Waker } from "./wake.ts";
 
@@ -802,6 +802,20 @@ export class Daemon {
   }
 
   /** Ponawia bez końca, z przerwą do 30 min; porzucić może tylko operator (`czujka porzuc`). */
+  private expired(delivery: Delivery): boolean {
+    return delivery.expires !== undefined && this.now() >= delivery.expires;
+  }
+
+  /** Usuwa wybudzenie z kolejki bez wysyłki. */
+  private async abandon(delivery: Delivery, why: string): Promise<void> {
+    this.state.deliveries = this.state.deliveries.filter((d) =>
+      d.id !== delivery.id
+    );
+    this.durable.delete(delivery.id);
+    this.log(`${delivery.watch}: wybudzenie ${delivery.id} ${why}`);
+    await this.persist();
+  }
+
   private async deliver(): Promise<void> {
     for (const delivery of [...this.state.deliveries]) {
       if (delivery.next > this.now() || !this.durable.has(delivery.id)) {
@@ -811,15 +825,8 @@ export class Daemon {
       // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
       // wysyłamy na cel z pamięci).
       if (!this.listed) break;
-      if (delivery.expires !== undefined && this.now() >= delivery.expires) {
-        this.state.deliveries = this.state.deliveries.filter((d) =>
-          d.id !== delivery.id
-        );
-        this.durable.delete(delivery.id);
-        this.log(
-          `${delivery.watch}: wybudzenie ${delivery.id} wygasło przed doręczeniem (porzucone)`,
-        );
-        await this.persist();
+      if (this.expired(delivery)) {
+        await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
         continue;
       }
       try {
@@ -836,16 +843,18 @@ export class Daemon {
             ? await watch.source.revalidate(delivery.check)
             : "źródło czujki nie potwierdza już tego sygnału";
           if (reason !== null) {
-            this.state.deliveries = this.state.deliveries.filter((d) =>
-              d.id !== delivery.id
+            await this.abandon(
+              delivery,
+              `wycofane przed doręczeniem: ${reason}`,
             );
-            this.durable.delete(delivery.id);
-            this.log(
-              `${delivery.watch}: wybudzenie ${delivery.id} wycofane przed doręczeniem: ${reason}`,
-            );
-            await this.persist();
             continue;
           }
+        }
+        // Ponowna ocena i sprawdzanie wątku trwają: termin ważności jeszcze
+        // raz, tuż przed samą wysyłką.
+        if (this.expired(delivery)) {
+          await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
+          continue;
         }
         await this.options.wake(
           watch.thread,

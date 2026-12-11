@@ -56,6 +56,8 @@ interface Env {
   zulipDown: { value: boolean };
   /** Własne budzenie (np. prawdziwy t3Waker na skryptach-atrapach). */
   wake?: Waker;
+  /** Wywoływane przy każdym odczycie zegara przez źródła (np. przesuwa czas). */
+  sourceNow?: () => void;
 }
 
 const ZULIP_KEY = "klucz-zulip-tajny-123";
@@ -139,7 +141,10 @@ async function setup(): Promise<Env> {
           return server.conn();
         },
         sleep: () => Promise.resolve(),
-        now: () => env.clock.now,
+        now: () => {
+          env.sourceNow?.();
+          return env.clock.now;
+        },
         fetch: (input) =>
           Promise.resolve(
             new URL(String(input)).hostname === "czat.example.com"
@@ -2040,6 +2045,40 @@ Deno.test("demon (L1-1): ponowienie wysyłki ponownie ocenia limity i wycofuje s
     env.logs.some((l) =>
       l.includes("wycofane przed doręczeniem: okno tydzien nie ma już nadwyżki")
     ),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L2-1): termin ważności sprawdzany ponownie po ponownej ocenie, tuż przed wysyłką", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  const expires = d.state.deliveries[0].expires!;
+  let used = 11.2;
+  for (let i = 0; i < 2; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.1);
+  }
+  // Minutę przed terminem: sygnał wciąż ważny, ale ponowna ocena (odczyt
+  // kolektorów) trwa tak długo, że termin mija.
+  later(env, 4 * 60_000);
+  assert(env.clock.now < expires, "przed ponowną oceną sygnał jest ważny");
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  env.sourceNow = () => {
+    env.clock.now = Math.max(env.clock.now, expires + 1000);
+  };
+  await limitsTick(env, d, cache, used);
+  assertEquals(env.woken, [], "wygasły po ponownej ocenie sygnał nie budzi");
+  assertEquals(d.state.deliveries.length, 0);
+  assert(
+    env.logs.some((l) => l.includes("wygasło przed doręczeniem")),
     env.logs.join("\n"),
   );
 });
