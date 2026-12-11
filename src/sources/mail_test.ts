@@ -434,3 +434,15 @@ Deno.test("poczta: pusty SEARCH SINCE – base z granicą i uwagą, ponowienie o
   assertEquals(again.items.map((i) => i.fields.temat), ["W oknie"]);
   assertStringIncludes(again.notes.join(), "Ciągłość przerwana");
 });
+
+Deno.test("poczta: graniczny UID usunięty między porcjami – nadrabianie się kończy", async () => {
+  const server = new FakeImap();
+  for (const uid of [1, 2, 3]) server.add(uid, mail({}));
+  const { src } = source(server);
+  const page = await src.poll({ since: "2026-12-03T12:00:00Z" }, 2);
+  assertEquals(cursorOf(page).catchUp?.until, 3);
+  server.messages.delete(3);
+  const rest = await src.poll(page.cursor, 2);
+  assertEquals(rest.items, []);
+  assertEquals(cursorOf(rest).catchUp, undefined, "zakres wyczerpany");
+});

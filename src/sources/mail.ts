@@ -274,7 +274,12 @@ export class MailSource implements Source {
         checked: error && saved?.checked ? saved.checked : at,
         seen,
       };
-      if (catchUp && last < catchUp.until) next.catchUp = catchUp;
+      // Porcja bez błędu objęła wszystkie UID-y po punkcie: zakres wyczerpany,
+      // nawet gdy graniczny UID zniknął (nowe maile mają wyższe UID-y).
+      const exhausted = !error && uids.length <= limit;
+      if (catchUp && last < catchUp.until && !exhausted) {
+        next.catchUp = catchUp;
+      }
       return {
         items,
         cursor: next,
