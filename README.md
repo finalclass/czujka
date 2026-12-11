@@ -37,8 +37,10 @@ kilka godzin sprawdzać poczty w rutynie T3.
    Zmiany pliku są wykrywane po skrócie treści. Przed zatwierdzeniem wyniku
    przebiegu plik też jest czytany ponownie: jeśli czujka się zmieniła albo
    pliku nie da się odczytać, wynik jest odrzucany, kursor zostaje, a przebieg
-   powtarza się według nowej konfiguracji. Wybudzenia czujki usuniętej z pliku
-   są usuwane (z wpisem w dzienniku).
+   powtarza się według nowej konfiguracji. Punkt ustalony w odrzuconym przebiegu
+   (punkt startowy nowej czujki, początek nadrabiania z granicą) jest jednak
+   zapisywany: ponowienie nie przesuwa go do przodu. Wybudzenia czujki usuniętej
+   z pliku są usuwane (z wpisem w dzienniku).
 
 ### Ciągłość poczty
 
@@ -55,15 +57,18 @@ kilka godzin sprawdzać poczty w rutynie T3.
   obsługuje zwykły przebieg.
 - Zmiana konta lub folderu w czujce: nowy punkt startowy i uwaga dla bota; maile
   ze starej skrzynki nie są nadrabiane.
-- Gdy oba pliki stanu są nieczytelne, czujka najpierw trwale zapisuje znacznik
-  `odzyskiwanie.json` (data 7 dni wstecz), potem odkłada złe pliki na bok
-  (`stan.json.zepsuty-…`). Dopóki znacznik jest, każda czujka bez punktu
-  startowego – także z pliku bota chwilowo błędnego – nadrabia od tej daty, z
-  uwagą dla bota, że mogą się trafić maile zgłoszone już wcześniej. Znacznik
-  znika dopiero, gdy wszystkie pliki botów dały się wczytać, a każda czujka ma
-  trwale zapisany kursor po nadrobieniu; czujka dodana później zaczyna
-  normalnie. Przerwa w trakcie (także restart) nie gubi nadrabiania. Nigdy nie
-  ma cichego resetu.
+- Gdy oba pliki stanu są złe albo nie da się ich odczytać (np. brak praw, błąd
+  we/wy), czujka najpierw trwale zapisuje znacznik `odzyskiwanie.json` (data 7
+  dni wstecz), potem odkłada złe pliki na bok (`stan.json.zepsuty-…`). Dopóki
+  znacznik jest, każda czujka bez punktu startowego – także z pliku bota
+  chwilowo błędnego – nadrabia od tej daty, z uwagą dla bota, że mogą się trafić
+  maile zgłoszone już wcześniej. Znacznik znika dopiero, gdy wszystkie pliki
+  botów dały się wczytać, a każda czujka ma trwale zapisany kursor po
+  nadrobieniu całego zakresu; czujka dodana później zaczyna normalnie. Przerwa w
+  trakcie (także restart) nie gubi nadrabiania. Nieczytelny znacznik oznacza
+  nadrabianie 7 dni; gdy znacznika nie da się zapisać, nadrabianie trwa w
+  pamięci, złe pliki zostają, a stan nie jest zapisywany przed znacznikiem.
+  Żaden z tych błędów nie zatrzymuje demona. Nigdy nie ma cichego resetu.
 - Mail, którego nie da się odczytać, nie blokuje skrzynki: bot dostaje go z
   dopiskiem „nie udało się ocenić; sprawdź sam”; tak samo, gdy filtr rzuci
   wyjątek (wtedy kolejne filtry już nie oceniają). Gdy treść jest ucięta (duży
