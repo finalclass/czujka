@@ -3141,6 +3141,77 @@ Deno.test("demon (C1-2): po błędzie porcji z okna późniejsze wybudzenie czek
   assertEquals(d.state.deliveries, []);
 });
 
+/** Pierwsza wysyłka zawodzi, kolejne przechodzą. */
+function failOnce(env: Env) {
+  env.wake = () => {
+    env.wake = undefined;
+    return Promise.reject(new Error("chwilowy błąd wysyłki"));
+  };
+}
+
+Deno.test("demon (C1-2 b): należne ponowienie porcji z okna znów zawodzi – nowsze wybudzenie nie wychodzi w tym przebiegu", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  env.clock.now = iso("2026-12-11T19:00:00Z");
+  env.server.add(1, mail({ subject: "Pierwszy" }));
+  await d.tick();
+  env.wakeFails.value = true;
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  env.wakeFails.value = false;
+  // Nowe zdarzenie po oknie, zebrane przed terminem ponowienia porcji.
+  const retry = d.state.deliveries[0].next;
+  env.server.add(2, mail({ subject: "Drugi" }));
+  d.state.watches["alfa/maile"].next = env.clock.now;
+  await d.tick();
+  assert(env.clock.now < retry);
+  assertEquals(d.state.deliveries.length, 2);
+  assertEquals(env.woken, []);
+  // Ponowienie należne i znów zawodzi; nowsze też należne.
+  env.clock.now = retry;
+  d.state.watches["alfa/maile"].next = retry + 60 * 60_000;
+  failOnce(env);
+  await d.tick();
+  assertEquals(env.woken, [], "nowsze czeka za niedoręczonym");
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  env.clock.now = d.state.deliveries[0].next;
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[0].text, "Pierwszy");
+  assertStringIncludes(env.woken[1].text, "Drugi");
+});
+
+Deno.test("demon (C1-2 b): trzy wpisy z okna, porcja dzielona – po błędzie pierwszej reszta nie wychodzi przed nią", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  for (let i = 1; i <= 3; i++) {
+    env.clock.now = iso(`2026-12-11T19:0${i}:00Z`);
+    env.server.add(i, mail({ subject: `Mail ${i}` }));
+    await d.tick();
+  }
+  assertEquals(d.state.deliveries.length, 3);
+  const ids = d.state.deliveries.map((x) => x.id);
+  // Pierwszy wpis na pełny limit: wychodzi osobno, dwa pozostałe razem.
+  const first = d.state.deliveries[0];
+  first.text = `Dostawa: ${first.id}\n`.padEnd(WAKE_CHARS, "x");
+  for (const x of d.state.deliveries.slice(1)) {
+    x.text = `Dostawa: ${x.id}\n`.padEnd(BATCH_CHARS - WAKE_CHARS, "y");
+  }
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  failOnce(env);
+  await d.tick();
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  assertEquals(d.state.deliveries.length, 3);
+  env.clock.now = d.state.deliveries[0].next;
+  await d.tick();
+  assertEquals(d.state.deliveries, []);
+  assertStringIncludes(env.woken[0].text, ids[0]);
+  for (const id of ids) {
+    assertEquals(env.woken.filter((w) => w.text.includes(id)).length, 1, id);
+  }
+});
+
 Deno.test("demon (C1-3): porcja z okna mieści się w limicie razem z nagłówkiem i separatorami", async () => {
   const env = await setup();
   const d = await paused(env, "2026-12-11T17:00:00Z");

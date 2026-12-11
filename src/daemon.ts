@@ -1184,6 +1184,9 @@ export class Daemon {
           );
         }
       } catch (error) {
+        // Po błędzie wysyłki dalsze wpisy tej czujki czekają do następnego
+        // przebiegu: nowsze nie wyprzedzają niedoręczonych.
+        held.add(delivery.watch);
         for (const d of batch) {
           d.attempts++;
           d.error = message(error);
