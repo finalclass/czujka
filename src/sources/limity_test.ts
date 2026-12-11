@@ -2481,24 +2481,38 @@ Deno.test("limity konfig: min_czas_uzyteczny – domyślnie 2 h, ustawialny", ()
 });
 
 Deno.test("limity prognoza (cisza): tempo z historii obejmującej ciszę liczone za czas poza nią", () => {
-  const at = T0 + 24 * HOUR;
-  const hist = pausedHistory(24);
-  const used = hist.samples.at(-1)![1]; // 18 h pracy × 0,5 = 29%
-  assertEquals(used, 29);
+  // 30 h historii, z tego 24 h poza ciszą (wymagana historia to 24 h czasu
+  // poza ciszą, nie kalendarzowo).
+  const at = T0 + 30 * HOUR;
+  const hist = pausedHistory(30);
+  const used = hist.samples.at(-1)![1]; // 24 h pracy × 0,5 = 32%
+  assertEquals(used, 32);
   const m = (p: ReturnType<typeof withPauses>) =>
     combine([reading(used, RESET, at)], at, p);
   const plain = config().params;
   const before = forecast(hist, [], m(plain), at, plain);
   const quiet = withPauses([pause(MON, 6, MON, 12)]);
   const after = forecast(hist, [], m(quiet), at, quiet);
-  // Bez okien: 9 pp na 24 h; z oknem: 9 pp na 18 h czasu poza ciszą.
-  assertEquals(before.ratePerDay, Math.round(90 * plain.margin) / 10);
+  // Bez okien: 12 pp na 30 h; z oknem: 12 pp na 24 h czasu poza ciszą.
+  assertEquals(before.ratePerDay, Math.round(96 * plain.margin) / 10);
   assertEquals(after.ratePerDay, Math.round(120 * quiet.margin) / 10);
+  // Ta sama historia ucięta do 24 h ma tylko 18 h poza ciszą: za krótka.
+  const short = pausedHistory(24);
+  const early = T0 + 24 * HOUR;
+  const tooShort = forecast(
+    short,
+    [],
+    combine([reading(29, RESET, early)], early, quiet),
+    early,
+    quiet,
+  );
+  assertEquals(tooShort.ok, false);
+  assertStringIncludes(tooShort.reason!, "za krótka historia poza ciszą (18 h");
   // Bez okien prognoza nie zna czasu użytecznego ani ciszy.
   assertEquals(before.usefulMs, undefined);
   assertEquals(before.pauseStart, undefined);
   // Do resetu nie ma już ciszy: czas użyteczny = cały czas do resetu.
-  assertEquals(after.usefulMs, 36 * HOUR);
+  assertEquals(after.usefulMs, 30 * HOUR);
   assertEquals(after.pauseStart, undefined);
 });
 
@@ -2559,6 +2573,101 @@ Deno.test("limity prognoza (cisza): reset w trakcie ciszy i tuż po niej, minimu
   assertEquals(lower.ok, true);
 });
 
+/** Odcinek co pół godziny od T0 do `toH`, zużycie z funkcji godziny. */
+const segment = (reset: number, toH: number, used: (h: number) => number) => ({
+  reset,
+  samples: Array.from(
+    { length: toH * 2 + 1 },
+    (_, i): Sample => [T0 + i * HOUR / 2, used(i / 2)],
+  ),
+});
+
+Deno.test("limity prognoza (cisza, C1-5): historia w całości w ciszy nie daje tempa ani sygnału", () => {
+  // 26 h historii (pn 00:00 → wt 02:00) w całości w ciszy, stałe 20%;
+  // zaraz po oknie 4 h do resetu.
+  const now = T0 + 26 * HOUR;
+  const reset = now + 4 * HOUR;
+  const seg = segment(reset, 26, () => 20);
+  const p = withPauses([pause(MON, 0, TUE, 2)]);
+  const f = forecast(
+    seg,
+    [],
+    combine([reading(20, reset, now)], now, p),
+    now,
+    p,
+  );
+  assertEquals(f.ok, false);
+  assertStringIncludes(f.reason!, "za krótka historia poza ciszą (0 h");
+  // Część historii poza ciszą, ale za mało (12 h z 26 h): też za krótka.
+  const half = withPauses([pause(MON, 0, MON, 14)]);
+  const g = forecast(
+    seg,
+    [],
+    combine([reading(20, reset, now)], now, half),
+    now,
+    half,
+  );
+  assertEquals(g.ok, false);
+  assertStringIncludes(g.reason!, "za krótka historia poza ciszą (12 h");
+  // Kontrola: bez okien ta sama historia daje sygnał.
+  const plain = config().params;
+  assert(
+    forecast(
+      seg,
+      [],
+      combine([reading(20, reset, now)], now, plain),
+      now,
+      plain,
+    )
+      .ok,
+  );
+});
+
+Deno.test("limity prognoza (cisza, C1-9): bez okien rachunek jak w bazie (pomiar tuż po resecie w tolerancji zegara)", () => {
+  // Zegar 12:00, próbka i pomiar z 12:03 (w tolerancji zegara źródła),
+  // reset 12:01: ujemny czas do resetu obniża prognozę, jak w bazie.
+  const now = T0 + 26 * HOUR;
+  const at = now + 3 * MIN;
+  const reset = now + MIN;
+  const seg = segment(reset, 26, (h) => 62.01 + 0.5 * h - 0.025);
+  seg.samples[seg.samples.length - 1][0] = at;
+  const used = seg.samples.at(-1)![1];
+  for (const pauses of [undefined, []]) {
+    const p = config().params;
+    if (pauses) p.pauses = pauses;
+    const f = forecast(
+      seg,
+      [],
+      combine([reading(used, reset, at)], now, p),
+      now,
+      p,
+    );
+    assert(f.reserveRaw! > p.threshold, String(f.reserveRaw));
+    assert(f.reserveRaw! - (100 - p.buffer - used) > 0.01);
+    assertEquals(f.ok, true, f.reason);
+  }
+});
+
+Deno.test("limity prognoza (cisza, C1-6): odległy reset nie liczy granic okien do resetu", () => {
+  const now = T0 + 26 * HOUR;
+  const reset = Date.parse("9999-01-01T00:00:00Z");
+  const seg = segment(reset, 26, (h) => 20 + 0.5 * h);
+  const p = withPauses([pause(TUE, 6, TUE, 18), pause(5, 18, 6, 20)]);
+  const started = performance.now();
+  const f = forecast(
+    seg,
+    [],
+    combine([reading(seg.samples.at(-1)![1], reset, now)], now, p),
+    now,
+    p,
+  );
+  const took = performance.now() - started;
+  assertEquals(f.ok, false);
+  assertStringIncludes(f.reason!, "reset za");
+  assertEquals(f.usefulMs, undefined);
+  assert(took < 300, `${Math.round(took)} ms`);
+});
+
 Deno.test("limity (cisza): w oknie żadnych sygnałów, po oknie sygnał z czasem użytecznym i twardym stopem", async () => {
   const w = world();
   // Poniedziałek 23:00 → wtorek 02:00 oraz wtorek 20:00 → środa 02:00.
@@ -2567,13 +2676,14 @@ Deno.test("limity (cisza): w oknie żadnych sygnałów, po oknie sygnał z czase
   });
   const { items } = await run(w, src, 0, 34, (h) => linear(w, h));
   const first = items.findIndex((list) => list.length > 0);
-  // Bez okien sygnał przyszedłby po dobie (24:00); cisza trwa do 02:00.
-  assertEquals(first, 52, "pierwszy sygnał dopiero po oknie ciszy");
+  // Bez okien sygnał przyszedłby po dobie (24:00); historia musi mieć 24 h
+  // poza ciszą, a 3 h nocnej ciszy jej nie liczą: pierwszy sygnał o 27:00.
+  assertEquals(first, 54, "pierwszy sygnał po 24 h historii poza ciszą");
   const alfa = items[first][0];
   assertEquals(win(alfa), "alfa-tydzien");
   assertStringIncludes(
     alfa.fields.okno,
-    "; czas użyteczny do resetu 28 h (bez okien ciszy); cisza od ",
+    "; czas użyteczny do resetu 27 h (bez okien ciszy); cisza od ",
   );
   assertStringIncludes(
     alfa.fields.okno,

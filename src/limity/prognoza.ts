@@ -239,9 +239,12 @@ export function continuousTail(
 /** Czas poza ciszą między dwiema chwilami, ms (bez okien: zwykła różnica). */
 type Span = (from: number, to: number) => number;
 
-/** {@link Span} dla zapytań w [`from`, `to`]; granice okien liczone raz. */
+/**
+ * {@link Span} dla zapytań w [`from`, `to`]; granice okien liczone raz. Bez
+ * okien zwykła różnica, także ujemna – rachunek jak bez okien ciszy.
+ */
 function spanOf(p: Params, from: number, to: number): Span {
-  if (!p.pauses?.length) return (a, b) => Math.max(0, b - a);
+  if (!p.pauses?.length) return (a, b) => b - a;
   const intervals = pauseIntervals(p.pauses, from, to);
   return (a, b) => activeWithin(intervals, a, b);
 }
@@ -249,14 +252,17 @@ function spanOf(p: Params, from: number, to: number): Span {
 /**
  * Przyrost na dobę czasu poza ciszą. Cisza skraca mianownik najwyżej do
  * godziny: przyrost z krótkiej chwili tuż po ciszy nie daje skrajnego tempa.
+ * Odcinek w całości w ciszy (zero czasu poza nią) nie mówi nic o tempie:
+ * `null`, pomijany.
  */
 function rate(
   from: [number, number],
   to: [number, number],
   span: Span,
-): number {
+): number | null {
   const wall = to[0] - from[0];
   const active = span(from[0], to[0]);
+  if (active < wall && active <= 0) return null;
   const days = (active < wall ? Math.max(active, Math.min(wall, HOUR)) : wall) /
     DAY;
   return days > 0 ? Math.max(0, (to[1] - from[1]) / days) : 0;
@@ -293,7 +299,9 @@ export function usageRate(
       rates.push(rate([c.start, c.from], [c.end, c.to], span));
     }
   }
-  return Math.max(...rates) * p.margin;
+  const known = rates.filter((r): r is number => r !== null);
+  // Bez żadnego odcinka z czasem poza ciszą tempo jest nieznane: najgorsze.
+  return known.length ? Math.max(...known) * p.margin : Infinity;
 }
 
 /** `unknown`: pomiar jest, ale nie opisuje bieżącego okna (np. brak resetu). */
@@ -386,18 +394,24 @@ function forecastRaw(
   }
   const s = seg.samples;
   const span = s[s.length - 1][0] - s[0][0];
+  // Przy oknach ciszy długość historii to czas poza ciszą: historia spędzona
+  // w ciszy nie pokazuje tempa pracy.
+  const historySpan = p.pauses?.length
+    ? spanOf(p, s[0][0], s[s.length - 1][0])(s[0][0], s[s.length - 1][0])
+    : span;
   const cover = coverage(s, p.gapMs);
   const quality = {
-    historyHours: round1(span / HOUR),
+    historyHours: round1(historySpan / HOUR),
     coverage: Math.round(cover * 100) / 100,
   };
-  if (s.length < p.minSamples || span < p.historyMs) {
+  if (s.length < p.minSamples || historySpan < p.historyMs) {
     return {
       ok: false,
-      reason:
-        `za krótka historia (${quality.historyHours} h, ${s.length} próbek; potrzeba ${
-          round1(p.historyMs / HOUR)
-        } h i ${p.minSamples})`,
+      reason: `za krótka historia${
+        p.pauses?.length ? " poza ciszą" : ""
+      } (${quality.historyHours} h, ${s.length} próbek; potrzeba ${
+        round1(p.historyMs / HOUR)
+      } h i ${p.minSamples})`,
       ...withReset,
       ...quality,
     };
@@ -435,21 +449,35 @@ function forecastRaw(
     };
   }
   const perDay = usageRate(seg, closed, p);
+  if (!Number.isFinite(perDay)) {
+    return {
+      ok: false,
+      reason: "tempo nieznane (historia bez czasu poza ciszą)",
+      ...withReset,
+      ...quality,
+    };
+  }
   // Zużycie liczymy od bieżącego pomiaru, nie od ostatniej próbki historii,
   // a przyrost – od chwili tego pomiaru (nie od teraz): czas od pomiaru do
   // teraz też mógł zużywać limit.
   const used = Math.max(m.used, s[s.length - 1][1]);
   const since = Math.min(m.at, s[s.length - 1][0]);
-  // Przy oknach ciszy prognoza tylko za czas poza nimi.
-  const active = spanOf(p, Math.min(since, now), m.reset);
+  // Przy oknach ciszy prognoza tylko za czas poza nimi. Reset dalej niż
+  // horyzont i tak nie daje sygnału: granic okien do niego się nie liczy
+  // (odległy reset to długie obliczenia blokujące demona).
+  const beyond = m.reset - now > p.horizonMs;
+  const active = beyond
+    ? (a: number, b: number) => b - a
+    : spanOf(p, Math.min(since, now), m.reset);
   const projected = Math.min(
     100,
     used + perDay * active(since, m.reset) / DAY,
   );
   const reserve = 100 - p.buffer - projected;
-  const paused: Pick<Forecast, "usefulMs" | "pauseStart"> = p.pauses?.length
-    ? { usefulMs: active(now, m.reset), ...pauseStartOf(p, now, m.reset) }
-    : {};
+  const paused: Pick<Forecast, "usefulMs" | "pauseStart"> =
+    p.pauses?.length && !beyond
+      ? { usefulMs: active(now, m.reset), ...pauseStartOf(p, now, m.reset) }
+      : {};
   const numbers = {
     ...withReset,
     ...quality,
@@ -460,7 +488,7 @@ function forecastRaw(
     reserveRaw: reserve,
     ...paused,
   };
-  if (m.reset - now > p.horizonMs) {
+  if (beyond) {
     return {
       ok: false,
       reason: `reset za ${round1((m.reset - now) / HOUR)} h (horyzont ${
