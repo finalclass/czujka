@@ -179,6 +179,12 @@ export class Daemon {
         changed = true;
         this.log(`czujka: usunięto czujki bota ${bot}`);
       }
+      // Błąd pliku zapamiętany przed restartem, a pliku już nie ma.
+      for (const bot of Object.keys(this.state.files)) {
+        if (seen.has(bot)) continue;
+        delete this.state.files[bot];
+        changed = true;
+      }
       changed = this.recover() || changed;
       changed = this.prune() || changed;
     }

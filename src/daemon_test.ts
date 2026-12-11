@@ -825,3 +825,31 @@ Deno.test("demon: utrata stanu – znacznik zostaje, aż czujka nadrobi cały za
   await again.tick();
   await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
 });
+
+Deno.test("demon: błędny plik usunięty w czasie postoju nie blokuje końca odzyskiwania", async () => {
+  const env = await setup();
+  const beta = `${env.bots}/beta/czujki.toml`;
+  await Deno.writeTextFile(beta, "[[czujka]\nzepsuty");
+  const d = await started(env);
+  assert(d.state.files.beta);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  await Deno.writeTextFile(`${env.dir}/dane/stan.json`, "{zepsuty");
+  await Deno.writeTextFile(`${env.dir}/dane/stan.prev.json`, "[]");
+  const marker = `${env.dir}/dane/odzyskiwanie.json`;
+  // Odzyskiwanie trwa (beta błędna), demon staje.
+  let again = await env.daemon();
+  await again.tick();
+  assert(await Deno.stat(marker));
+  assert(again.state.files.beta);
+  // W czasie postoju plik bety znika.
+  await Deno.remove(beta);
+  again = await env.daemon();
+  assert(again.state.files.beta, "błąd zapamiętany w stanie");
+  await again.tick();
+  later(env);
+  await again.tick();
+  assertEquals(again.state.files, {});
+  await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+});
