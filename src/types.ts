@@ -40,6 +40,12 @@ export interface PollResult {
   origin?: Origin;
   /** Przebieg przerwany w połowie: `items` i `cursor` obejmują ukończoną część. */
   error?: string;
+  /**
+   * Kursor sprzed `items`, gdy źródło ustaliło w tym przebiegu nowy punkt
+   * (punkt startowy, początek nadrabiania) razem z jego notatkami. Demon zapisuje
+   * go także wtedy, gdy wynik odrzuca: ponowiony przebieg nie przesuwa punktu.
+   */
+  base?: unknown;
 }
 
 export interface Source {

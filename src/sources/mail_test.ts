@@ -398,3 +398,21 @@ Deno.test("poczta: nadrabianie – dwa różne maile z tym samym, nowym Message-
     assertEquals((cursor as { uid: number }).uid, 12);
   }
 });
+
+Deno.test("poczta: punkt ustalony w odrzuconym przebiegu (base) – ponowienie nie przesuwa go i zgłasza jego notatki", async () => {
+  const server = new FakeImap();
+  server.add(3, mail({}));
+  const { src } = source(server, { folder: "Archiwum" });
+  const old = (await source(server).src.poll(undefined, 5)).cursor;
+  const first = await src.poll(old, 50);
+  const base = first.base as MailCursor;
+  assertEquals(base.uid, 3);
+  assertEquals(base.notes?.length, 1);
+  // Wynik odrzucony, w oknie przychodzi mail; ponowienie od zapisanego punktu.
+  server.add(4, mail({ subject: "W oknie" }));
+  const again = await src.poll(base, 50);
+  assertEquals(again.items.map((i) => i.fields.temat), ["W oknie"]);
+  assertStringIncludes(again.notes.join("\n"), "inną skrzynkę lub folder");
+  assertEquals(cursorOf(again).notes, undefined, "notatka zgłoszona raz");
+  assertEquals(again.base, undefined, "zwykły przebieg nie ustala punktu");
+});

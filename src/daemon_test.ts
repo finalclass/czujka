@@ -853,3 +853,64 @@ Deno.test("demon: błędny plik usunięty w czasie postoju nie blokuje końca od
   assertEquals(again.state.files, {});
   await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
 });
+
+/** Tyknięcie, w którym plik bota zmienia się, gdy przebieg czeka na IMAP. */
+async function tickWithEdit(env: Env, d: Daemon): Promise<void> {
+  const path = `${env.bots}/alfa/czujki.toml`;
+  let release!: () => void;
+  env.gate.wait = new Promise((r) => (release = r));
+  const reached = new Promise<void>((r) => (env.gate.reached = r));
+  const tick = d.tick();
+  await reached;
+  env.gate.reached = undefined;
+  await Deno.writeTextFile(
+    path,
+    (await Deno.readTextFile(path)).replace(
+      "Sprawdź nowe maile.",
+      "Inna instrukcja.",
+    ),
+  );
+  release();
+  env.gate.wait = undefined;
+  await tick;
+  assertStringIncludes(env.logs.join("\n"), "wynik odrzucony");
+}
+
+Deno.test("demon: punkt startowy przetrwa odrzucony pierwszy przebieg; mail z okna dochodzi", async () => {
+  const env = await setup();
+  env.server.add(1, mail({ subject: "Stary" }));
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, FILE_ALFA());
+  const d = await env.daemon();
+  await tickWithEdit(env, d);
+  env.server.add(2, mail({ subject: "W oknie" }));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "W oknie");
+  assertStringIncludes(env.woken[0].text, "Inna instrukcja.");
+  assert(!env.woken[0].text.includes("Stary"));
+});
+
+Deno.test("demon: początek nadrabiania przetrwa odrzucony przebieg (granica bez zmian, notatka dochodzi)", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  await Deno.writeTextFile(`${env.dir}/dane/stan.json`, "{zepsuty");
+  await Deno.writeTextFile(`${env.dir}/dane/stan.prev.json`, "[]");
+  env.server.add(2, mail({ subject: "W czasie awarii" }));
+  const again = await env.daemon();
+  await tickWithEdit(env, again);
+  const cursor = again.state.watches["alfa/maile"].cursor as {
+    catchUp?: { until: number };
+  };
+  assertEquals(cursor.catchUp?.until, 2, "granica z pierwszego przebiegu");
+  env.server.add(3, mail({ subject: "W oknie" }));
+  later(env);
+  await again.tick();
+  const text = env.woken.slice(1).map((w) => w.text).join("\n");
+  assertStringIncludes(text, "Ciągłość przerwana");
+  assertStringIncludes(text, "W czasie awarii");
+  assertStringIncludes(text, "W oknie");
+});

@@ -399,6 +399,23 @@ export class Daemon {
     return true;
   }
 
+  /**
+   * Odrzucony wynik nie może przesunąć punktu startowego ani początku
+   * nadrabiania: zapisuje punkt ustalony w tym przebiegu (`PollResult.base`),
+   * o ile kursor czujki nie zmienił się w międzyczasie.
+   */
+  private async keepBase(
+    id: string,
+    ws: WatchState,
+    base: unknown,
+  ): Promise<void> {
+    const now = this.state.watches[id];
+    if (base === undefined || (now?.cursor ?? null) !== ws.cursor) return;
+    this.state.watches[id] = { ...(now ?? ws), cursor: base };
+    this.log(`${id}: zachowano punkt ustalony w odrzuconym przebiegu`);
+    await this.persist();
+  }
+
   private async runWatch(watch: Watch): Promise<void> {
     const ws: WatchState = this.state.watches[watch.id] ??
       { cursor: null, next: 0, failures: 0 };
@@ -431,7 +448,10 @@ export class Daemon {
       await this.persist();
       return;
     }
-    if (await this.stale(watch)) return;
+    if (await this.stale(watch)) {
+      await this.keepBase(watch.id, ws, result.base);
+      return;
+    }
     for (const note of result.notes) this.log(`${watch.id}: ${note}`);
     const at = new Date(this.now()).toISOString();
     const failures = result.error ? ws.failures + 1 : 0;

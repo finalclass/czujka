@@ -31,6 +31,11 @@ export interface MailCursor {
   seen: string[];
   /** Trwające nadrabianie po przerwie; tylko w nim Message-ID wyklucza powtórkę. */
   catchUp?: CatchUp;
+  /**
+   * Notatki punktu ustalonego w odrzuconym przebiegu (patrz `PollResult.base`);
+   * następny przebieg je zgłasza.
+   */
+  notes?: string[];
 }
 
 export interface CatchUp {
@@ -146,6 +151,7 @@ export class MailSource implements Source {
       let catchUp = same ? saved.catchUp : undefined;
       if (same) {
         start = saved.uid;
+        notes.push(...saved.notes ?? []);
       } else if (saved && saved.mailbox !== mailbox) {
         notes.push(
           "Czujka obserwuje teraz inną skrzynkę lub folder (zmiana w czujki.toml albo w koncie Floty). " +
@@ -189,22 +195,38 @@ export class MailSource implements Source {
         if (first !== undefined && matches) start = first;
       }
       const at = new Date(this.now()).toISOString();
+      const pending = notes.length ? { notes: [...notes] } : {};
       if (start === undefined) {
         // Punkt startowy: istniejące maile nie budzą bota.
+        const point: MailCursor = {
+          mailbox,
+          uidvalidity: validity,
+          uid: await step(imap.lastUid()),
+          checked: at,
+          seen,
+        };
         return {
           items: [],
-          cursor: {
-            mailbox,
-            uidvalidity: validity,
-            uid: await step(imap.lastUid()),
-            checked: at,
-            seen,
-          },
+          cursor: point,
           notes,
           more: false,
           origin,
+          base: { ...point, ...pending },
         };
       }
+      // Nowy początek nadrabiania (granica i zamrożone `seen`) przetrwa odrzucenie
+      // wyniku; zwykły przebieg i `start_uid` z pliku nie potrzebują tego.
+      const base: MailCursor | undefined = !same && catchUp
+        ? {
+          mailbox,
+          uidvalidity: validity,
+          uid: start,
+          checked: saved?.checked ?? at,
+          seen,
+          catchUp,
+          ...pending,
+        }
+        : undefined;
       const uids = await step(imap.uidsAfter(start));
       const items: Item[] = [];
       let last = start;
@@ -248,6 +270,7 @@ export class MailSource implements Source {
         more: error ? true : uids.length > limit,
         origin,
         error,
+        base,
       };
     });
   }
@@ -387,7 +410,9 @@ function asCursor(value: unknown): MailCursor | undefined {
       typeof c.uidvalidity === "string" && Number.isSafeInteger(c.uid) &&
       typeof c.checked === "string" && Array.isArray(c.seen) &&
       c.seen.every((s) => typeof s === "string") &&
-      (c.catchUp === undefined || validCatchUp(c.catchUp))
+      (c.catchUp === undefined || validCatchUp(c.catchUp)) &&
+      (c.notes === undefined ||
+        Array.isArray(c.notes) && c.notes.every((s) => typeof s === "string"))
     ? c
     : undefined;
 }
