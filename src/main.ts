@@ -158,7 +158,7 @@ function pauseDate(text: string, zone: string): number {
   // Godzina (i strefa) sprawdzana także z `Z` albo przesunięciem: `Date.parse`
   // przyjmuje np. 24:00 jako północ następnego dnia.
   const m =
-    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-](\d{2}):(\d{2}))?)?$/
+    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-](\d{2}):?(\d{2}))?)?$/
       .exec(text);
   if (!m || (m[6] !== undefined && m[7] === undefined)) {
     throw new Error("--cisza-na: data RRRR-MM-DD albo RRRR-MM-DDTHH:MM");
@@ -177,7 +177,8 @@ function pauseDate(text: string, zone: string): number {
   if (m[7] === undefined) {
     return zonedTime(date, m[4] ? +m[4] * 60 + +m[5] : 0, zone);
   }
-  return Date.parse(text);
+  // Przesunięcie z dwukropkiem albo bez (`+0100`): do odczytu jednolicie.
+  return Date.parse(text.replace(/([+-]\d{2}):?(\d{2})$/, "$1:$2"));
 }
 
 /** Granice okien ciszy od podanej chwili przez 8 dni; bez wysyłki. */

@@ -403,6 +403,9 @@ sciezka = "zadania.md"
       "2026-12-11T23:60Z",
       "2026-12-11T10:00:60Z",
       "2026-12-11T10:00+24:00",
+      // C3-2: przesunięcie bez dwukropka – ta sama walidacja.
+      "2026-12-11T10:00+2400",
+      "2026-12-11T10:00+0160",
     ]
   ) {
     await assertRejects(
@@ -425,17 +428,16 @@ sciezka = "zadania.md"
     Error,
     "nie ma takiej daty",
   );
-  run = await captured(() =>
-    withEnv(
-      env,
-      () => main(["test", file, "--cisza-na", "2026-12-11T20:00+01:00"]),
-    )
-  );
-  assertEquals(run.code, 0);
-  assertStringIncludes(
-    run.out,
-    "2026-12-11 19:00 (UTC): cisza do 2026-12-12 20:00 (UTC)",
-  );
+  for (const at of ["2026-12-11T20:00+01:00", "2026-12-11T20:00+0100"]) {
+    run = await captured(() =>
+      withEnv(env, () => main(["test", file, "--cisza-na", at]))
+    );
+    assertEquals(run.code, 0, at);
+    assertStringIncludes(
+      run.out,
+      "2026-12-11 19:00 (UTC): cisza do 2026-12-12 20:00 (UTC)",
+    );
+  }
   // C1-11: zwykły test pokazuje stan okien (trwa cisza albo nie, następna).
   run = await captured(() => withEnv(env, () => main(["test", file])));
   assertEquals(run.code, 0, run.out);

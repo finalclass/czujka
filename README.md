@@ -552,8 +552,8 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
 - `status` pokazuje okna, czy cisza trwa i do kiedy oraz kiedy następna;
   `czujka-botow test <plik> --cisza-na 2027-03-26` pokazuje granice okien od
   podanej daty (`RRRR-MM-DD` albo `RRRR-MM-DDTHH:MM`, w strefie pierwszego okna;
-  z `Z` albo przesunięciem, np. `+01:00`, w tej strefie) przez 8 dni, niczego
-  nie wysyłając.
+  z `Z` albo przesunięciem, np. `+01:00` lub `+0100`, w tej strefie) przez 8
+  dni, niczego nie wysyłając.
 
 ## Polecenia
 
