@@ -80,6 +80,12 @@ interface Signal {
    * po upływie odstępu okno może zostać zgłoszone ponownie.
    */
   withdrawn?: true;
+  /**
+   * Wersja zgłoszenia (rośnie w obrębie okna; zwykle chwila zgłoszenia):
+   * trafia do wpisu kolejki, a wycofanie dotyczy tylko tej wersji. Brak –
+   * zgłoszenie sprzed wersjonowania.
+   */
+  version?: number;
 }
 
 interface Cursor {
@@ -102,7 +108,8 @@ function asCursor(value: unknown): Cursor {
       finite(sig.reset) && finite(sig.budget) && Array.isArray(sig.scopes) &&
       sig.scopes.every((x) => typeof x === "string") &&
       (sig.epoch === undefined || finite(sig.epoch)) &&
-      (sig.detail === undefined || typeof sig.detail === "string")
+      (sig.detail === undefined || typeof sig.detail === "string") &&
+      (sig.version === undefined || finite(sig.version))
     ) {
       out.signals[key] = {
         identity: sig.identity,
@@ -113,6 +120,7 @@ function asCursor(value: unknown): Cursor {
         ...(finite(sig.epoch) ? { epoch: sig.epoch } : {}),
         ...(typeof sig.detail === "string" ? { detail: sig.detail } : {}),
         ...(sig.withdrawn === true ? { withdrawn: true as const } : {}),
+        ...(finite(sig.version) ? { version: sig.version } : {}),
       };
     }
   }
@@ -672,8 +680,12 @@ export class LimitsSource implements Source {
     for (const o of found) {
       const key = o.window.window.name;
       const epoch = this.epoch(history, key);
-      if (!this.fresh(o, next.signals[key], now, epoch)) continue;
-      items.push(this.item(o, now, history));
+      const prev = next.signals[key];
+      if (!this.fresh(o, prev, now, epoch)) continue;
+      // Wersja ściśle rosnąca w obrębie okna, także przy tym samym zegarze.
+      const last = prev?.version ?? prev?.at;
+      const version = last !== undefined && last >= now ? last + 1 : now;
+      items.push({ ...this.item(o, now, history), version });
       next.signals[key] = {
         identity: o.window.window.identity,
         at: now,
@@ -682,6 +694,7 @@ export class LimitsSource implements Source {
         scopes: o.pools.map((a) => a.pool.name),
         epoch,
         detail: scopeDetail(o.pools),
+        version,
       };
     }
     history.assessments = { status: statusLines(windows, pools, now) };
@@ -775,13 +788,21 @@ export class LimitsSource implements Source {
   }
 
   /**
-   * Dostawa wycofana albo porzucona: sygnał kursora, który ją zgłosił (to samo
-   * okno, źródło, konto, reset, budżet i zakresy), oznaczony jako wycofany.
+   * Dostawa wycofana albo porzucona: zgłoszenie kursora, które ją zgłosiło,
+   * oznaczone jako wycofane. Przy dostawie z wersją – tylko zgłoszenie tej
+   * samej wersji (nowsze zgłoszenie o tej samej treści zostaje); bez wersji
+   * (dostawa sprzed wersjonowania) – to samo okno, źródło, konto, reset,
+   * budżet i zakresy.
    */
-  withdraw(cursor: unknown, text: string): unknown {
+  withdraw(cursor: unknown, text: string, version?: number): unknown {
     const check = parseCheck(text);
     const c = asCursor(cursor);
     const s = check ? c.signals[check.window] : undefined;
+    if (version !== undefined) {
+      if (!s || s.version !== version) return cursor;
+      s.withdrawn = true;
+      return c;
+    }
     if (
       !check || !s || s.identity !== check.identity ||
       (s.epoch ?? 0) !== (check.epoch ?? 0) ||

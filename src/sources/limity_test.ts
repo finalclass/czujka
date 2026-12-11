@@ -2223,3 +2223,41 @@ Deno.test("limity: dane logowania z pliku, który już leży na maszynie", async
   assertStringIncludes(text, "błąd: plik logowania nieczytelny");
   assert(!text.includes("haslo-z-pliku"));
 });
+
+Deno.test("limity (runda 4): wycofanie z wersją oznacza tylko zgłoszenie tej wersji; bez wersji – po treści", () => {
+  const src = new LimitsSource(config(), { secret: () => Promise.reject() });
+  const sig = {
+    identity: "tozsamosc-1",
+    at: 1000,
+    reset: 5000,
+    budget: 30,
+    scopes: ["alfa"],
+    epoch: 0,
+    detail: "[]",
+  };
+  const check = JSON.stringify({
+    window: "tydzien",
+    identity: sig.identity,
+    reset: sig.reset,
+    budget: sig.budget,
+    scopes: sig.scopes,
+    epoch: 0,
+    detail: sig.detail,
+  });
+  const cursor = (version?: number) => ({
+    signals: {
+      tydzien: { ...sig, ...(version !== undefined ? { version } : {}) },
+    },
+  });
+  type C = { signals: Record<string, { withdrawn?: true }> };
+  const of = (c: unknown) => (c as C).signals.tydzien.withdrawn;
+  // Nowsza wersja o tej samej treści zostaje.
+  assertEquals(of(src.withdraw(cursor(2000), check, 1000)), undefined);
+  assertEquals(of(src.withdraw(cursor(1000), check, 1000)), true);
+  // Dostawa sprzed wersjonowania (bez wersji): dopasowanie po treści.
+  assertEquals(of(src.withdraw(cursor(), check)), true);
+  assertEquals(
+    of(src.withdraw(cursor(), check.replace('"budget":30', '"budget":31'))),
+    undefined,
+  );
+});

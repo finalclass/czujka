@@ -22,6 +22,12 @@ export interface Item {
    * bez sekretów).
    */
   check?: string;
+  /**
+   * Wersja zgłoszenia zapisana w kursorze źródła (rosnąca w obrębie okna):
+   * trafia do wpisu kolejki i do {@link Source.withdraw}. Nie wpływa na ID
+   * dostawy.
+   */
+  version?: number;
 }
 
 /** Pochodzenie elementów: osobne wartości, każda z własnym limitem długości. */
@@ -111,11 +117,12 @@ export interface Source {
    */
   revalidate?(check: string): Promise<string | null>;
   /**
-   * Dostawa z danymi `check` wycofana albo porzucona bez doręczenia: zwraca
-   * kursor, w którym ten sygnał nie blokuje ponownego zgłoszenia (po upływie
-   * odstępu, także przy tym samym stanie). Inny kursor – bez zmian.
+   * Dostawa z danymi `check` i wersją `version` wycofana albo porzucona bez
+   * doręczenia: zwraca kursor, w którym to zgłoszenie nie blokuje ponownego
+   * (po upływie odstępu, także przy tym samym stanie). Kursor z inną wersją
+   * zgłoszenia (np. nowszą, o tej samej treści) – bez zmian.
    */
-  withdraw?(cursor: unknown, check: string): unknown;
+  withdraw?(cursor: unknown, check: string, version?: number): unknown;
   /**
    * Źródło nie dopuszcza filtrów wywołujących model (np. `jev`): jego sygnały
    * nie mogą kosztować wywołań modeli.
