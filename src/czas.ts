@@ -229,8 +229,13 @@ export function nextSlot(schedule: Schedule, after: number): number {
 
 /** Gdy końca ciszy nie da się przewidzieć, demon sprawdza ją ponownie po tym czasie. */
 export const QUIET_RECHECK_MS = 15 * 60_000;
-/** Dalej niż tyle naprzód koniec ciszy uznajemy za nieprzewidywalny. */
-const QUIET_HORIZON_MS = 8 * DAY_MS;
+/**
+ * Dalej niż tyle naprzód koniec ciszy uznajemy za nieprzewidywalny: dwa pełne
+ * tygodnie z zapasem, bo zmiana czasu może pominąć okno aktywności w jednym
+ * tygodniu (np. niedzielne 02:15–02:45 w wiosennej luce), a w następnym okno
+ * znów jest.
+ */
+const QUIET_HORIZON_MS = 15 * DAY_MS;
 
 /**
  * Powód ciszy w chwili `t` albo `null`, gdy czujka może działać. Sama decyzja,
@@ -256,8 +261,11 @@ export function quietReason(
 
 /**
  * Pierwsza chwila od `now`, w której czujka może działać (`now`, gdy już
- * może), albo `null`, gdy nie da się jej wyznaczyć w horyzoncie 8 dni (np.
- * godziny aktywności w całości w szabat). Kandydaci są zawsze sprawdzani przez
+ * może), albo `null`, gdy nie da się jej wyznaczyć w horyzoncie dwóch tygodni
+ * (np. godziny aktywności w całości w szabat). Kandydaci to każde wystąpienie
+ * początku godzin aktywności dziś i jutro (przy cofnięciu zegara godzina
+ * występuje dwa razy), chwila zmiany czasu (po cofnięciu zegara okno może się
+ * otworzyć drugi raz w środku) i końce szabatu; każdy jest sprawdzany przez
  * {@link quietReason}, więc dziwne przejścia stref nie dają błędnego końca.
  */
 export function quietEnd(quiet: Quiet, now: number): number | null {
@@ -265,20 +273,18 @@ export function quietEnd(quiet: Quiet, now: number): number | null {
   for (let i = 0; i < 200 && t - now <= QUIET_HORIZON_MS; i++) {
     if (!quietReason(quiet, t)) return t;
     const local = localParts(t, quiet.zone);
-    const minutes = local.hour * 60 + local.minute;
     const candidates = [
-      // Prosto naprzód po zegarze ściennym (np. druga 02:00 przy cofnięciu
-      // zegara, gdy pierwsze wystąpienie godziny już minęło).
-      t - (t % 60_000) + (quiet.activeFrom - minutes) * 60_000,
-      zonedTime(local, quiet.activeFrom, quiet.zone),
-      zonedTime(shiftDate(local, 1), quiet.activeFrom, quiet.zone),
+      ...zonedTimes(local, quiet.activeFrom, quiet.zone),
+      ...zonedTimes(shiftDate(local, 1), quiet.activeFrom, quiet.zone),
     ];
+    const change = nextOffsetChange(t, quiet.zone);
+    if (change !== null) candidates.push(change);
     if (quiet.sabbath) {
       for (const w of sabbathWindows(quiet, local)) candidates.push(w.end);
     }
     const ahead = candidates.filter((c) => c > t);
-    // Brak kandydata naprzód (np. powtórzona godzina przy zmianie czasu):
-    // krok o kwadrans, by nie utknąć.
+    // Brak kandydata naprzód (nie powinno się zdarzyć): krok o kwadrans, by
+    // nie utknąć.
     t = ahead.length ? Math.min(...ahead) : t + QUIET_RECHECK_MS;
   }
   return null;
@@ -335,7 +341,7 @@ function safeSunset(date: LocalDate, quiet: Quiet): number {
 
 /**
  * Błąd konfiguracji ciszy, której nie da się spełnić: w jakimś dniu roku nie
- * ma zachodu słońca albo przez 8 dni od któregoś tygodnia roku czujka nie ma
+ * ma zachodu słońca albo przez dwa tygodnie od któregoś tygodnia roku czujka nie ma
  * ani chwili aktywności (np. godziny w całości w szabat). Sprawdza rok `year`
  * tydzień po tygodniu; `null`, gdy wszystko w porządku.
  */
@@ -362,7 +368,7 @@ export function quietProblem(quiet: Quiet, year: number): string | null {
     if (quietEnd(quiet, from) === null) {
       return `cisza: od ${
         new Date(from).toISOString().slice(0, 10)
-      } przez 8 dni czujka nie miałaby ani chwili aktywności (np. godziny w całości w szabat)`;
+      } przez dwa tygodnie czujka nie miałaby ani chwili aktywności (np. godziny w całości w szabat)`;
     }
   }
   return null;
@@ -511,21 +517,49 @@ function shiftDate(local: LocalDate, days: number): LocalDate {
 }
 
 /**
- * Chwila UTC dla lokalnej daty i minuty doby, deterministycznie: godzina
- * powtórzona przy cofnięciu zegara to jej pierwsze wystąpienie, a godzina
- * nieistniejąca przy przestawieniu naprzód – chwila zaraz po przestawieniu
- * (np. 02:30 → 03:30). Ten sam lokalny termin daje zawsze tę samą chwilę.
+ * Wszystkie chwile UTC lokalnej daty i minuty doby, rosnąco: dwie przy
+ * godzinie powtórzonej po cofnięciu zegara, jedna zwykle, a przy godzinie
+ * nieistniejącej (luka przy przestawieniu naprzód) chwila zaraz po zmianie.
  */
-function zonedTime(date: LocalDate, minuteOfDay: number, zone: string): number {
+function zonedTimes(
+  date: LocalDate,
+  minuteOfDay: number,
+  zone: string,
+): number[] {
   const guess = Date.UTC(date.year, date.month - 1, date.day, 0, minuteOfDay);
   const candidates = new Set<number>();
   for (const probe of [guess - DAY_MS / 2, guess, guess + DAY_MS / 2]) {
     candidates.add(guess - offsetMs(probe, zone));
   }
   const exact = [...candidates].filter((t) => t + offsetMs(t, zone) === guess);
-  if (exact.length) return Math.min(...exact);
-  // Luka przy przestawieniu naprzód: lokalnie ta sama „ściana zegara” po zmianie.
-  return Math.max(...candidates);
+  return exact.length ? exact.sort((a, b) => a - b) : [Math.max(...candidates)];
+}
+
+/**
+ * Najbliższa zmiana przesunięcia strefy (zmiana czasu) w ciągu doby po `t`,
+ * z dokładnością do minuty, albo `null`, gdy jej nie ma.
+ */
+function nextOffsetChange(t: number, zone: string): number | null {
+  let lo = t - (t % 60_000);
+  let hi = lo + DAY_MS + 2 * 3_600_000;
+  const before = offsetMs(lo, zone);
+  if (offsetMs(hi, zone) === before) return null;
+  while (hi - lo > 60_000) {
+    const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
+    if (offsetMs(mid, zone) === before) lo = mid;
+    else hi = mid;
+  }
+  return hi;
+}
+
+/**
+ * Chwila UTC dla lokalnej daty i minuty doby, deterministycznie: godzina
+ * powtórzona przy cofnięciu zegara to jej pierwsze wystąpienie, a godzina
+ * nieistniejąca przy przestawieniu naprzód – chwila zaraz po przestawieniu
+ * (np. 02:30 → 03:30). Ten sam lokalny termin daje zawsze tę samą chwilę.
+ */
+function zonedTime(date: LocalDate, minuteOfDay: number, zone: string): number {
+  return zonedTimes(date, minuteOfDay, zone)[0];
 }
 
 function rad(d: number): number {

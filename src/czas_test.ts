@@ -8,6 +8,7 @@ import {
   parseSchedule,
   type Quiet,
   QUIET_RECHECK_MS,
+  quietProblem,
   quietState,
   sunsetUtc,
 } from "./czas.ts";
@@ -174,6 +175,64 @@ Deno.test("czas: cisza bez końca i miejsce bez zachodu – błąd konfiguracji,
   };
   for (const day of ["2026-06-12", "2026-06-13", "2026-12-12", "2026-06-15"]) {
     quietState(polar, at(`${day}T12:00:00Z`));
+  }
+});
+
+Deno.test("czas: zmiana czasu – okno w wiosennej luce pomija tylko ten tydzień, nie jest błędem (R2-1)", () => {
+  // Warszawa: 2026-03-29 02:00 → 03:00; Nikozja: 03:00 → 04:00 (obie 01:00 UTC).
+  for (
+    const [zone, hours] of [
+      ["Europe/Warsaw", "02:15-02:45"],
+      ["Asia/Nicosia", "03:15-03:45"],
+    ]
+  ) {
+    const q = parseQuiet({ godziny: hours, dni: "nd" }, zone);
+    for (const year of [2026, 2027, 2028]) {
+      assertEquals(quietProblem(q, year), null, `${zone} ${year}`);
+    }
+    // Sobota przed zmianą: niedzielne okno wypada w luce, więc najbliższe
+    // otwarcie to następna niedziela (czas letni: 00:15 UTC).
+    assertEquals(quietState(q, at("2026-03-28T12:00:00Z")), {
+      until: at("2026-04-05T00:15:00Z"),
+      reason: "poza godzinami",
+    }, zone);
+    // Codzienne okno: po luce następny dzień, bez „nieznanego końca”.
+    const daily = parseQuiet({ godziny: hours }, zone);
+    assertEquals(quietState(daily, at("2026-03-29T00:00:00Z")), {
+      until: at("2026-03-30T00:15:00Z"),
+      reason: "poza godzinami",
+    }, zone);
+  }
+});
+
+Deno.test("czas: zmiana czasu – po cofnięciu zegara okno otwiera się drugi raz tej samej nocy (R2-1)", () => {
+  // 2026-10-25 01:00 UTC: Warszawa 03:00 → 02:00, Nikozja 04:00 → 03:00.
+  for (
+    const [zone, hours, wider] of [
+      ["Europe/Warsaw", "02:15-02:30", "01:00-02:30"],
+      ["Asia/Nicosia", "03:15-03:30", "02:00-03:30"],
+    ]
+  ) {
+    // Po pierwszym wystąpieniu godziny 02:50 (03:50): drugie 02:15 (03:15).
+    const q = parseQuiet({ godziny: hours }, zone);
+    assertEquals(quietState(q, at("2026-10-25T00:50:00Z")), {
+      until: at("2026-10-25T01:15:00Z"),
+      reason: "poza godzinami",
+    }, zone);
+    // Okno zaczęte przed zmianą: znów otwarte od chwili cofnięcia zegara.
+    const w = parseQuiet({ godziny: wider }, zone);
+    assertEquals(quietState(w, at("2026-10-25T00:40:00Z")), {
+      until: at("2026-10-25T01:00:00Z"),
+      reason: "poza godzinami",
+    }, zone);
+    assertEquals(quietState(w, at("2026-10-25T01:10:00Z")), null, zone);
+    // Tylko w niedziele: drugie wystąpienie też się liczy.
+    const sunday = parseQuiet({ godziny: hours, dni: "nd" }, zone);
+    assertEquals(
+      quietState(sunday, at("2026-10-25T00:50:00Z"))?.until,
+      at("2026-10-25T01:15:00Z"),
+      zone,
+    );
   }
 });
 
