@@ -1,6 +1,7 @@
 /** Rejestr typów źródeł. Nowy typ = nowa pozycja w SOURCES. */
 import { ConfigError, type SecretReader, type Source } from "../types.ts";
 import { FileSource, parseFileConfig } from "./file.ts";
+import { parseZulipConfig, zulipSecretKeys, ZulipSource } from "./zulip.ts";
 import {
   type Connect,
   mailSecretKeys,
@@ -13,6 +14,9 @@ export interface SourceDeps {
   connect?: Connect;
   /** Katalog bota (źródło `plik` czyta tylko w nim). */
   botDir?: string;
+  /** HTTP dla źródła `zulip` (w testach atrapa). */
+  fetch?: typeof fetch;
+  now?: () => number;
 }
 
 export interface BuiltSource {
@@ -38,6 +42,13 @@ const SOURCES: Record<
       throw new ConfigError("zrodlo plik: nieznany katalog bota");
     }
     return { source: new FileSource(config, deps.botDir), secretKeys: [] };
+  },
+  zulip: (raw, deps) => {
+    const config = parseZulipConfig(raw);
+    return {
+      source: new ZulipSource(config, deps.secret, deps.fetch, deps.now),
+      secretKeys: zulipSecretKeys(config),
+    };
   },
 };
 
