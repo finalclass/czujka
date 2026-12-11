@@ -48,6 +48,41 @@ interface Env {
   saveFails: { value: boolean };
   gate: { wait?: Promise<void>; reached?: () => void };
   daemon: () => Promise<Daemon>;
+  /** Atrapa Zulipa: wiadomości kanału „kanal-testowy” (id rosnąco). */
+  zulip: { id: number; subject: string }[];
+}
+
+const ZULIP_KEY = "klucz-zulip-tajny-123";
+
+/** Odpowiedź atrapy `GET /api/v1/messages` (kotwica, strony w przód i wstecz). */
+function zulipReply(env: Env, url: URL): Response {
+  const anchor = url.searchParams.get("anchor") === "newest"
+    ? Number.MAX_SAFE_INTEGER
+    : Number(url.searchParams.get("anchor"));
+  const before = Number(url.searchParams.get("num_before"));
+  const after = Number(url.searchParams.get("num_after"));
+  const older = env.zulip.filter((m) => m.id < anchor);
+  const newer = env.zulip.filter((m) => m.id > anchor);
+  const page = [
+    ...(before ? older.slice(-before) : []),
+    ...newer.slice(0, after),
+  ];
+  return Response.json({
+    result: "success",
+    found_newest: newer.length <= after,
+    found_oldest: older.length <= before,
+    messages: page.map((m) => ({
+      id: m.id,
+      type: "stream",
+      display_recipient: "kanal-testowy",
+      subject: m.subject,
+      sender_id: 7,
+      sender_email: "osoba@example.com",
+      sender_full_name: "Osoba",
+      content: "treść",
+      timestamp: env.clock.now / 1000,
+    })),
+  });
 }
 
 class FlakyStore extends StateStore {
@@ -71,6 +106,9 @@ async function setup(): Promise<Env> {
     "przyklad.mail.imap_host": "imap.example.com",
     "przyklad.mail.imap_port": "993",
     "fc.jev.api_key": "klucz-jev-abc",
+    "przyklad.zulip.site": "https://czat.example.com",
+    "przyklad.zulip.email": "bot@example.com",
+    "przyklad.zulip.api_key": ZULIP_KEY,
   });
   const server = new FakeImap();
   const env: Env = {
@@ -84,6 +122,7 @@ async function setup(): Promise<Env> {
     jev: { status: 200 },
     saveFails: { value: false },
     gate: {},
+    zulip: [],
     daemon: async () => {
       const deps: Deps = {
         secret: flotaSecrets(configTs),
@@ -94,9 +133,11 @@ async function setup(): Promise<Env> {
         },
         sleep: () => Promise.resolve(),
         now: () => env.clock.now,
-        fetch: () =>
+        fetch: (input) =>
           Promise.resolve(
-            env.jev.status === 200
+            new URL(String(input)).hostname === "czat.example.com"
+              ? zulipReply(env, new URL(String(input)))
+              : env.jev.status === 200
               ? Response.json({
                 answers: { match: { noul: env.jev.score ?? 0.9 } },
               })
@@ -1231,4 +1272,52 @@ Deno.test("demon: plik poza katalogiem bota – błąd źródła, bez wybudzenia
     "poza katalog",
   );
   assert(!JSON.stringify(d.state).includes("tajne"));
+});
+
+Deno.test("demon: zulip w ciszy – lawina nadrobiona jednym wybudzeniem, bez klucza w stanie", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T21:00:00Z");
+  env.zulip.push({ id: 1, subject: "stara" });
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    `
+[[czujka]]
+nazwa = "czat"
+watek = "bot-alfa"
+co = "1m"
+strefa = "UTC"
+wiadomosc = "Sprawdź czat."
+
+[czujka.zrodlo]
+typ = "zulip"
+konto = "przyklad.zulip"
+kanal = "kanal-testowy"
+
+[czujka.cisza]
+godziny = "06:00-22:00"
+`,
+  );
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(env.woken, [], "punkt startowy nie budzi");
+  env.clock.now = iso("2026-12-10T23:00:00Z");
+  for (let id = 2; id <= 131; id++) env.zulip.push({ id, subject: `t${id}` });
+  for (let i = 0; i < 10; i++) {
+    later(env, 30 * 60_000);
+    await d.tick();
+  }
+  assertEquals(env.woken, [], "w ciszy nie budzi");
+  env.clock.now = iso("2026-12-11T06:00:00Z");
+  for (let i = 0; i < 3; i++) await d.tick();
+  assertEquals(env.woken.length, 1);
+  const text = env.woken[0].text;
+  assertStringIncludes(text, "Nowe elementy: 130.");
+  assertStringIncludes(text, "wiadomość 2");
+  assertStringIncludes(text, "wiadomość 131");
+  const saved = await Deno.readTextFile(`${env.dir}/dane/stan.json`);
+  assert(!saved.includes(ZULIP_KEY));
+  assert(!env.logs.join("\n").includes(ZULIP_KEY));
+  later(env, 120_000);
+  await d.tick();
+  assertEquals(env.woken.length, 1, "bez powtórki");
 });
