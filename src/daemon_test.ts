@@ -2314,6 +2314,50 @@ Deno.test("demon (L1-11): każde okno to osobne wybudzenie z własnym terminem w
   assert(!alfa.includes("zakres beta"));
 });
 
+Deno.test("demon (L5-4): partia wpisów z jednego przebiegu trafia na dysk razem z nowym kursorem", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  const inner = d as unknown as {
+    options: { store: { save(state: State): Promise<void> } };
+    persist(): Promise<boolean>;
+  };
+  // Każdy zapis widziany przez magazyn (serializacja w chwili wywołania).
+  const snapshots: State[] = [];
+  const store = inner.options.store;
+  const save = store.save.bind(store);
+  store.save = (state) => {
+    snapshots.push(JSON.parse(JSON.stringify(state)));
+    return save(state);
+  };
+  // Zapis zlecony przez inną operację (np. koniec dostawy) zaraz po wstawieniu
+  // wpisu – przy pierwszej okazji, gdy przebieg odda sterowanie.
+  const queue = d.state.deliveries;
+  queue.push = (...items) => {
+    queueMicrotask(() => void inner.persist());
+    return Array.prototype.push.apply(queue, items);
+  };
+  await limitsTick(env, d, cache, 11.2, true);
+  const ids = d.state.deliveries.map((x) => x.id);
+  assertEquals(ids.length, 2, env.logs.join("\n"));
+  const cursor = JSON.stringify(d.state.watches[LIMITS_ID].cursor);
+  const seen = snapshots.filter((s) =>
+    s.deliveries.some((x) => ids.includes(x.id))
+  );
+  assert(seen.length > 0);
+  for (const snapshot of seen) {
+    assertEquals(snapshot.deliveries.map((x) => x.id).sort(), [...ids].sort());
+    assertEquals(JSON.stringify(snapshot.watches[LIMITS_ID].cursor), cursor);
+  }
+});
+
 Deno.test("demon (U-2): wątek w połączonym środowisku tylko osobnym poleceniem; bez niego nic nie idzie lokalnie", async () => {
   const env = await setup();
   const calls = `${env.dir}/wywolania`;

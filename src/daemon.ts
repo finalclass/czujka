@@ -838,11 +838,19 @@ export class Daemon {
       : matches.length || notes.length
       ? [matches]
       : [];
+    // Najpierw wszystkie wpisy (ID, treść, wersja), dopiero potem – bez
+    // `await` pomiędzy – wstawienie całej partii i podmiana kursora: zapis
+    // zlecony w międzyczasie przez inną operację (np. koniec dostawy) nie
+    // utrwali części partii ze starym kursorem.
+    const ids: string[] = [];
     for (const group of groups) {
       const part = separate
         ? { ...result, items: group.map((m) => m.item), notes }
         : { ...result, notes };
-      const id = await deliveryId(watch.id, part);
+      ids.push(await deliveryId(watch.id, part));
+    }
+    groups.forEach((group, n) => {
+      const id = ids[n];
       const expires = separate ? group[0].item.expires : result.expires;
       const check = separate ? group[0].item.check : undefined;
       const version = (separate ? group[0].item.version : undefined) ??
@@ -889,7 +897,7 @@ export class Daemon {
       this.log(
         `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${group.length})`,
       );
-    }
+    });
     // Wycofania zaległe i te z czasu przebiegu (np. wygaśnięcie starej wersji)
     // nakładane na nowy kursor; źródło dotyka tylko zgłoszenia o tej samej
     // wersji, więc nowsze zgłoszenie z tego przebiegu zostaje.
