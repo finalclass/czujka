@@ -5,6 +5,7 @@ import {
   REST_CHARS,
   WAKE_CHARS,
   WAKE_ITEMS,
+  WAKE_LIMIT,
   WAKE_NOTES,
 } from "./message.ts";
 import { rememberSecret } from "./secrets.ts";
@@ -136,9 +137,9 @@ Deno.test("wiadomość: lawina – limit długości, pierwszy element zawsze ze 
     matches: many(5000, 190),
   });
   assertStringIncludes(text, "1. UID 1\n");
-  assert(text.length < WAKE_CHARS + REST_CHARS + 1000, `${text.length}`);
+  assert(text.length <= WAKE_CHARS, `${text.length}`);
   assertStringIncludes(text, "… i jeszcze");
-  assertStringIncludes(text, "(do UID 5000 włącznie)");
+  assertStringIncludes(text, " do UID 5000 włącznie)");
   // Jeden ogromny element i tak jest pokazany (pole skrócone).
   const one = formatMessage({
     watchId: "bot/maile",
@@ -149,6 +150,42 @@ Deno.test("wiadomość: lawina – limit długości, pierwszy element zawsze ze 
   });
   assertStringIncludes(one, "1. UID 1\n");
   assert(!one.includes("bez szczegółów"));
+});
+
+Deno.test("wiadomość: 500 elementów mieści się w limicie razem z podsumowaniem", () => {
+  for (const more of [false, true]) {
+    const text = formatMessage({
+      watchId: "bot/maile",
+      deliveryId: "d",
+      instruction: "i".repeat(300),
+      notes: ["uwaga"],
+      matches: many(500, 190),
+      more,
+    });
+    assert(text.length <= WAKE_CHARS, `${text.length}`);
+    assertStringIncludes(text, "bez szczegółów");
+    assertStringIncludes(text, " do UID 500 włącznie)");
+    assertEquals(text.includes("kolejne nowe elementy"), more);
+  }
+});
+
+Deno.test("wiadomość: twardy limit całości przy długiej instrukcji, uwagach i polach", () => {
+  const fields: Record<string, string> = {};
+  for (let i = 0; i < 100; i++) fields[`pole${i}`] = "p".repeat(500);
+  const text = formatMessage({
+    watchId: "bot/maile",
+    deliveryId: "d",
+    instruction: "i".repeat(2_000),
+    notes: Array.from({ length: WAKE_NOTES }, () => "u".repeat(600)),
+    matches: [
+      { item: { ref: "UID 1", fields, text: "" }, verdicts: [] },
+      ...many(400, 190).slice(1),
+    ],
+    more: true,
+  });
+  assert(text.length <= WAKE_LIMIT, `${text.length}`);
+  assertStringIncludes(text, "1. UID 1\n");
+  assertStringIncludes(text, "uwag w dzienniku demona");
 });
 
 Deno.test("wiadomość: lawina uwag i zapowiedź kolejnej porcji", () => {
