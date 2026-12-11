@@ -3017,6 +3017,67 @@ Deno.test("demon (C1-1): okno ciszy z konfiguracji przeładowanej w trakcie pono
   assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
 });
 
+Deno.test("demon (C2-1): okno ciszy zapisane w trakcie ponownej oceny, bez przeładowania – wybudzenie czeka", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const file = (from: string) =>
+    THURSDAY_PAUSE(from, "23:00") +
+    LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  await Deno.writeTextFile(path, file("20:00"));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  // Plik zmienia się w trakcie oceny; ocena wraca przed kolejnym przeładowaniem.
+  await Deno.writeTextFile(path, file("00:00"));
+  held.release();
+  await run;
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+  assert(env.logs.some((l) => l.includes("w trakcie ponownej oceny")));
+});
+
+Deno.test("demon (C2-1): historia i wątek zmienione w trakcie ponownej oceny – ocena według nowej konfiguracji, bez wysyłki", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  await Deno.writeTextFile(
+    path,
+    base.replace('historia = "1h"', 'historia = "24h"')
+      .replace('watek = "bot-limity"', 'watek = "bot-nowy"'),
+  );
+  held.release();
+  await run;
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  // Następny przebieg ocenia według nowej konfiguracji: sygnał odrzucony.
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.25);
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  assertEquals(d.state.deliveries, []);
+  assert(env.logs.some((l) => l.includes("wycofane przed doręczeniem")));
+});
+
 Deno.test("demon (C1-1): granica okna mija w trakcie składania wybudzenia – sprawdzenie tuż przed wysyłką", async () => {
   const env = await setup();
   const d = await paused(env, "2026-12-11T17:50:00Z");

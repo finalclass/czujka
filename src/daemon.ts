@@ -1105,6 +1105,17 @@ export class Daemon {
             : "źródło czujki nie potwierdza już tego sygnału";
           // Ocena dotyczyła tej wersji; nowsza oceni się sama.
           if (!this.live(delivery)) continue;
+          // Ocena wiąże się z konfiguracją, według której ją wykonano: plik
+          // czytany ponownie; po zmianie czujki (np. okno ciszy, historia,
+          // wątek) wynik przepada, a wpis oceni się według nowej.
+          if (!(await this.fresh(botOf(delivery.watch)))) continue;
+          if (this.current(delivery.watch)?.signature !== watch.signature) {
+            this.log(
+              `${delivery.watch}: konfiguracja zmieniła się w trakcie ponownej oceny ${delivery.id}; ocena powtórzy się według nowej`,
+            );
+            continue;
+          }
+          if (!this.live(delivery)) continue;
           if (reason !== null) {
             await this.abandon(
               delivery,
@@ -1119,8 +1130,8 @@ export class Daemon {
           await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
           continue;
         }
-        // Konfiguracja mogła się zmienić w trakcie ponownej oceny (np. okno
-        // ciszy zaczyna się wcześniej): dalej tylko według aktualnej.
+        // Dalej tylko według aktualnej konfiguracji (po ponownej ocenie –
+        // tej samej, według której oceniono).
         const target = this.current(delivery.watch);
         if (!target) continue;
         batch = this.pauseBatch(target, delivery);
