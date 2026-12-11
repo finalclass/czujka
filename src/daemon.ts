@@ -163,6 +163,9 @@ export async function pollRounds(
   return out;
 }
 
+/** Sygnał przerwania przebiegu doręczania (katalog botów nieczytelny). */
+const STOP = Symbol("stop");
+
 /** Bot, do którego należy czujka (`bot/nazwa`). */
 function botOf(watchId: string): string {
   return watchId.slice(0, watchId.lastIndexOf("/"));
@@ -1072,143 +1075,164 @@ export class Daemon {
    * Wpis wysłany już razem z innymi z okna ciszy nie jest w kolejce.
    */
   private async deliver(): Promise<void> {
-    // Czujki, których wpis zebrany w oknie ciszy czeka (np. na ponowienie po
-    // błędzie porcji): ich późniejsze wpisy czekają za nim, żeby odbiorca nie
-    // dostał nowszych zdarzeń przed zebranymi.
+    // Czujki, których wpis został w kolejce na później (ponowienie, niezapisana
+    // wersja, cisza, odrzucona ocena, błąd wysyłki): ich późniejsze wpisy
+    // czekają za nim do następnego przebiegu, żeby odbiorca nie dostał
+    // nowszych zdarzeń przed starszymi. Wyjątek: sygnał zależny od stanu
+    // (osobny dla każdego okna, z terminem ważności), którego próba jeszcze
+    // nie jest należna – sygnały innych okien nie czekają za nim, bo
+    // wygasłyby w kolejce.
     const held = new Set<string>();
     for (const delivery of [...this.state.deliveries]) {
-      if (!this.live(delivery)) continue;
       if (held.has(delivery.watch)) continue;
-      if (
-        delivery.next > this.now() || !this.durable.has(versionKey(delivery))
-      ) {
-        if (this.collected(this.current(delivery.watch), delivery)) {
-          held.add(delivery.watch);
-        }
-        continue;
+      const due = delivery.next <= this.now() &&
+        this.durable.has(versionKey(delivery));
+      try {
+        await this.deliverOne(delivery);
+      } catch (error) {
+        if (error === STOP) break;
+        throw error;
+      } finally {
+        if (
+          (due || delivery.check === undefined) && this.waiting(delivery)
+        ) held.add(delivery.watch);
       }
-      // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
-      // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
-      // wysyłamy na cel z pamięci).
-      if (!this.listed) break;
+    }
+  }
+
+  /** Jakaś wersja tego wpisu nadal czeka w kolejce. */
+  private waiting(delivery: Delivery): boolean {
+    return this.state.deliveries.some((d) =>
+      d.watch === delivery.watch && d.id === delivery.id
+    );
+  }
+
+  /** Jedna próba doręczenia wpisu ({@link deliver}); `STOP` kończy przebieg. */
+  private async deliverOne(delivery: Delivery): Promise<void> {
+    if (!this.live(delivery)) return;
+    if (
+      delivery.next > this.now() || !this.durable.has(versionKey(delivery))
+    ) {
+      return;
+    }
+    // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
+    // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
+    // wysyłamy na cel z pamięci).
+    if (!this.listed) throw STOP;
+    if (this.expired(delivery)) {
+      await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
+      return;
+    }
+    let batch = [delivery];
+    try {
+      // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
+      // Tak samo w oknie ciszy (zdarzenia są już zebrane, wyjdą po oknie).
+      const before = this.current(delivery.watch);
+      if (before && (this.quietUntil(before) || this.pausedUntil(before))) {
+        return;
+      }
+      if (!(await this.fresh(botOf(delivery.watch)))) return;
+      if (!this.live(delivery)) return;
+      const watch = this.current(delivery.watch);
+      if (!watch || this.quietUntil(watch) || this.pausedUntil(watch)) {
+        return;
+      }
+      // Sygnał zależny od stanu (np. nadwyżka limitów) sprawdzany ponownie
+      // tuż przed każdą próbą: nieaktualny jest wycofywany, nie wysyłany.
+      if (delivery.check !== undefined) {
+        const reason = watch.source.revalidate
+          ? await watch.source.revalidate(delivery.check)
+          : "źródło czujki nie potwierdza już tego sygnału";
+        // Ocena dotyczyła tej wersji; nowsza oceni się sama.
+        if (!this.live(delivery)) return;
+        // Ocena wiąże się z konfiguracją, według której ją wykonano: plik
+        // czytany ponownie; po zmianie czujki (np. okno ciszy, historia,
+        // wątek) wynik przepada, a wpis oceni się według nowej.
+        if (!(await this.fresh(botOf(delivery.watch)))) return;
+        if (this.current(delivery.watch)?.signature !== watch.signature) {
+          this.log(
+            `${delivery.watch}: konfiguracja zmieniła się w trakcie ponownej oceny ${delivery.id}; ocena powtórzy się według nowej`,
+          );
+          return;
+        }
+        if (!this.live(delivery)) return;
+        if (reason !== null) {
+          await this.abandon(
+            delivery,
+            `wycofane przed doręczeniem: ${reason}`,
+          );
+          return;
+        }
+      }
+      // Ponowna ocena i sprawdzanie wątku trwają: termin ważności jeszcze
+      // raz, tuż przed samą wysyłką.
       if (this.expired(delivery)) {
         await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
-        continue;
+        return;
       }
-      let batch = [delivery];
-      try {
-        // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
-        // Tak samo w oknie ciszy (zdarzenia są już zebrane, wyjdą po oknie).
-        const before = this.current(delivery.watch);
-        if (before && (this.quietUntil(before) || this.pausedUntil(before))) {
-          continue;
+      // Dalej tylko według aktualnej konfiguracji (po ponownej ocenie –
+      // tej samej, według której oceniono).
+      const target = this.current(delivery.watch);
+      if (!target) return;
+      batch = this.pauseBatch(target, delivery);
+      let text = redact(batchText(target.id, batch));
+      // Gotowa wiadomość (po ukryciu sekretów) też mieści się w limicie.
+      while (batch.length > 1 && text.length > BATCH_CHARS) {
+        batch = batch.slice(0, -1);
+        text = redact(batchText(target.id, batch));
+      }
+      // Cisza i okno ciszy sprawdzane po przygotowaniu treści, tuż przed
+      // wysyłką: granica mogła minąć w trakcie oceny albo składania porcji.
+      if (this.quietUntil(target) || this.pausedUntil(target)) {
+        batch = [delivery];
+        return;
+      }
+      await this.options.wake(target.thread, text, target.environment);
+      // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
+      // wysyłki zastąpiła wysłaną o tym samym ID, też jest już doręczona –
+      // ale tylko u tego samego adresata (wątek i środowisko z bieżącej
+      // konfiguracji); dla nowego adresata czeka na własną wysyłkę.
+      const latest = this.current(delivery.watch);
+      const same = latest !== undefined && latest.thread === target.thread &&
+        (latest.environment ?? null) === (target.environment ?? null);
+      const ids = new Set(batch.map((d) => d.id));
+      const sent = this.state.deliveries.filter((d) =>
+        batch.includes(d) || (same && ids.has(d.id))
+      );
+      this.state.deliveries = this.state.deliveries.filter((d) =>
+        !sent.includes(d)
+      );
+      for (const d of [...batch, ...sent]) this.durable.delete(versionKey(d));
+      for (const d of batch) {
+        if (d.check !== undefined) {
+          this.markDelivered(d.watch, d.base ?? d.id);
         }
-        if (!(await this.fresh(botOf(delivery.watch)))) continue;
-        if (!this.live(delivery)) continue;
-        const watch = this.current(delivery.watch);
-        if (!watch || this.quietUntil(watch) || this.pausedUntil(watch)) {
-          continue;
-        }
-        // Sygnał zależny od stanu (np. nadwyżka limitów) sprawdzany ponownie
-        // tuż przed każdą próbą: nieaktualny jest wycofywany, nie wysyłany.
-        if (delivery.check !== undefined) {
-          const reason = watch.source.revalidate
-            ? await watch.source.revalidate(delivery.check)
-            : "źródło czujki nie potwierdza już tego sygnału";
-          // Ocena dotyczyła tej wersji; nowsza oceni się sama.
-          if (!this.live(delivery)) continue;
-          // Ocena wiąże się z konfiguracją, według której ją wykonano: plik
-          // czytany ponownie; po zmianie czujki (np. okno ciszy, historia,
-          // wątek) wynik przepada, a wpis oceni się według nowej.
-          if (!(await this.fresh(botOf(delivery.watch)))) continue;
-          if (this.current(delivery.watch)?.signature !== watch.signature) {
-            this.log(
-              `${delivery.watch}: konfiguracja zmieniła się w trakcie ponownej oceny ${delivery.id}; ocena powtórzy się według nowej`,
-            );
-            continue;
-          }
-          if (!this.live(delivery)) continue;
-          if (reason !== null) {
-            await this.abandon(
-              delivery,
-              `wycofane przed doręczeniem: ${reason}`,
-            );
-            continue;
-          }
-        }
-        // Ponowna ocena i sprawdzanie wątku trwają: termin ważności jeszcze
-        // raz, tuż przed samą wysyłką.
-        if (this.expired(delivery)) {
-          await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
-          continue;
-        }
-        // Dalej tylko według aktualnej konfiguracji (po ponownej ocenie –
-        // tej samej, według której oceniono).
-        const target = this.current(delivery.watch);
-        if (!target) continue;
-        batch = this.pauseBatch(target, delivery);
-        let text = redact(batchText(target.id, batch));
-        // Gotowa wiadomość (po ukryciu sekretów) też mieści się w limicie.
-        while (batch.length > 1 && text.length > BATCH_CHARS) {
-          batch = batch.slice(0, -1);
-          text = redact(batchText(target.id, batch));
-        }
-        // Cisza i okno ciszy sprawdzane po przygotowaniu treści, tuż przed
-        // wysyłką: granica mogła minąć w trakcie oceny albo składania porcji.
-        if (this.quietUntil(target) || this.pausedUntil(target)) {
-          batch = [delivery];
-          continue;
-        }
-        await this.options.wake(target.thread, text, target.environment);
-        // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
-        // wysyłki zastąpiła wysłaną o tym samym ID, też jest już doręczona –
-        // ale tylko u tego samego adresata (wątek i środowisko z bieżącej
-        // konfiguracji); dla nowego adresata czeka na własną wysyłkę.
-        const latest = this.current(delivery.watch);
-        const same = latest !== undefined && latest.thread === target.thread &&
-          (latest.environment ?? null) === (target.environment ?? null);
-        const ids = new Set(batch.map((d) => d.id));
-        const sent = this.state.deliveries.filter((d) =>
-          batch.includes(d) || (same && ids.has(d.id))
-        );
-        this.state.deliveries = this.state.deliveries.filter((d) =>
-          !sent.includes(d)
-        );
-        for (const d of [...batch, ...sent]) this.durable.delete(versionKey(d));
-        for (const d of batch) {
-          if (d.check !== undefined) {
-            this.markDelivered(d.watch, d.base ?? d.id);
-          }
-        }
+      }
+      this.log(
+        `${delivery.watch}: doręczono wybudzenie ${[...ids].join(", ")}`,
+      );
+      for (const d of sent) {
+        if (batch.includes(d)) continue;
         this.log(
-          `${delivery.watch}: doręczono wybudzenie ${[...ids].join(", ")}`,
+          `${d.watch}: nowsza wersja wybudzenia ${d.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
         );
-        for (const d of sent) {
-          if (batch.includes(d)) continue;
-          this.log(
-            `${d.watch}: nowsza wersja wybudzenia ${d.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
-          );
-        }
-        for (const d of this.state.deliveries) {
-          if (!ids.has(d.id)) continue;
-          this.log(
-            `${d.watch}: nowsza wersja wybudzenia ${d.id} czeka na wysyłkę do zmienionego adresata`,
-          );
-        }
-      } catch (error) {
-        // Po błędzie wysyłki dalsze wpisy tej czujki czekają do następnego
-        // przebiegu: nowsze nie wyprzedzają niedoręczonych.
-        held.add(delivery.watch);
-        for (const d of batch) {
-          d.attempts++;
-          d.error = message(error);
-          d.next = this.now() + backoff(d.attempts, 30_000);
-          this.log(
-            `${d.watch}: nie doręczono ${d.id} (${d.attempts}. próba): ${d.error}`,
-          );
-        }
       }
-      await this.persist();
+      for (const d of this.state.deliveries) {
+        if (!ids.has(d.id)) continue;
+        this.log(
+          `${d.watch}: nowsza wersja wybudzenia ${d.id} czeka na wysyłkę do zmienionego adresata`,
+        );
+      }
+    } catch (error) {
+      for (const d of batch) {
+        d.attempts++;
+        d.error = message(error);
+        d.next = this.now() + backoff(d.attempts, 30_000);
+        this.log(
+          `${d.watch}: nie doręczono ${d.id} (${d.attempts}. próba): ${d.error}`,
+        );
+      }
     }
+    await this.persist();
   }
 }

@@ -3314,3 +3314,41 @@ Deno.test("demon (cisza): błąd obliczenia okien w trakcie pracy – wybudzenia
   await d.tick();
   assertEquals(env.woken.length, 1);
 });
+
+Deno.test("demon (C3-1): odrzucony wynik oceny pierwszego wpisu wstrzymuje dalsze wpisy czujki – kolejność zachowana", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache, LIMITS_BETA).replace(
+    'waznosc = "15m"',
+    'waznosc = "2h"',
+  );
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  const order = d.state.deliveries.map((x) => x.id);
+  env.wakeFails.value = false;
+  for (const x of d.state.deliveries) x.next = env.clock.now;
+  // Ocena pierwszego wpisu wstrzymana; w tym czasie zmienia się tylko wątek.
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  await Deno.writeTextFile(
+    path,
+    base.replace('watek = "bot-limity"', 'watek = "bot-limity-2"'),
+  );
+  held.release();
+  await run;
+  assertEquals(env.woken, [], "drugi nie wyprzedza pierwszego");
+  assertEquals(d.state.deliveries.map((x) => x.id), order);
+  await d.tick();
+  assertEquals(
+    env.woken.map((w) => [w.thread, w.text.match(/Dostawa: (\S+)/)![1]]),
+    order.map((id) => ["bot-limity-2", id]),
+    env.logs.join("\n"),
+  );
+});
