@@ -92,8 +92,17 @@ export function validateState(value: unknown): State {
   return value as unknown as State;
 }
 
+const why = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+
 export class StateStore {
   private queue: Promise<void> = Promise.resolve();
+  /**
+   * Odzyskiwanie, którego znacznika nie dało się zapisać: trzymane w pamięci,
+   * a {@link save} najpierw ponawia zapis znacznika (stan nie trafi na dysk bez
+   * trwałego znacznika).
+   */
+  private unsaved: string | undefined;
 
   constructor(
     readonly dir: string,
@@ -116,7 +125,9 @@ export class StateStore {
    * Bieżący plik, a gdy zły – poprzedni. Gdy oba złe: trwale zapisuje znacznik
    * odzyskiwania (stałe {@link LOST_DAYS} dni wstecz; istniejący zostaje), potem
    * odkłada złe pliki na bok i zwraca pusty stan. Czujki nadrobią ten czas z
-   * uwagą dla bota (patrz {@link recovery}). Nigdy cichy reset.
+   * uwagą dla bota (patrz {@link recovery}). Nigdy cichy reset. Plik, którego
+   * nie da się odczytać (np. brak praw, błąd we/wy), jest traktowany jak zły:
+   * demon wstaje (z nadrabianiem), zamiast się zatrzymać.
    */
   async load(repair = true): Promise<State> {
     const problems: string[] = [];
@@ -130,7 +141,8 @@ export class StateStore {
           missing++;
           continue;
         }
-        throw error;
+        problems.push(`nieczytelny plik stanu ${path}: ${why(error)}`);
+        continue;
       }
       try {
         const state = validateState(JSON.parse(text));
@@ -150,22 +162,38 @@ export class StateStore {
     if (!repair) throw new Error(problems.join("; "));
     // Znacznik przed odłożeniem plików: przerwa w tym miejscu nie gubi nadrabiania.
     if (await this.recovery() === undefined) {
-      await this.writeDurable(
-        this.recoveryPath,
-        JSON.stringify({
-          since: new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString(),
-        }) + "\n",
-      );
+      const since = new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString();
+      try {
+        await this.writeRecovery(since);
+      } catch (error) {
+        // Złe pliki zostają na miejscu: następny start znów wykryje utratę.
+        this.unsaved = since;
+        this.log(
+          `czujka: ${
+            problems.join("; ")
+          }; nie zapisano znacznika ${this.recoveryPath} (${
+            why(error)
+          }); nadrabianie ${LOST_DAYS} dni, stan nie będzie zapisywany do skutku`,
+        );
+        return emptyState();
+      }
     }
     const suffix = `zepsuty-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     for (const path of [this.path, this.previous]) {
       try {
         await Deno.rename(path, `${path}.${suffix}`);
       } catch (error) {
-        if (!(error instanceof Deno.errors.NotFound)) throw error;
+        // Znacznik już trwały: plik, którego nie da się odłożyć, zostaje.
+        if (!(error instanceof Deno.errors.NotFound)) {
+          this.log(`czujka: nie odłożono ${path}: ${why(error)}`);
+        }
       }
     }
-    await this.fsync(this.dir);
+    try {
+      await this.fsync(this.dir);
+    } catch (error) {
+      this.log(`czujka: fsync ${this.dir}: ${why(error)}`);
+    }
     this.log(
       `czujka: ${
         problems.join("; ")
@@ -176,16 +204,16 @@ export class StateStore {
 
   /**
    * Trwające odzyskiwanie po utracie stanu: od kiedy czujki mają nadrabiać (ISO).
-   * Nieczytelny znacznik = odzyskiwanie od {@link LOST_DAYS} dni wstecz (w razie
-   * wątpliwości nadrabiamy).
+   * Nieczytelny znacznik (zły JSON, brak praw, błąd we/wy) = odzyskiwanie od
+   * {@link LOST_DAYS} dni wstecz (w razie wątpliwości nadrabiamy).
    */
   async recovery(): Promise<string | undefined> {
-    let text: string;
+    let text = "";
     try {
       text = await Deno.readTextFile(this.recoveryPath);
     } catch (error) {
-      if (error instanceof Deno.errors.NotFound) return undefined;
-      throw error;
+      if (error instanceof Deno.errors.NotFound) return this.unsaved;
+      this.log(`czujka: odczyt ${this.recoveryPath}: ${why(error)}`);
     }
     try {
       const since = JSON.parse(text)?.since;
@@ -209,6 +237,14 @@ export class StateStore {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
     await this.fsync(this.dir);
+    this.unsaved = undefined;
+  }
+
+  private writeRecovery(since: string): Promise<void> {
+    return this.writeDurable(
+      this.recoveryPath,
+      JSON.stringify({ since }) + "\n",
+    );
   }
 
   /** Plik tymczasowy, fsync, rename, fsync katalogu. */
@@ -237,6 +273,10 @@ export class StateStore {
             error instanceof Error ? error.message : error
           }); nie zapisano`,
         );
+      }
+      if (this.unsaved) {
+        await this.writeRecovery(this.unsaved);
+        this.unsaved = undefined;
       }
       await Deno.mkdir(this.dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.path}.tmp`;

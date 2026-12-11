@@ -163,3 +163,69 @@ Deno.test("stan: znacznik odzyskiwania zapisany trwale przed odłożeniem złych
   await Deno.writeTextFile(again.recoveryPath, "{");
   assert(await again.recovery());
 });
+
+Deno.test("stan: nieczytelne pliki stanu i znacznika nie przerywają startu", async () => {
+  const dir = await Deno.makeTempDir();
+  const logs: string[] = [];
+  const store = new StateStore(dir, (l) => logs.push(l));
+  // Nieczytelny znacznik = nadrabianie 7 dni.
+  await Deno.writeTextFile(store.recoveryPath, "{}");
+  await Deno.chmod(store.recoveryPath, 0o000);
+  const since = await store.recovery();
+  assert(
+    since && Date.now() - Date.parse(since) >= LOST_DAYS * 86_400_000 - 5_000,
+  );
+  await store.finishRecovery();
+  assertEquals(await store.recovery(), undefined);
+  // Nieczytelny bieżący plik: start z poprzedniego.
+  await store.save(marked("stary"));
+  await store.save(marked("nowy"));
+  await Deno.chmod(store.path, 0o000);
+  assertEquals((await store.load()).dirError, "stary");
+  // Oba nieczytelne: odłożone, znacznik, pusty stan.
+  await Deno.chmod(store.previous, 0o000);
+  assertEquals(await store.load(), emptyState());
+  assert(await store.recovery());
+  await assertRejects(() => Deno.stat(store.path), Deno.errors.NotFound);
+  assert(
+    logs.some((l) => l.includes("nieczytelny plik stanu")),
+    logs.join("\n"),
+  );
+});
+
+Deno.test("stan: znacznika nie da się zapisać – nadrabianie w pamięci, złe pliki zostają, stan nie trafia na dysk bez znacznika", async () => {
+  const dir = await Deno.makeTempDir();
+  const broken = { value: true };
+  class Full extends StateStore {
+    protected override async fsync(path: string): Promise<void> {
+      if (broken.value && path.endsWith("odzyskiwanie.json.tmp")) {
+        throw new Error("błąd we/wy");
+      }
+      await super.fsync(path);
+    }
+  }
+  const store = new Full(dir, () => {});
+  await Deno.writeTextFile(store.path, "{zły");
+  assertEquals(await store.load(), emptyState());
+  const since = await store.recovery();
+  assert(since, "nadrabianie w pamięci");
+  assertEquals(
+    await Deno.readTextFile(store.path),
+    "{zły",
+    "zły plik na miejscu",
+  );
+  await assertRejects(() => store.save(marked("x")));
+  assertEquals(
+    await Deno.readTextFile(store.path),
+    "{zły",
+    "bez znacznika nie zapisano",
+  );
+  broken.value = false;
+  await store.save(marked("x"));
+  assertEquals(
+    await new StateStore(dir).recovery(),
+    since,
+    "znacznik trwały przed stanem",
+  );
+  assertEquals((await store.load()).dirError, "x");
+});

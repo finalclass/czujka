@@ -774,3 +774,30 @@ Deno.test("demon: utrata stanu – czujka z chwilowo błędnego pliku też nadra
     "nowa czujka: punkt startowy, bez budzenia",
   );
 });
+
+Deno.test("demon: nieczytelne pliki stanu albo znacznik nie zatrzymują demona; nadrabianie", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  const data = `${env.dir}/dane`;
+  await Deno.chmod(`${data}/stan.json`, 0o000);
+  await Deno.chmod(`${data}/stan.prev.json`, 0o000);
+  env.server.add(2, mail({ subject: "W czasie awarii" }));
+  const again = await env.daemon();
+  await again.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[1].text, "Ciągłość przerwana");
+  assertStringIncludes(env.woken[1].text, "W czasie awarii");
+  // Znacznik bez praw do odczytu przy dobrym stanie: start, zdjęcie znacznika.
+  const marker = `${data}/odzyskiwanie.json`;
+  await Deno.writeTextFile(marker, "{}");
+  await Deno.chmod(marker, 0o000);
+  const third = await env.daemon();
+  later(env);
+  await third.tick();
+  await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+  assertEquals(env.woken.length, 2);
+});
