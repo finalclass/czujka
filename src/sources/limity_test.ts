@@ -2728,6 +2728,29 @@ Deno.test("limity prognoza (cisza, C1-6): odległy reset nie liczy granic okien 
   assert(took < 300, `${Math.round(took)} ms`);
 });
 
+Deno.test("limity prognoza (C2-2): reset poza horyzontem przy oknach ciszy – bez prognozy i rezerwy liczonych z ciszą", () => {
+  const now = T0 + 26 * HOUR;
+  const reset = now + 74 * HOUR;
+  const seg = segment(reset, 26, (h) => 20 + 0.5 * h);
+  const run = (p: ReturnType<typeof withPauses>) =>
+    forecast(
+      seg,
+      [],
+      combine([reading(seg.samples.at(-1)![1], reset, now)], now, p),
+      now,
+      p,
+    );
+  const f = run(withPauses([pause(TUE, 6, TUE, 18), pause(5, 18, 6, 20)]));
+  assertEquals(f.ok, false);
+  assertStringIncludes(f.reason!, "reset za 74 h");
+  assertEquals(f.projected, undefined);
+  assertEquals(f.reserve, undefined);
+  assertEquals(f.reserveRaw, undefined);
+  // Bez okien ciszy rachunek jak dotąd (cisza nie zawyża prognozy).
+  const plain = run(config().params);
+  assert(plain.projected !== undefined && plain.reserve !== undefined);
+});
+
 Deno.test("limity konfig (C1-6, runda 2): horyzont najwyżej rok – obliczenia okien do resetu ograniczone", () => {
   rejects(
     CONFIG.replace('horyzont = "48h"', 'horyzont = "999999d"'),

@@ -481,14 +481,21 @@ function forecastRaw(
     p.pauses?.length && !beyond
       ? { usefulMs: active(now, m.reset), ...pauseStartOf(p, now, m.reset) }
       : {};
+  // Reset poza horyzontem przy oknach ciszy: prognoza bez granic okien
+  // liczyłaby ciszę jako pracę – w raporcie bez prognozy i rezerwy.
+  const shown = !beyond || !p.pauses?.length;
   const numbers = {
     ...withReset,
     ...quality,
     used,
     ratePerDay: round1(perDay),
-    projected: round1(projected),
-    reserve: round1(reserve),
-    reserveRaw: reserve,
+    ...(shown
+      ? {
+        projected: round1(projected),
+        reserve: round1(reserve),
+        reserveRaw: reserve,
+      }
+      : {}),
     ...paused,
   };
   if (beyond) {
