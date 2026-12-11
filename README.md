@@ -219,14 +219,21 @@ szabat = { szerokosc = 48.0, dlugosc = 10.0, margines = 10 }   # minuty
 ```
 
 Dni: `pn wt sr cz pt sb nd` (także z polskimi znakami), listy po przecinku i
-zakresy. Przebieg `o` pominięty przez postój albo ciszę wykonuje się raz, nie
-tyle razy, ile terminów minęło. W ciszy czujka nie sprawdza źródła i nie budzi;
-wybudzenia z kolejki czekają. Po ciszy jeden przebieg nadrabia wszystko jednym
-wybudzeniem. Szabat trwa od zachodu słońca w piątek (minus margines) do zachodu
-w sobotę (plus margines) we wskazanym miejscu. Wszystko jest liczone z bieżącej
-chwili w podanej strefie, więc zmiana czasu ani zmiana strefy w pliku niczego
-nie gubią ani nie dublują; zmiana `co`/`o`/`strefa` przelicza następny termin
-(najwyżej jeden dodatkowy przebieg).
+zakresy. Przebieg `o` pominięty przez postój, ciszę albo długi poprzedni
+przebieg wykonuje się raz, nie tyle razy, ile terminów minęło (następny termin
+liczy się od chwili odczytu źródła). Nowa czujka z `o` sprawdza źródło dopiero o
+pierwszym terminie; od razu (także w ciszy, bez budzenia) ustala tylko punkt „od
+teraz” poczty i Zulipa, gdy plik nie podaje `start_uid`/`start_id`. W ciszy
+czujka nie sprawdza źródła i nie budzi; wybudzenia z kolejki czekają. Po ciszy
+jeden przebieg nadrabia wszystko jednym wybudzeniem. Szabat trwa od zachodu
+słońca w piątek (minus margines) do zachodu w sobotę (plus margines) we
+wskazanym miejscu. Wszystko jest liczone z bieżącej chwili w podanej strefie,
+więc zmiana czasu ani zmiana strefy w pliku niczego nie gubią ani nie dublują;
+zmiana `co`/`o`/`strefa` przelicza następny termin (najwyżej jeden dodatkowy
+przebieg). Ustawienia, przy których cisza nie miałaby końca (np. godziny
+aktywności w całości w szabat) albo miejsce, gdzie w niektóre dni słońce nie
+zachodzi, są błędem pliku (`sprawdz`, dziennik i status demona). Gdy końca ciszy
+nie da się wyznaczyć, demon sprawdza ją co kwadrans i odnotowuje to w dzienniku.
 
 ## Polecenia
 

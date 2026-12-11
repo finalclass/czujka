@@ -118,8 +118,14 @@ export const connectTls: Connect = (hostname, port) =>
 
 export class MailSource implements Source {
   readonly description: string;
-  /** Pierwszy przebieg ustala punkt „od teraz” (bez wybudzenia). */
-  readonly startsNow = true;
+  /**
+   * Pierwszy przebieg ustala punkt „od teraz” (bez wybudzenia), chyba że plik
+   * podaje jawny punkt startowy (`start_uid`): wtedy to zwykły przebieg i czujka z
+   * harmonogramem czeka do pierwszego terminu.
+   */
+  get startsNow(): boolean {
+    return this.config.start_uid === undefined;
+  }
 
   constructor(
     private readonly config: MailConfig,

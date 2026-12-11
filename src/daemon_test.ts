@@ -1383,3 +1383,69 @@ godziny = "06:00-22:00"
   await d.tick();
   assertEquals(env.woken.length, 1, "bez powtórki");
 });
+
+const ZULIP_TIMED = (start: string, extra = "") => `
+[[czujka]]
+nazwa = "czat"
+watek = "bot-alfa"
+strefa = "UTC"
+o = ["07:00"]
+wiadomosc = "Sprawdź czat."
+${extra}
+
+[czujka.zrodlo]
+typ = "zulip"
+konto = "przyklad.zulip"
+kanal = "kanal-testowy"
+${start}
+`;
+
+Deno.test("demon: jawny punkt startowy przy stałych godzinach czeka do terminu – zulip i poczta (R1-4)", async () => {
+  for (const kind of ["zulip", "poczta"]) {
+    const env = await setup();
+    env.clock.now = iso("2026-12-10T10:00:00Z");
+    env.zulip.push({ id: 1, subject: "a" }, { id: 2, subject: "b" });
+    env.server.add(1, mail({}));
+    env.server.add(2, mail({}));
+    await Deno.writeTextFile(
+      `${env.bots}/alfa/czujki.toml`,
+      kind === "zulip"
+        ? ZULIP_TIMED("start_id = 0")
+        : TIMED(`strefa = "UTC"\no = ["07:00"]`, "").replace(
+          `konto = "przyklad.mail"`,
+          `konto = "przyklad.mail"\nstart_uid = 0`,
+        ),
+    );
+    const d = await env.daemon();
+    await d.tick();
+    const id = kind === "zulip" ? "alfa/czat" : "alfa/maile";
+    assertEquals(env.woken, [], `${kind}: nie sprawdza przed terminem`);
+    assertEquals(d.state.watches[id].next, iso("2026-12-11T07:00:00Z"));
+    env.clock.now = iso("2026-12-11T07:00:00Z");
+    await d.tick();
+    assertEquals(env.woken.length, 1, kind);
+    assertStringIncludes(env.woken[0].text, "Nowe elementy: 2.");
+  }
+});
+
+Deno.test("demon: punkt „od teraz” ustalany także w ciszy – wiadomości z czasu ciszy nie giną", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T23:00:00Z");
+  env.zulip.push({ id: 1, subject: "stara" });
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    ZULIP_TIMED("", `[czujka.cisza]\ngodziny = "06:00-22:00"`),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  assert(d.state.watches["alfa/czat"].cursor !== null, "punkt ustalony");
+  env.clock.now = iso("2026-12-11T02:00:00Z");
+  env.zulip.push({ id: 2, subject: "w ciszy" });
+  await d.tick();
+  assertEquals(env.woken, []);
+  env.clock.now = iso("2026-12-11T07:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "Nowe elementy: 1.");
+  assertStringIncludes(env.woken[0].text, "wiadomość 2");
+});
