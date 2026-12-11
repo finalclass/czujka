@@ -11,7 +11,13 @@ import { runChain } from "./filters/filter.ts";
 import { digest } from "./hash.ts";
 import { formatMessage, type Match } from "./message.ts";
 import { redact } from "./secrets.ts";
-import type { State, StateStore, WatchState } from "./state.ts";
+import type {
+  Delivery,
+  State,
+  StateStore,
+  WatchState,
+  Withdrawal,
+} from "./state.ts";
 import type { PollResult } from "./types.ts";
 import type { Waker } from "./wake.ts";
 
@@ -54,20 +60,42 @@ function message(error: unknown): string {
   );
 }
 
-/** ID z zawartości: ten sam przebieg (czujka, skrzynka, elementy, uwagi) daje to samo ID. */
+/**
+ * ID z zawartości: ten sam przebieg (czujka, skrzynka, elementy, uwagi) daje to
+ * samo ID. Elementy z danymi do ponownej oceny (sygnały limitów) wnoszą też te
+ * dane: inna treść przy tym samym `ref` (np. nowy zakres przy tym samym
+ * budżecie) to inna dostawa, a nie duplikat czekającej. ID pozostałych źródeł
+ * się nie zmienia.
+ */
 export function deliveryId(
   watchId: string,
   result: PollResult,
 ): Promise<string> {
+  const checks = result.items.flatMap((i) =>
+    i.check !== undefined ? [i.checkId ?? i.check] : []
+  );
   return digest(
     JSON.stringify([
       watchId,
       result.origin ?? "",
       result.items.map((i) => i.ref),
       result.notes,
+      ...(checks.length ? [checks] : []),
     ]),
   );
 }
+
+/** Najwyżej tyle zaległych wycofań na czujkę (starsze i tak nic już nie znaczą). */
+const MAX_WITHDRAWALS = 100;
+
+/** Najwyżej tyle zapamiętanych doręczonych sygnałów na czujkę. */
+const MAX_DELIVERED = 100;
+
+/**
+ * Klucz konkretnej wersji wpisu kolejki: gotowość do wysyłki i operacje w
+ * toku dotyczą wersji, nie samego ID.
+ */
+const versionKey = (d: Delivery) => `${d.id}\u0000${d.version ?? ""}`;
 
 /** Kursor nadrabiania po utracie stanu (`{ since }`): czujka jeszcze nie nadrobiła. */
 function isRestore(cursor: unknown): boolean {
@@ -144,8 +172,13 @@ export class Daemon {
     Watch,
     { from: number; state: QuietState }
   >();
-  /** Wybudzenia już trwale zapisane; tylko te wolno wysyłać. */
+  /**
+   * Wersje wpisów kolejki już trwale zapisane ({@link versionKey}); tylko te
+   * wolno wysyłać.
+   */
   private readonly durable = new Set<string>();
+  /** Ostatnio nadana wersja wpisu kolejki. */
+  private lastVersion = 0;
   private lastBeat = 0;
   /** Trwa odzyskiwanie po utracie stanu: od kiedy czujki nadrabiają (ISO). */
   private recovery: string | undefined;
@@ -163,7 +196,69 @@ export class Daemon {
   async start(): Promise<void> {
     this.state = await this.options.store.load();
     this.recovery = await this.options.store.recovery();
-    for (const d of this.state.deliveries) this.durable.add(d.id);
+    for (const d of this.state.deliveries) {
+      this.durable.add(versionKey(d));
+      this.lastVersion = Math.max(this.lastVersion, d.version ?? 0);
+    }
+  }
+
+  /** Nowa, rosnąca wersja wpisu kolejki (zwykle chwila zgłoszenia). */
+  private nextVersion(): number {
+    this.lastVersion = Math.max(this.now(), this.lastVersion + 1);
+    return this.lastVersion;
+  }
+
+  /** Ta wersja wpisu wciąż jest w kolejce (nie zastąpiona, nie usunięta). */
+  private live(delivery: Delivery): boolean {
+    return this.state.deliveries.includes(delivery);
+  }
+
+  /**
+   * Stan czujki z migawki `ws` z aktualną listą zaległych wycofań (mogły
+   * przybyć w trakcie przebiegu).
+   */
+  private withPending(id: string, ws: WatchState): WatchState {
+    const { withdrawals: _, delivered: __, ...rest } = ws;
+    const list = this.state.watches[id]?.withdrawals;
+    const delivered = this.state.watches[id]?.delivered;
+    return {
+      ...rest,
+      ...(list?.length ? { withdrawals: list } : {}),
+      ...(delivered?.length ? { delivered } : {}),
+    };
+  }
+
+  /** Ile razy doręczono sygnał o tym ID z treści. */
+  private deliveredCount(watchId: string, base: string): number {
+    return this.state.watches[watchId]?.delivered?.find((e) => e[0] === base)
+      ?.[1] ?? 0;
+  }
+
+  /** Zapamiętuje doręczenie sygnału (zapis razem z usunięciem z kolejki). */
+  private markDelivered(watchId: string, base: string): void {
+    const ws = this.state.watches[watchId];
+    if (!ws) return;
+    const count = this.deliveredCount(watchId, base);
+    this.state.watches[watchId] = {
+      ...ws,
+      delivered: [
+        ...(ws.delivered ?? []).filter((e) => e[0] !== base),
+        [base, count + 1] as [string, number],
+      ].slice(-MAX_DELIVERED),
+    };
+  }
+
+  /** Nakłada zaległe wycofania na kursor (źródło dopasowuje wersję). */
+  private applyWithdrawals(
+    watch: Watch,
+    cursor: unknown,
+    list: Withdrawal[] | undefined,
+  ): unknown {
+    if (!watch.source.withdraw) return cursor;
+    for (const w of list ?? []) {
+      cursor = watch.source.withdraw(cursor, w.check, w.version);
+    }
+    return cursor;
   }
 
   watches(): Watch[] {
@@ -518,7 +613,7 @@ export class Daemon {
       this.log(
         `${d.watch}: czujki już nie ma, usunięto niedoręczone wybudzenie ${d.id}`,
       );
-      this.durable.delete(d.id);
+      this.durable.delete(versionKey(d));
       return false;
     });
     if (kept.length !== this.state.deliveries.length) {
@@ -591,7 +686,9 @@ export class Daemon {
     const now = this.now();
     if (
       !this.delivering &&
-      this.state.deliveries.some((d) => d.next <= now && this.durable.has(d.id))
+      this.state.deliveries.some((d) =>
+        d.next <= now && this.durable.has(versionKey(d))
+      )
     ) {
       this.delivering = this.deliver().finally(
         () => (this.delivering = undefined),
@@ -599,12 +696,15 @@ export class Daemon {
     }
   }
 
-  /** Zapis stanu; wybudzenia z zapisanej wersji stają się gotowe do wysyłki. */
+  /**
+   * Zapis stanu; wersje wpisów kolejki z zapisanej treści stają się gotowe do
+   * wysyłki (wersja zastępująca wpis o tym samym ID – dopiero po jej zapisie).
+   */
   private async persist(): Promise<boolean> {
-    const ids = this.state.deliveries.map((d) => d.id);
+    const keys = this.state.deliveries.map(versionKey);
     try {
       await this.options.store.save(this.state);
-      for (const id of ids) this.durable.add(id);
+      for (const key of keys) this.durable.add(key);
       return true;
     } catch (error) {
       this.log(`czujka: nie zapisano stanu: ${message(error)}`);
@@ -660,12 +760,12 @@ export class Daemon {
       if (await this.stale(watch)) return;
       const failures = ws.failures + 1;
       const text = message(error);
-      this.state.watches[watch.id] = {
+      this.state.watches[watch.id] = this.withPending(watch.id, {
         ...ws,
         failures,
         error: text,
         next: this.now() + backoff(failures),
-      };
+      });
       this.log(
         `${watch.id}: błąd ustalania punktu w ciszy (${failures}. z rzędu): ${text}`,
       );
@@ -674,13 +774,13 @@ export class Daemon {
     }
     if (await this.stale(watch)) return;
     const { error: _, ...rest } = ws;
-    this.state.watches[watch.id] = {
+    this.state.watches[watch.id] = this.withPending(watch.id, {
       ...rest,
       cursor,
       failures: 0,
       next: Math.min(ws.next, this.now()),
       plan: watch.plan,
-    };
+    });
     this.log(
       `${watch.id}: punkt ustalony w ciszy; stan zgłosi przebieg po ciszy`,
     );
@@ -697,7 +797,11 @@ export class Daemon {
     let result: PollResult;
     const matches: Match[] = [];
     try {
-      result = await pollRounds(watch, ws.cursor);
+      // Zaległe wycofania (zapisane trwale) nakładane przed odczytem.
+      result = await pollRounds(
+        watch,
+        this.applyWithdrawals(watch, ws.cursor, ws.withdrawals),
+      );
       for (const item of result.items) {
         const chain = await runChain(watch.filters, item);
         const labels = chain.verdicts.map((v) => v.label).join("; ") ||
@@ -713,12 +817,12 @@ export class Daemon {
       if (await this.stale(watch)) return;
       const failures = ws.failures + 1;
       const text = message(error);
-      this.state.watches[watch.id] = {
+      this.state.watches[watch.id] = this.withPending(watch.id, {
         ...ws,
         failures,
         error: text,
         next: this.now() + backoff(failures),
-      };
+      });
       this.log(`${watch.id}: błąd źródła (${failures}. z rzędu): ${text}`);
       await this.persist();
       return;
@@ -754,61 +858,217 @@ export class Daemon {
       next.error = `przerwano w połowie porcji: ${message(result.error)}`;
       this.log(`${watch.id}: ${next.error} (${failures}. z rzędu)`);
     }
-    if (matches.length || notes.length) {
-      const id = await deliveryId(watch.id, { ...result, notes });
-      if (!this.state.deliveries.some((d) => d.id === id)) {
-        this.state.deliveries.push({
-          id,
-          watch: watch.id,
-          text: redact(formatMessage({
-            watchId: watch.id,
-            deliveryId: id,
-            instruction: watch.instruction,
-            origin: result.origin,
-            matches,
-            notes,
-            more: result.more,
-            heading: result.heading,
-          })),
-          created: this.now(),
-          attempts: 0,
-          next: this.now(),
-        });
+    // Źródło z osobnymi elementami (np. sygnały limitów): każdy element to
+    // osobne wybudzenie z własnym terminem ważności i danymi do ponownej oceny.
+    const separate = watch.source.separate === true && matches.length > 0;
+    const groups = separate
+      ? matches.map((m) => [m])
+      : matches.length || notes.length
+      ? [matches]
+      : [];
+    // Najpierw wszystkie wpisy (ID, treść, wersja), dopiero potem – bez
+    // `await` pomiędzy – wstawienie całej partii i podmiana kursora: zapis
+    // zlecony w międzyczasie przez inną operację (np. koniec dostawy) nie
+    // utrwali części partii ze starym kursorem.
+    const ids: string[] = [];
+    for (const group of groups) {
+      const part = separate
+        ? { ...result, items: group.map((m) => m.item), notes }
+        : { ...result, notes };
+      ids.push(await deliveryId(watch.id, part));
+    }
+    groups.forEach((group, n) => {
+      const expires = separate ? group[0].item.expires : result.expires;
+      const check = separate ? group[0].item.check : undefined;
+      // Sygnał zależny od stanu o treści już doręczonej: ID z numerem
+      // kolejnym (czekający wpis o tym ID nadal zostaje zastąpiony).
+      const base = ids[n];
+      const count = check !== undefined
+        ? this.deliveredCount(watch.id, base)
+        : 0;
+      const id = count ? `${base}-${count}` : base;
+      const version = (separate ? group[0].item.version : undefined) ??
+        this.nextVersion();
+      const text = redact(formatMessage({
+        watchId: watch.id,
+        deliveryId: id,
+        instruction: watch.instruction,
+        origin: result.origin,
+        matches: group,
+        notes,
+        more: result.more,
+        heading: result.heading,
+      }));
+      const entry: Delivery = {
+        id,
+        watch: watch.id,
+        text,
+        created: this.now(),
+        attempts: 0,
+        next: this.now(),
+        ...(expires !== undefined ? { expires } : {}),
+        ...(check !== undefined ? { check } : {}),
+        version,
+        ...(id !== base ? { base } : {}),
+      };
+      const index = this.state.deliveries.findIndex((d) => d.id === id);
+      if (index < 0) this.state.deliveries.push(entry);
+      else if (expires !== undefined || check !== undefined) {
+        // Sygnał zależny od stanu (z terminem ważności) zgłoszony ponownie,
+        // gdy poprzedni o tym samym ID jeszcze czeka: nowa wersja wpisu (nowa
+        // treść i termin ważności) zastępuje starą na jej miejscu w kolejce.
+        // Operacje w toku dla starej wersji jej nie dotkną, a wysłać ją wolno
+        // dopiero po trwałym zapisie. Próba od razu.
+        const old = this.state.deliveries[index];
+        this.state.deliveries[index] = {
+          ...entry,
+          created: old.created,
+          attempts: old.attempts,
+          ...(old.error !== undefined ? { error: old.error } : {}),
+        };
+        this.log(`${watch.id}: wybudzenie ${id} zastąpione nową wersją`);
       }
       next.lastWake = at;
       this.log(
-        `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${matches.length})`,
+        `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${group.length})`,
       );
-    }
+    });
+    // Wycofania zaległe i te z czasu przebiegu (np. wygaśnięcie starej wersji)
+    // nakładane na nowy kursor; źródło dotyka tylko zgłoszenia o tej samej
+    // wersji, więc nowsze zgłoszenie z tego przebiegu zostaje.
+    next.cursor = this.applyWithdrawals(
+      watch,
+      next.cursor,
+      this.state.watches[watch.id]?.withdrawals,
+    );
     // Kursor i kolejka w jednym zapisie; wysyłka dopiero po nim.
+    const delivered = this.state.watches[watch.id]?.delivered;
+    if (delivered?.length) next.delivered = delivered;
     this.state.watches[watch.id] = next;
     await this.persist();
     this.kick();
   }
 
   /** Ponawia bez końca, z przerwą do 30 min; porzucić może tylko operator (`czujka porzuc`). */
+  private expired(delivery: Delivery): boolean {
+    return delivery.expires !== undefined && this.now() >= delivery.expires;
+  }
+
+  /**
+   * Usuwa tę wersję wpisu z kolejki bez wysyłki. Sygnał zależny od stanu,
+   * który nie dotarł, trafia do zaległych wycofań czujki (w tym samym zapisie):
+   * źródło nałoży je na kursor przy najbliższym przebiegu – także gdy teraz
+   * konfiguracja czujki jest zła – i dotknie tylko zgłoszenia tej wersji.
+   */
+  private async abandon(delivery: Delivery, why: string): Promise<void> {
+    if (!this.live(delivery)) return;
+    this.state.deliveries = this.state.deliveries.filter((d) => d !== delivery);
+    this.durable.delete(versionKey(delivery));
+    const ws = this.state.watches[delivery.watch];
+    if (delivery.check !== undefined && ws) {
+      const entry: Withdrawal = {
+        check: delivery.check,
+        ...(delivery.version !== undefined
+          ? { version: delivery.version }
+          : {}),
+      };
+      this.state.watches[delivery.watch] = {
+        ...ws,
+        withdrawals: [...(ws.withdrawals ?? []), entry].slice(
+          -MAX_WITHDRAWALS,
+        ),
+      };
+    }
+    this.log(`${delivery.watch}: wybudzenie ${delivery.id} ${why}`);
+    await this.persist();
+  }
+
+  /**
+   * Wysyła należne, trwale zapisane wersje wpisów. Po każdym oczekiwaniu
+   * (odczyt pliku, ponowna ocena) sprawdza, czy ta wersja wciąż jest w
+   * kolejce: wynik pracy nad wersją zastąpioną albo usuniętą jest odrzucany.
+   */
   private async deliver(): Promise<void> {
     for (const delivery of [...this.state.deliveries]) {
-      if (delivery.next > this.now() || !this.durable.has(delivery.id)) {
+      if (
+        !this.live(delivery) || delivery.next > this.now() ||
+        !this.durable.has(versionKey(delivery))
+      ) {
         continue;
       }
       // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
       // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
       // wysyłamy na cel z pamięci).
       if (!this.listed) break;
+      if (this.expired(delivery)) {
+        await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
+        continue;
+      }
       try {
         // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
         const before = this.current(delivery.watch);
         if (before && this.quietUntil(before)) continue;
         if (!(await this.fresh(botOf(delivery.watch)))) continue;
+        if (!this.live(delivery)) continue;
         const watch = this.current(delivery.watch);
         if (!watch || this.quietUntil(watch)) continue;
-        await this.options.wake(watch.thread, redact(delivery.text));
-        this.state.deliveries = this.state.deliveries.filter((d) =>
-          d.id !== delivery.id
+        // Sygnał zależny od stanu (np. nadwyżka limitów) sprawdzany ponownie
+        // tuż przed każdą próbą: nieaktualny jest wycofywany, nie wysyłany.
+        if (delivery.check !== undefined) {
+          const reason = watch.source.revalidate
+            ? await watch.source.revalidate(delivery.check)
+            : "źródło czujki nie potwierdza już tego sygnału";
+          // Ocena dotyczyła tej wersji; nowsza oceni się sama.
+          if (!this.live(delivery)) continue;
+          if (reason !== null) {
+            await this.abandon(
+              delivery,
+              `wycofane przed doręczeniem: ${reason}`,
+            );
+            continue;
+          }
+        }
+        // Ponowna ocena i sprawdzanie wątku trwają: termin ważności jeszcze
+        // raz, tuż przed samą wysyłką.
+        if (this.expired(delivery)) {
+          await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
+          continue;
+        }
+        await this.options.wake(
+          watch.thread,
+          redact(delivery.text),
+          watch.environment,
         );
-        this.durable.delete(delivery.id);
+        // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
+        // wysyłki zastąpiła tę o tym samym ID, też jest już doręczona – ale
+        // tylko u tego samego adresata (wątek i środowisko z bieżącej
+        // konfiguracji); dla nowego adresata czeka na własną wysyłkę.
+        const latest = this.current(delivery.watch);
+        const same = latest !== undefined && latest.thread === watch.thread &&
+          (latest.environment ?? null) === (watch.environment ?? null);
+        const sent = this.state.deliveries.filter((d) =>
+          d === delivery || (same && d.id === delivery.id)
+        );
+        this.state.deliveries = this.state.deliveries.filter((d) =>
+          !sent.includes(d)
+        );
+        this.durable.delete(versionKey(delivery));
+        for (const d of sent) this.durable.delete(versionKey(d));
+        if (delivery.check !== undefined) {
+          this.markDelivered(delivery.watch, delivery.base ?? delivery.id);
+        }
         this.log(`${delivery.watch}: doręczono wybudzenie ${delivery.id}`);
+        if (sent.some((d) => d !== delivery)) {
+          this.log(
+            `${delivery.watch}: nowsza wersja wybudzenia ${delivery.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
+          );
+        } else if (
+          this.state.deliveries.some((d) => d.id === delivery.id)
+        ) {
+          this.log(
+            `${delivery.watch}: nowsza wersja wybudzenia ${delivery.id} czeka na wysyłkę do zmienionego adresata`,
+          );
+        }
       } catch (error) {
         delivery.attempts++;
         delivery.error = message(error);

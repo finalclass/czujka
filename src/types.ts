@@ -12,6 +12,28 @@ export interface Item {
   incomplete?: boolean;
   /** Elementu nie udało się odczytać; idzie do bota bez oceny filtrów. */
   problem?: string;
+  /**
+   * Termin ważności tego elementu (ms od epoki), gdy źródło ma
+   * {@link Source.separate}: niedoręczone do tej chwili jest porzucane.
+   */
+  expires?: number;
+  /**
+   * Dane do {@link Source.revalidate} tuż przed wysyłką (zapisywane w kolejce;
+   * bez sekretów).
+   */
+  check?: string;
+  /**
+   * Część danych ponownej oceny, która wyznacza ID dostawy (treść zgłoszenia
+   * bez wartości surowych, które zmieniają się przy każdym odczycie). Brak –
+   * ID liczone z całego `check`.
+   */
+  checkId?: string;
+  /**
+   * Wersja zgłoszenia zapisana w kursorze źródła (rosnąca w obrębie okna):
+   * trafia do wpisu kolejki i do {@link Source.withdraw}. Nie wpływa na ID
+   * dostawy.
+   */
+  version?: number;
 }
 
 /** Pochodzenie elementów: osobne wartości, każda z własnym limitem długości. */
@@ -53,6 +75,11 @@ export interface PollResult {
   base?: unknown;
   /** Nagłówek listy w wybudzeniu (domyślnie „Nowe elementy”). */
   heading?: string;
+  /**
+   * Termin ważności wybudzenia (ms od epoki): niedoręczone do tej chwili jest
+   * porzucane, bo jego treść przestała być prawdziwa (np. sygnał limitów).
+   */
+  expires?: number;
 }
 
 export interface Source {
@@ -79,6 +106,34 @@ export interface Source {
    * pierwszy przebieg po ciszy zgłosi cały bieżący stan. Błąd jak w `poll`.
    */
   establish?(): Promise<unknown>;
+  /** Katalogi czytane poza katalogiem botów (do uprawnień usługi). */
+  readPaths?(): string[];
+  /** Dodatkowe linie do `czujka-botow status` (zdrowie, świeżość; bez sieci). */
+  report?(): Promise<string[]>;
+  /** Próba na sucho do `czujka-botow test`: elementy i linie oceny. */
+  dryRun?(): Promise<{ items: Item[]; lines: string[] }>;
+  /**
+   * Każdy pasujący element to osobne wybudzenie z własnym terminem ważności
+   * (`Item.expires`) i danymi do ponownej oceny (`Item.check`).
+   */
+  readonly separate?: boolean;
+  /**
+   * Ponowna ocena tuż przed wysyłką (także przy każdym ponowieniu): zwraca
+   * powód wycofania, gdy treść przestała być prawdziwa, albo `null`.
+   */
+  revalidate?(check: string): Promise<string | null>;
+  /**
+   * Dostawa z danymi `check` i wersją `version` wycofana albo porzucona bez
+   * doręczenia: zwraca kursor, w którym to zgłoszenie nie blokuje ponownego
+   * (po upływie odstępu, także przy tym samym stanie). Kursor z inną wersją
+   * zgłoszenia (np. nowszą, o tej samej treści) – bez zmian.
+   */
+  withdraw?(cursor: unknown, check: string, version?: number): unknown;
+  /**
+   * Źródło nie dopuszcza filtrów wywołujących model (np. `jev`): jego sygnały
+   * nie mogą kosztować wywołań modeli.
+   */
+  readonly noModelFilters?: boolean;
 }
 
 export interface Verdict {

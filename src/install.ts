@@ -14,9 +14,13 @@ export interface InstallOptions {
   botsDir: string;
   dataDir: string;
   t3: string;
+  /** Osobne polecenie T3 z `--environment` (CZUJKA_T3_SRODOWISKA), opcjonalne. */
+  t3Environments?: string;
   configScript: string;
   /** Pary host:port skrzynek (z kont w czujki.toml i z flagi --imap). */
   endpoints: string[];
+  /** Dodatkowe katalogi tylko do odczytu (np. cache limitów T3). */
+  readPaths?: string[];
   start: boolean;
   /** Uruchamia polecenie; domyślnie Deno.Command, w testach atrapa. */
   exec?: (command: string, args: string[]) => Promise<void>;
@@ -30,6 +34,7 @@ const ENV = [
   "CZUJKA_BOTY",
   "CZUJKA_DANE",
   "CZUJKA_T3",
+  "CZUJKA_T3_SRODOWISKA",
   "CZUJKA_FLOTA_CONFIG_TS",
 ];
 
@@ -41,6 +46,25 @@ export function systemdQuote(arg: string): string {
   const escaped = arg.replaceAll("%", "%%");
   if (/^[A-Za-z0-9_@+=:,./-]+$/.test(escaped)) return escaped;
   return `"${escaped.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+function readPaths(o: InstallOptions): string[] {
+  const out = [...new Set(o.readPaths ?? [])].sort();
+  for (const path of out) {
+    if (!path.startsWith("/") || /[,\p{Cc}]/u.test(path)) {
+      throw new Error(`Nieprawidłowa ścieżka do odczytu: ${path}`);
+    }
+  }
+  return out;
+}
+
+function environmentsCommand(o: InstallOptions): string[] {
+  const path = o.t3Environments;
+  if (path === undefined) return [];
+  if (!path.startsWith("/") || /[,\p{Cc}]/u.test(path)) {
+    throw new Error(`Nieprawidłowa ścieżka CZUJKA_T3_SRODOWISKA: ${path}`);
+  }
+  return [path];
 }
 
 export function denoArgs(o: InstallOptions): string[] {
@@ -56,10 +80,12 @@ export function denoArgs(o: InstallOptions): string[] {
     "--cached-only",
     "--frozen",
     `--config=${o.repo}/deno.json`,
-    `--allow-read=${o.botsDir},${o.dataDir}`,
+    `--allow-read=${[o.botsDir, o.dataDir, ...readPaths(o)].join(",")}`,
     `--allow-write=${o.dataDir}`,
     `--allow-net=${net.join(",")}`,
-    `--allow-run=${o.t3},${o.configScript}`,
+    `--allow-run=${
+      [o.t3, ...environmentsCommand(o), o.configScript].join(",")
+    }`,
     `--allow-env=${ENV.join(",")}`,
     `${o.repo}/src/main.ts`,
     "demon",
@@ -73,6 +99,7 @@ export function unitText(o: InstallOptions): string {
     CZUJKA_BOTY: o.botsDir,
     CZUJKA_DANE: o.dataDir,
     CZUJKA_T3: o.t3,
+    ...(o.t3Environments ? { CZUJKA_T3_SRODOWISKA: o.t3Environments } : {}),
     CZUJKA_FLOTA_CONFIG_TS: o.configScript,
   };
   return [
@@ -194,4 +221,48 @@ export async function installedEndpoints(
   }
   const match = /--allow-net=([^\s"]+)/.exec(text);
   return match ? match[1].split(",") : [];
+}
+
+/** CZUJKA_T3_SRODOWISKA zapisana w zainstalowanej jednostce (albo brak). */
+export async function installedEnvironmentsCommand(
+  unit: string,
+): Promise<string | undefined> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(unit);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("Environment=")) continue;
+    const value = systemdUnquote(line.slice("Environment=".length));
+    if (value?.startsWith("CZUJKA_T3_SRODOWISKA=")) {
+      return value.slice("CZUJKA_T3_SRODOWISKA=".length);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Odwrotność {@link systemdQuote} (dla wartości, które sami zapisaliśmy):
+ * zdejmuje cudzysłów, odwraca `\\` i `\"`, potem `%%`. Nieznana postać → `undefined`.
+ */
+export function systemdUnquote(text: string): string | undefined {
+  let out = text;
+  if (text.startsWith('"')) {
+    if (text.length < 2 || !text.endsWith('"')) return undefined;
+    out = "";
+    const inner = text.slice(1, -1);
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === '"') return undefined;
+      if (ch === "\\") {
+        const next = inner[++i];
+        if (next !== "\\" && next !== '"') return undefined;
+        out += next;
+      } else out += ch;
+    }
+  } else if (/[\s"\\]/.test(text)) return undefined;
+  return out.replaceAll("%%", "%");
 }

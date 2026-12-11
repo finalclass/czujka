@@ -1,6 +1,12 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { assertRejects } from "@std/assert";
-import { install, systemdQuote, UNIT_MARKER } from "./install.ts";
+import {
+  install,
+  installedEnvironmentsCommand,
+  systemdQuote,
+  systemdUnquote,
+  UNIT_MARKER,
+} from "./install.ts";
 import { dataDir, unitPath } from "./paths.ts";
 
 Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez systemctl przy --bez-uruchamiania", async () => {
@@ -71,6 +77,139 @@ Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez system
     "systemctl --user enable czujka-botow.service",
     "systemctl --user restart czujka-botow.service",
   ]);
+});
+
+Deno.test("instaluj: katalogi cache źródła limitów tylko do odczytu", async () => {
+  const dir = await Deno.makeTempDir();
+  const options = {
+    repo: "/opt/czujka",
+    unitDir: `${dir}/systemd`,
+    binDir: `${dir}/bin`,
+    deno: "/opt/deno/bin/deno",
+    botsDir: "/home/u/.t3/boty",
+    dataDir: "/home/u/.local/share/czujka-botow",
+    t3: "/home/u/.local/bin/t3",
+    configScript: "/home/u/.agents/skills/config/config.ts",
+    endpoints: ["usage.example.test:443"],
+    readPaths: ["/home/u/.t3/caches", "/home/u/.t3/caches"],
+    start: false,
+    exec: () => Promise.resolve(),
+  };
+  const text = await Deno.readTextFile(await install(options));
+  assertStringIncludes(
+    text,
+    "--allow-read=/home/u/.t3/boty,/home/u/.local/share/czujka-botow,/home/u/.t3/caches ",
+  );
+  assertStringIncludes(
+    text,
+    "--allow-write=/home/u/.local/share/czujka-botow ",
+  );
+  await assertRejects(
+    () => install({ ...options, readPaths: ["wzgledna/sciezka"] }),
+    Error,
+    "ścieżka do odczytu",
+  );
+  await assertRejects(
+    () => install({ ...options, readPaths: ["/a,/b"] }),
+    Error,
+    "ścieżka do odczytu",
+  );
+});
+
+Deno.test("instaluj (U-2): osobne polecenie T3 dla połączonych środowisk", async () => {
+  const dir = await Deno.makeTempDir();
+  const options = {
+    repo: "/opt/czujka",
+    unitDir: `${dir}/systemd`,
+    binDir: `${dir}/bin`,
+    deno: "/opt/deno/bin/deno",
+    botsDir: "/home/u/.t3/boty",
+    dataDir: "/home/u/.local/share/czujka-botow",
+    t3: "/home/u/.local/bin/t3",
+    configScript: "/home/u/.agents/skills/config/config.ts",
+    endpoints: [],
+    start: false,
+    exec: () => Promise.resolve(),
+  };
+  // Bez zmiennej: jednostka jak dotąd, bez drugiego polecenia.
+  const plain = await install(options);
+  let text = await Deno.readTextFile(plain);
+  assert(!text.includes("Environment=CZUJKA_T3_SRODOWISKA"));
+  assertStringIncludes(
+    text,
+    "--allow-run=/home/u/.local/bin/t3,/home/u/.agents/skills/config/config.ts ",
+  );
+  assertEquals(await installedEnvironmentsCommand(plain), undefined);
+  // Ze zmienną: w środowisku usługi i w --allow-run.
+  const unit = await install({
+    ...options,
+    t3Environments: "/opt/t3-srodowiska/bin/t3",
+  });
+  text = await Deno.readTextFile(unit);
+  assertStringIncludes(
+    text,
+    "Environment=CZUJKA_T3_SRODOWISKA=/opt/t3-srodowiska/bin/t3\n",
+  );
+  assertStringIncludes(
+    text,
+    "--allow-run=/home/u/.local/bin/t3,/opt/t3-srodowiska/bin/t3,/home/u/.agents/skills/config/config.ts ",
+  );
+  assertStringIncludes(text, "CZUJKA_T3,CZUJKA_T3_SRODOWISKA,");
+  assertEquals(
+    await installedEnvironmentsCommand(unit),
+    "/opt/t3-srodowiska/bin/t3",
+  );
+  await assertRejects(
+    () => install({ ...options, t3Environments: "t3-wzgledne" }),
+    Error,
+    "CZUJKA_T3_SRODOWISKA",
+  );
+  assertEquals(
+    await installedEnvironmentsCommand(`${dir}/brak.service`),
+    undefined,
+  );
+});
+
+Deno.test("instaluj (L2-2): ścieżka z cudzysłowem, ukośnikiem i % czytana z jednostki tak, jak ją zapisano", async () => {
+  const dir = await Deno.makeTempDir();
+  const odd = '/opt/dziwne "nazwy"\\a 50%/t3';
+  const unit = await install({
+    repo: "/opt/czujka",
+    unitDir: `${dir}/systemd`,
+    binDir: `${dir}/bin`,
+    deno: "/opt/deno/bin/deno",
+    botsDir: "/home/u/.t3/boty",
+    dataDir: "/home/u/.local/share/czujka-botow",
+    t3: "/home/u/.local/bin/t3",
+    configScript: "/home/u/.agents/skills/config/config.ts",
+    endpoints: [],
+    start: false,
+    exec: () => Promise.resolve(),
+    t3Environments: odd,
+  });
+  const text = await Deno.readTextFile(unit);
+  assertStringIncludes(
+    text,
+    'Environment="CZUJKA_T3_SRODOWISKA=/opt/dziwne \\"nazwy\\"\\\\a 50%%/t3"\n',
+  );
+  // Wcześniej: fałszywe „brak”/„różnica” przy takiej ścieżce.
+  assertEquals(await installedEnvironmentsCommand(unit), odd);
+  // W obie strony, także dla wartości bez cudzysłowu.
+  for (
+    const value of [
+      "/a/b",
+      "/a b/50%",
+      'A="x"',
+      "C:\\d\\e",
+      '"',
+      "\\",
+      "%%",
+    ]
+  ) {
+    assertEquals(systemdUnquote(systemdQuote(value)), value);
+  }
+  assertEquals(systemdUnquote('"bez końca'), undefined);
+  assertEquals(systemdUnquote('"zły \\x"'), undefined);
 });
 
 Deno.test("instaluj: cytowanie ścieżek dla systemd", () => {

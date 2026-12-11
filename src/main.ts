@@ -8,13 +8,18 @@ import {
 } from "./czas.ts";
 import { Daemon } from "./daemon.ts";
 import { runChain } from "./filters/filter.ts";
-import { install, installedEndpoints } from "./install.ts";
+import {
+  install,
+  installedEndpoints,
+  installedEnvironmentsCommand,
+} from "./install.ts";
 import { clean, formatMessage } from "./message.ts";
 import {
   botsDir,
   configScript,
   dataDir,
   home,
+  t3EnvironmentsPath,
   t3Path,
   unitPath,
 } from "./paths.ts";
@@ -106,7 +111,7 @@ function loadFile(path: string): BotConfig {
   return parseBot(
     bot,
     Deno.readTextFileSync(abs),
-    { secret },
+    { secret, dataDir: dataDir() },
     abs.slice(0, abs.lastIndexOf("/")) || "/",
   );
 }
@@ -117,6 +122,10 @@ async function check(args: string[]): Promise<number> {
   const { watches, broken } = loadFile(positional[0]);
   const secret = flotaSecrets(configScript());
   const installed = await installedEndpoints(unitPath());
+  const installedRemote = installed
+    ? await installedEnvironmentsCommand(unitPath())
+    : undefined;
+  const remoteCommand = t3EnvironmentsPath() ?? installedRemote;
   if (!installed) {
     console.log(
       "Usługa czujki nie jest zainstalowana (czujka-botow instaluj).",
@@ -147,7 +156,19 @@ async function check(args: string[]): Promise<number> {
     }
     problems += await checkNet(watch, installed);
     problems += await checkFile(watch);
+    if (watch.environment) {
+      problems += checkRemoteCommand(
+        remoteCommand,
+        installed ? installedRemote ?? null : undefined,
+      );
+    }
     if (opts.has("--bez-t3")) continue;
+    if (watch.environment) {
+      if (remoteCommand) {
+        problems += await checkRemoteThread(watch.environment, remoteCommand);
+      }
+      continue;
+    }
     const result = await new Deno.Command(t3Path(), {
       args: ["thread", "show", watch.thread, "--messages", "1"],
       stdin: "null",
@@ -167,6 +188,81 @@ async function check(args: string[]): Promise<number> {
   }
   console.log(problems ? `Problemów: ${problems}.` : "Wszystko w porządku.");
   return problems ? 1 : 0;
+}
+
+/**
+ * Czujka ze `srodowisko` budzi osobnym poleceniem T3 (CZUJKA_T3_SRODOWISKA);
+ * zwykłego `CZUJKA_T3` do tego nie używamy. `installed`: wartość z
+ * zainstalowanej usługi (`null` – usługa jej nie ma, `undefined` – brak usługi).
+ */
+function checkRemoteCommand(
+  command: string | undefined,
+  installed: string | null | undefined,
+): number {
+  if (!command) {
+    console.log(
+      "  BŁĄD  czujka ma srodowisko, a nie ustawiono CZUJKA_T3_SRODOWISKA (osobne polecenie T3, którego `thread send` zna --environment); bez niej demon tej czujki nie budzi. Ustaw zmienną i ponów `czujka-botow instaluj`",
+    );
+    return 1;
+  }
+  if (installed === null || (installed && installed !== command)) {
+    console.log(
+      `  BŁĄD  zainstalowana usługa ${
+        installed === null
+          ? "nie ma CZUJKA_T3_SRODOWISKA"
+          : "używa innego CZUJKA_T3_SRODOWISKA"
+      }; ponów \`czujka-botow instaluj\` z ustawioną zmienną`,
+    );
+    return 1;
+  }
+  console.log("  ok    polecenie T3 dla połączonych środowisk ustawione");
+  return 0;
+}
+
+/**
+ * Wątek w połączonym środowisku: `t3 thread show` widzi tylko lokalne wątki,
+ * więc osobnym poleceniem (CZUJKA_T3_SRODOWISKA) sprawdzamy, czy środowisko
+ * jest połączone i czy `thread send` zna `--environment`. Nic nie jest wysyłane.
+ */
+async function checkRemoteThread(
+  environment: string,
+  command: string,
+): Promise<number> {
+  let problems = 0;
+  const run = (args: string[]) =>
+    new Deno.Command(command, {
+      args,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output().catch(() => undefined);
+  const list = await run(["environment", "list", "--json"]);
+  let linked = false;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(list?.stdout));
+    linked = Array.isArray(parsed) &&
+      parsed.some((e) => e?.environmentId === environment);
+  } catch {
+    // niżej jako błąd
+  }
+  if (linked) console.log(`  ok    środowisko ${environment} połączone`);
+  else {
+    problems++;
+    console.log(
+      `  BŁĄD  środowisko ${environment} nie jest połączone (t3 environment list)`,
+    );
+  }
+  const help = await run(["thread", "send", "--help"]);
+  if (new TextDecoder().decode(help?.stdout).includes("--environment")) {
+    console.log("  ok    CZUJKA_T3_SRODOWISKA: thread send zna --environment");
+  } else {
+    problems++;
+    console.log(
+      "  BŁĄD  CZUJKA_T3_SRODOWISKA: thread send nie zna --environment (albo polecenie nie działa); tym poleceniem nie da się budzić wątku w innym środowisku",
+    );
+  }
+  console.log("  uwaga istnienia wątku w innym środowisku nie sprawdzono");
+  return problems;
 }
 
 /** Czy serwery czujki mieszczą się w `--allow-net` zainstalowanej usługi. */
@@ -240,7 +336,9 @@ async function test(args: string[]): Promise<number> {
       })`,
     );
     const matches = [];
-    for (const item of await watch.source.recent(count)) {
+    const dry = watch.source.dryRun ? await watch.source.dryRun() : undefined;
+    for (const line of dry?.lines ?? []) console.log(line);
+    for (const item of dry?.items ?? await watch.source.recent(count)) {
       const chain = await runChain(watch.filters, item);
       console.log(
         `${chain.pass ? "PASUJE   " : "pominięty"} ${item.ref} «${
@@ -289,7 +387,10 @@ async function status(): Promise<number> {
   }
   // Konto i wątek z plików (bez sekretów): każdy bot może wskazać dowolne, więc warto patrzeć.
   const noSecrets = () => Promise.reject(new Error("bez sekretów"));
-  const scans = await scanBots(botsDir(), { secret: noSecrets }).catch(
+  const scans = await scanBots(botsDir(), {
+    secret: noSecrets,
+    dataDir: dataDir(),
+  }).catch(
     () => [],
   );
   const watches = new Map(
@@ -312,8 +413,15 @@ async function status(): Promise<number> {
     const error = broken.get(id);
     if (error) console.log(`  BŁĄD czujki (wstrzymana): ${redact(error)}`);
     if (watch) {
-      console.log(`  ${watch.source.description}; wątek ${watch.thread}`);
+      console.log(
+        `  ${watch.source.description}; wątek ${watch.thread}${
+          watch.environment ? ` (środowisko ${watch.environment})` : ""
+        }`,
+      );
       for (const line of planLines(watch)) console.log(line);
+      for (const line of await watch.source.report?.() ?? []) {
+        console.log(`  ${line}`);
+      }
     }
     console.log(
       `  ostatni przebieg: ${ws?.lastRun ?? "—"}, ostatnie wybudzenie: ${
@@ -410,8 +518,8 @@ async function daemon(): Promise<number> {
   await new Daemon({
     botsDir: botsDir(),
     store: new StateStore(dir),
-    wake: t3Waker(t3Path()),
-    deps: { secret },
+    wake: t3Waker(t3Path(), t3EnvironmentsPath()),
+    deps: { secret, dataDir: dir },
   }).run(new AbortController().signal);
   return 0;
 }
@@ -424,6 +532,8 @@ async function installCmd(args: string[]): Promise<number> {
     typeof imap === "string" ? imap.split(",").filter(Boolean) : [],
   );
   const secret = flotaSecrets(configScript());
+  const readPaths = new Set<string>();
+  const remote: string[] = [];
   for (const scan of await scanBots(botsDir(), { secret })) {
     if (scan.error) {
       console.log(`Pominięto ${scan.path}: ${redact(scan.error)}`);
@@ -432,8 +542,10 @@ async function installCmd(args: string[]): Promise<number> {
       console.log(`Pominięto ${b.id}: ${redact(b.error)}`);
     }
     for (const watch of scan.watches) {
+      if (watch.environment) remote.push(watch.id);
       try {
         for (const e of await watch.source.endpoints()) endpoints.add(e);
+        for (const r of watch.source.readPaths?.() ?? []) readPaths.add(r);
       } catch (error) {
         console.log(
           `Pominięto ${watch.id}: ${
@@ -448,6 +560,14 @@ async function installCmd(args: string[]): Promise<number> {
       "Uwaga: żadna czujka nie wskazuje serwera (poczta, Zulip); po dodaniu czujek ponów `czujka-botow instaluj`.",
     );
   }
+  const t3Environments = t3EnvironmentsPath();
+  if (remote.length && !t3Environments) {
+    console.log(
+      `Uwaga: czujki ze srodowisko (${
+        remote.join(", ")
+      }) nie będą budzić: nie ustawiono CZUJKA_T3_SRODOWISKA (osobne polecenie T3 z thread send --environment).`,
+    );
+  }
   const unit = await install({
     repo,
     unitDir: String(opts.get("--katalog") ?? `${home()}/.config/systemd/user`),
@@ -456,8 +576,10 @@ async function installCmd(args: string[]): Promise<number> {
     botsDir: botsDir(),
     dataDir: dataDir(),
     t3: t3Path(),
+    ...(t3Environments ? { t3Environments } : {}),
     configScript: configScript(),
     endpoints: [...endpoints],
+    readPaths: [...readPaths],
     start: !opts.has("--bez-uruchamiania"),
   });
   console.log(

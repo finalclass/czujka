@@ -43,6 +43,19 @@ Deno.test("config: przykład się wczytuje", () => {
   );
 });
 
+Deno.test("config: wątek w połączonym środowisku (srodowisko)", () => {
+  const [w] = parseBotFile(
+    "przyklad",
+    EXAMPLE.replace('watek = "bot-', 'srodowisko = "env-1234"\nwatek = "bot-'),
+    deps,
+  );
+  assertEquals(w.environment, "env-1234");
+  assertEquals(
+    parseBotFile("przyklad", EXAMPLE, deps)[0].environment,
+    undefined,
+  );
+});
+
 Deno.test("config: czytelne błędy", () => {
   const bad = (text: string, message: string) =>
     assertThrows(() => parseBotFile("b", text, deps), ConfigError, message);
@@ -59,6 +72,10 @@ Deno.test("config: czytelne błędy", () => {
     "czujka #1 (ogloszenia): filtr: nieznany typ",
   );
   bad(EXAMPLE.replace('typ = "poczta"', 'typ = "rss"'), "zrodlo: nieznany typ");
+  bad(
+    EXAMPLE.replace('watek = "bot-', 'srodowisko = "--x"\nwatek = "bot-'),
+    "srodowisko",
+  );
   assertEquals(parseBotFile("b", "", deps), []);
 });
 
@@ -136,4 +153,48 @@ szabat = { szerokosc = 48.0, dlugosc = 10.0 }
   whole(EXAMPLE + "[[czujka]]\n", "nazwa:");
   whole("[[czujka]\n", "TOML");
   whole("inne = 1\n" + EXAMPLE, "nieznane pole");
+});
+
+Deno.test("config (L1-8): filtr jev przy źródle limity jest odrzucony", () => {
+  const limits = `
+[[czujka]]
+nazwa = "limity"
+watek = "bot-00000000-0000-0000-0000-000000000000"
+co = "5m"
+wiadomosc = "Sprawdź."
+[czujka.zrodlo]
+typ = "limity"
+[[czujka.zrodlo.kolektor]]
+nazwa = "host-a"
+typ = "cache"
+katalog = "/atrapa/cache"
+[[czujka.zrodlo.okno]]
+nazwa = "tydzien"
+pomiary = ["host-a:dostawca/weekly"]
+[[czujka.zrodlo.pula]]
+nazwa = "alfa"
+modele = "M"
+hosty = ["host-a"]
+budzet = "tydzien"
+`;
+  // Bez filtra albo z filtrem słów – poprawne.
+  assertEquals(parseBotFile("p", limits, deps)[0].id, "p/limity");
+  assertEquals(
+    parseBotFile(
+      "p",
+      `${limits}\n[[czujka.filtr]]\ntyp = "slowa"\nslowa = ["tydzien"]\n`,
+      deps,
+    )[0].filters.length,
+    1,
+  );
+  assertThrows(
+    () =>
+      parseBotFile(
+        "p",
+        `${limits}\n[[czujka.filtr]]\ntyp = "jev"\nkryteria = "Czy warto?"\n`,
+        deps,
+      ),
+    ConfigError,
+    "filtr jev wywołuje model",
+  );
 });

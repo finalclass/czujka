@@ -8,7 +8,8 @@ import { backoff, Daemon, deliveryId, ITEM_LIMIT, ROUNDS } from "./daemon.ts";
 import { REST_CHARS, WAKE_CHARS, WAKE_LIMIT } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
 import { type State, StateStore } from "./state.ts";
-import { fakeConfigScript, FakeImap, mail } from "./testing/fakes.ts";
+import { fakeConfigScript, FakeImap, mail, script } from "./testing/fakes.ts";
+import { t3Waker, type Waker } from "./wake.ts";
 import type { Deps } from "./config.ts";
 import type { Quiet } from "./czas.ts";
 
@@ -41,7 +42,7 @@ interface Env {
   dir: string;
   bots: string;
   server: FakeImap;
-  woken: { thread: string; text: string }[];
+  woken: { thread: string; text: string; environment?: string }[];
   logs: string[];
   clock: { now: number };
   wakeFails: { value: boolean };
@@ -53,6 +54,10 @@ interface Env {
   zulip: { id: number; subject: string }[];
   /** Atrapa Zulipa chwilowo niedostępna (503). */
   zulipDown: { value: boolean };
+  /** Własne budzenie (np. prawdziwy t3Waker na skryptach-atrapach). */
+  wake?: Waker;
+  /** Wywoływane przy każdym odczycie zegara przez źródła (np. przesuwa czas). */
+  sourceNow?: () => void;
 }
 
 const ZULIP_KEY = "klucz-zulip-tajny-123";
@@ -130,13 +135,18 @@ async function setup(): Promise<Env> {
     daemon: async () => {
       const deps: Deps = {
         secret: flotaSecrets(configTs),
+        // Jak w `main.ts`: historia limitów obok stanu, przetrwa przeładowanie.
+        dataDir: `${dir}/dane`,
         connect: async () => {
           env.gate.reached?.();
           await env.gate.wait;
           return server.conn();
         },
         sleep: () => Promise.resolve(),
-        now: () => env.clock.now,
+        now: () => {
+          env.sourceNow?.();
+          return env.clock.now;
+        },
         fetch: (input) =>
           Promise.resolve(
             new URL(String(input)).hostname === "czat.example.com"
@@ -153,11 +163,16 @@ async function setup(): Promise<Env> {
       const d = new Daemon({
         botsDir: bots,
         store: new FlakyStore(`${dir}/dane`, env.saveFails),
-        wake: (thread, text) => {
+        wake: (thread, text, environment) => {
+          if (env.wake) return env.wake(thread, text, environment);
           if (env.wakeFails.value) {
             return Promise.reject(new Error("serwer T3 nie działa"));
           }
-          env.woken.push({ thread, text });
+          env.woken.push({
+            thread,
+            text,
+            ...(environment ? { environment } : {}),
+          });
           return Promise.resolve();
         },
         deps,
@@ -612,6 +627,36 @@ Deno.test("demon: ID wybudzenia wynika z treści przebiegu", async () => {
     }) !== id,
   );
   assert(await deliveryId("beta/maile", result) !== id);
+});
+
+Deno.test("demon (L1-10, runda 2): ID wybudzenia uwzględnia dane kontroli; bez nich wzór jak dawniej", async () => {
+  const item = (check?: string) => ({
+    ref: "okno tydzien, reset 1, budżet 20 pp",
+    fields: {},
+    text: "",
+    ...(check !== undefined ? { check } : {}),
+  });
+  const result = (check?: string) => ({
+    items: [item(check)],
+    cursor: null,
+    notes: [],
+    more: false,
+  });
+  const one = await deliveryId("alfa/limity", result('{"scopes":["alfa"]}'));
+  const two = await deliveryId(
+    "alfa/limity",
+    result('{"scopes":["alfa","gamma"]}'),
+  );
+  assert(one !== two, "nowy zakres przy tym samym budżecie i resecie");
+  // Źródła bez danych kontroli (poczta, zulip, plik): ID jak przed zmianą,
+  // więc kolejka zapisana starszą wersją nie dubluje wybudzeń.
+  const bytes = new TextEncoder().encode(
+    JSON.stringify(["alfa/maile", "", [item().ref], []]),
+  );
+  const hex = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+  ).map((b) => b.toString(16).padStart(2, "0")).join("");
+  assertEquals(await deliveryId("alfa/maile", result()), hex.slice(0, 16));
 });
 
 Deno.test("demon: niedoręczone wybudzenie czeka bez końca (ponad 24 h), z przerwą do 30 min", async () => {
@@ -1869,4 +1914,953 @@ Deno.test("demon: plik o stałej godzinie w ciszy – punkt w ciszy, pełny prze
   assertEquals(env.woken.length, 1, "po ciszy raz");
   assertStringIncludes(env.woken[0].text, "linia 1 (nowa)");
   assertEquals(ws().next, iso("2026-12-11T07:00:00Z"));
+});
+
+/** Czujka limitów na krótkich, zmyślonych parametrach (cache na dysku). */
+const LIMITS = (cache: string, extra = "") => `
+[[czujka]]
+nazwa = "limity"
+watek = "bot-limity"
+srodowisko = "srodowisko-zdalne-1"
+co = "5m"
+wiadomosc = "Sprawdź świeżość i zdecyduj."
+[czujka.zrodlo]
+typ = "limity"
+historia = "1h"
+min_probek = 6
+luka = "10m"
+horyzont = "48h"
+waznosc = "15m"
+odstep = "30m"
+[[czujka.zrodlo.kolektor]]
+nazwa = "host-a"
+typ = "cache"
+katalog = "${cache}"
+[[czujka.zrodlo.okno]]
+nazwa = "tydzien"
+pomiary = ["host-a:dostawca/weekly"]
+[[czujka.zrodlo.pula]]
+nazwa = "alfa"
+modele = "Model Alfa"
+hosty = ["host-a"]
+prace = ["weryfikacja"]
+budzet = "tydzien"
+${extra}`;
+
+/** Drugie okno z krótkim ograniczeniem (osobny sygnał, inny termin ważności). */
+const LIMITS_BETA = `
+[[czujka.zrodlo.okno]]
+nazwa = "drugie"
+pomiary = ["host-a:dostawca/drugie"]
+[[czujka.zrodlo.okno]]
+nazwa = "krotkie"
+pomiary = ["host-a:dostawca/krotkie"]
+[[czujka.zrodlo.pula]]
+nazwa = "beta"
+modele = "Model Beta"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "drugie"
+ograniczenia = ["krotkie"]
+`;
+
+/** Termin resetu okna w atrapie (stały, jak u prawdziwego dostawcy). */
+const LIMITS_RESET = 1_000_000 + 30 * 3_600_000;
+/** Reset krótkiego okna: 10 min po pierwszym możliwym sygnale (60 min). */
+const SHORT_RESET = 1_000_000 + 70 * 60_000;
+
+async function limitsTick(
+  env: Env,
+  d: Daemon,
+  cache: string,
+  used: number,
+  beta = false,
+) {
+  await limitsWrite(env, cache, used, beta);
+  await d.tick();
+}
+
+/** Zapisuje odczyt atrapy kolektora (bez przebiegu). */
+async function limitsWrite(
+  env: Env,
+  cache: string,
+  used: number,
+  beta = false,
+) {
+  const window = (id: string, usedPercent: number, reset: number) => ({
+    id,
+    usedPercent,
+    resetsAt: new Date(reset).toISOString(),
+  });
+  await Deno.writeTextFile(
+    `${cache}/dostawca.json`,
+    JSON.stringify({
+      status: "ready",
+      enabled: true,
+      usageLimits: {
+        checkedAt: new Date(env.clock.now).toISOString(),
+        windows: [
+          window("weekly", used, LIMITS_RESET),
+          ...(beta
+            ? [
+              window("drugie", used, LIMITS_RESET),
+              window("krotkie", 20, SHORT_RESET),
+            ]
+            : []),
+        ],
+      },
+    }),
+  );
+}
+
+/** Godzina próbek bez wybudzenia (zimny start), potem przebieg z sygnałem. */
+async function limitsWarmUp(env: Env, d: Daemon, cache: string, beta = false) {
+  for (let i = 0; i < 12; i++) {
+    await limitsTick(env, d, cache, 10 + i * 0.1, beta);
+    assertEquals(env.woken, [], `przebieg ${i}`);
+    later(env, 5 * 60_000);
+  }
+}
+
+Deno.test("demon: sygnał limitów z terminem ważności do wątku w połączonym środowisku; wygasły porzucony", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(env.woken.length, 1);
+  assertEquals(env.woken[0].thread, "bot-limity");
+  assertEquals(env.woken[0].environment, "srodowisko-zdalne-1");
+  assertStringIncludes(env.woken[0].text, "okno tydzien");
+  assertStringIncludes(env.woken[0].text, "zakres alfa");
+  assertStringIncludes(env.woken[0].text, "weryfikacja (tylko te typy pracy)");
+  assertStringIncludes(env.woken[0].text, "wazny_do: «");
+  assertStringIncludes(env.woken[0].text, "ponownie sprawdź świeży odczyt");
+});
+
+Deno.test("demon: sygnał limitów niedoręczony do wygaśnięcia jest porzucony", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  // T3 leży od chwili sygnału aż do jego wygaśnięcia.
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  const expires = d.state.deliveries[0].expires!;
+  assertEquals(expires, env.clock.now + 15 * 60_000);
+  let used = 11.2;
+  for (let i = 0; i < 3; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.1);
+  }
+  assertEquals(env.clock.now, expires);
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  await limitsTick(env, d, cache, used);
+  assertEquals(env.woken.length, 0, "wygasły sygnał nie budzi");
+  assertEquals(d.state.deliveries.length, 0);
+  assert(env.logs.some((l) => l.includes("wygasło przed doręczeniem")));
+});
+
+Deno.test("demon (L1-1): ponowienie wysyłki ponownie ocenia limity i wycofuje sygnał", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  // Przed ponowieniem okno się wyczerpało: sygnał nie może już wyjść.
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 100);
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 0);
+  assert(
+    env.logs.some((l) =>
+      l.includes("wycofane przed doręczeniem: okno tydzien nie ma już nadwyżki")
+    ),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L2-1): termin ważności sprawdzany ponownie po ponownej ocenie, tuż przed wysyłką", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  const expires = d.state.deliveries[0].expires!;
+  let used = 11.2;
+  for (let i = 0; i < 2; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.1);
+  }
+  // Minutę przed terminem: sygnał wciąż ważny, ale ponowna ocena (odczyt
+  // kolektorów) trwa tak długo, że termin mija.
+  later(env, 4 * 60_000);
+  assert(env.clock.now < expires, "przed ponowną oceną sygnał jest ważny");
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  env.sourceNow = () => {
+    env.clock.now = Math.max(env.clock.now, expires + 1000);
+  };
+  await limitsTick(env, d, cache, used);
+  assertEquals(env.woken, [], "wygasły po ponownej ocenie sygnał nie budzi");
+  assertEquals(d.state.deliveries.length, 0);
+  assert(
+    env.logs.some((l) => l.includes("wygasło przed doręczeniem")),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L1-1, runda 2): zmienione prace zakresu przed wysyłką wycofują sygnał", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache).replace('prace = ["weryfikacja"]', 'prace = ["testy"]'),
+  );
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  d.state.deliveries[0].next = env.clock.now;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(env.woken, [], "sygnał z dawnymi pracami nie budzi");
+  assertEquals(d.state.deliveries.length, 0);
+  assert(
+    env.logs.some((l) => l.includes("zmieniły się zakresy lub prace")),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L1-10, runda 2): nowy zakres przy tym samym budżecie i resecie to nowa dostawa, stara wycofana", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const config = (extra = "") =>
+    LIMITS(cache, extra).replace('odstep = "30m"', 'odstep = "10m"');
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  const old = d.state.deliveries[0].id;
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    config(`
+[[czujka.zrodlo.pula]]
+nazwa = "gamma"
+modele = "Model Gamma"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "tydzien"
+`),
+  );
+  env.wakeFails.value = false;
+  const budget = `najwyżej ${
+    /budżet (\d+) pp/.exec(env.logs.join("\n"))![1]
+  } pp`;
+  later(env, 10 * 60_000);
+  // Stara dostawa czeka jeszcze w kolejce (następna próba za minutę), gdy
+  // przebieg zgłasza nowy zakres – nie może zostać uznany za już zgłoszony.
+  d.state.deliveries[0].next = env.clock.now + 60_000;
+  // Ten sam trend zużycia: budżet i reset bez zmian, różni się tylko zakres.
+  await limitsTick(env, d, cache, 11.4);
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, budget);
+  assertStringIncludes(env.woken[0].text, "zakres gamma");
+  assertStringIncludes(env.woken[0].text, "zakres alfa");
+  assertEquals(
+    d.state.deliveries.map((x) => x.id),
+    [old],
+    "nowa dostawa ma własne ID; stara czeka na swoją kolej",
+  );
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.42);
+  assertEquals(env.woken.length, 1, "stara dostawa nie budzi drugi raz");
+  assertEquals(d.state.deliveries, [], "stara wycofana");
+  assert(
+    env.logs.some((l) => l.includes("zmieniły się zakresy lub prace")),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L1-10, runda 3): zakresy A → B → A – nowa dostawa o tym samym ID zastępuje starą w kolejce", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const config = (extra = "") =>
+    LIMITS(cache, extra).replace('odstep = "30m"', 'odstep = "10m"');
+  const B = `
+[[czujka.zrodlo.pula]]
+nazwa = "gamma"
+modele = "Model Gamma"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "tydzien"
+`;
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  // A: wysyłka nieudana, następna próba dopiero za godzinę.
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  const old = d.state.deliveries[0];
+  old.next = env.clock.now + 60 * 60_000;
+  const oldExpires = old.expires!;
+  env.wakeFails.value = false;
+  // B: inny zakres, ten sam budżet i reset – osobna dostawa, doręczona.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config(B));
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.4);
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, "zakres gamma");
+  // A znowu: ta sama treść sygnału, więc to samo ID co czekająca dostawa A.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.6);
+  assert(env.clock.now >= oldExpires, "kontrola: stara dostawa już wygasła");
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.62);
+  assertEquals(env.woken.length, 2, env.logs.join("\n"));
+  assertStringIncludes(env.woken[1].text, "zakres alfa");
+  assert(!env.woken[1].text.includes("zakres gamma"));
+  assertStringIncludes(env.woken[1].text, old.id);
+  assertEquals(d.state.deliveries, []);
+  assert(
+    !env.logs.some((l) => l.includes("wygasło przed doręczeniem")),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L3-2): po wycofaniu okno wraca po upływie odstępu przy tym samym budżecie i resecie", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  let used = 11.2;
+  await limitsTick(env, d, cache, used);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  // Prace zmienione przed wysyłką: dostawa wycofana.
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache).replace('prace = ["weryfikacja"]', 'prace = ["testy"]'),
+  );
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  d.state.deliveries[0].next = env.clock.now;
+  await limitsTick(env, d, cache, used);
+  assertEquals(d.state.deliveries.length, 0);
+  assert(env.logs.some((l) => l.includes("wycofane przed doręczeniem")));
+  // Prace przywrócone, zanim minął odstęp: ten sam budżet, reset i zakresy
+  // co w wycofanym zgłoszeniu.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  for (let i = 0; i < 5; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.1);
+  }
+  assertEquals(env.woken, [], "przed upływem odstępu nic");
+  later(env, 5 * 60_000);
+  await limitsTick(env, d, cache, used += 0.1);
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, "weryfikacja (tylko te typy pracy)");
+});
+
+Deno.test("demon (L1-11): każde okno to osobne wybudzenie z własnym terminem ważności", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  const expires = d.state.deliveries.map((x) => x.expires).sort();
+  assertEquals(expires, [SHORT_RESET, env.clock.now + 15 * 60_000]);
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.3, true);
+  assertEquals(env.woken.length, 2);
+  const beta = env.woken.find((w) => w.text.includes("okno drugie"))!.text;
+  const alfa = env.woken.find((w) => w.text.includes("okno tydzien"))!.text;
+  assertStringIncludes(beta, "zakres beta");
+  assert(!beta.includes("zakres alfa"));
+  assert(!alfa.includes("zakres beta"));
+});
+
+Deno.test("demon (L5-4): partia wpisów z jednego przebiegu trafia na dysk razem z nowym kursorem", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  const inner = d as unknown as {
+    options: { store: { save(state: State): Promise<void> } };
+    persist(): Promise<boolean>;
+  };
+  // Każdy zapis widziany przez magazyn (serializacja w chwili wywołania).
+  const snapshots: State[] = [];
+  const store = inner.options.store;
+  const save = store.save.bind(store);
+  store.save = (state) => {
+    snapshots.push(JSON.parse(JSON.stringify(state)));
+    return save(state);
+  };
+  // Zapis zlecony przez inną operację (np. koniec dostawy) zaraz po wstawieniu
+  // wpisu – przy pierwszej okazji, gdy przebieg odda sterowanie.
+  const queue = d.state.deliveries;
+  queue.push = (...items) => {
+    queueMicrotask(() => void inner.persist());
+    return Array.prototype.push.apply(queue, items);
+  };
+  await limitsTick(env, d, cache, 11.2, true);
+  const ids = d.state.deliveries.map((x) => x.id);
+  assertEquals(ids.length, 2, env.logs.join("\n"));
+  const cursor = JSON.stringify(d.state.watches[LIMITS_ID].cursor);
+  const seen = snapshots.filter((s) =>
+    s.deliveries.some((x) => ids.includes(x.id))
+  );
+  assert(seen.length > 0);
+  for (const snapshot of seen) {
+    assertEquals(snapshot.deliveries.map((x) => x.id).sort(), [...ids].sort());
+    assertEquals(JSON.stringify(snapshot.watches[LIMITS_ID].cursor), cursor);
+  }
+});
+
+Deno.test("demon (U-2): wątek w połączonym środowisku tylko osobnym poleceniem; bez niego nic nie idzie lokalnie", async () => {
+  const env = await setup();
+  const calls = `${env.dir}/wywolania`;
+  const record = (name: string, tail: string) =>
+    script(
+      env.dir,
+      name,
+      `echo "${name} $*" >> "${calls}"; cat >/dev/null; ${tail}`,
+    );
+  const local = await record("t3-lokalne", `echo '{"ok":true}'`);
+  const remote = await record(
+    "t3-srodowiska",
+    `echo 'Linked environment srodowisko-1: thread not found' >&2; exit 1`,
+  );
+  env.server.add(1, mail({ subject: "Stary" }));
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa").replace(
+      'watek = "bot-alfa"',
+      'watek = "bot-alfa"\nsrodowisko = "srodowisko-1"',
+    ),
+  );
+  // Bez CZUJKA_T3_SRODOWISKA: zwykłe polecenie nie jest wołane wcale.
+  env.wake = t3Waker(local);
+  const d = await env.daemon();
+  await d.tick();
+  env.server.add(2, mail({ subject: "Nowy" }));
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1, "wybudzenie czeka w kolejce");
+  assert(
+    env.logs.some((l) => l.includes("brak CZUJKA_T3_SRODOWISKA")),
+    env.logs.join("\n"),
+  );
+  assertEquals(
+    await Deno.readTextFile(calls).catch(() => ""),
+    "",
+    "lokalny wątek o tym samym identyfikatorze nie dostał nic",
+  );
+  // Z osobnym poleceniem: odmowa środowiska to zwykły błąd do ponowienia.
+  env.wake = t3Waker(local, remote);
+  later(env, 10 * 60_000);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  assert(
+    env.logs.some((l) =>
+      l.includes("Linked environment srodowisko-1: thread not found")
+    ),
+    env.logs.join("\n"),
+  );
+  // Środowisko przyjmuje: doręczone osobnym poleceniem z --environment.
+  await script(
+    env.dir,
+    "t3-srodowiska",
+    `echo "t3-srodowiska $*" >> "${calls}"; cat >/dev/null; echo '{"ok":true}'`,
+  );
+  later(env, 60 * 60_000);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 0);
+  const lines = (await Deno.readTextFile(calls)).trim().split("\n");
+  assert(lines.every((l) => l.startsWith("t3-srodowiska ")), lines.join("\n"));
+  assertEquals(
+    lines.at(-1),
+    "t3-srodowiska thread send --environment srodowisko-1 bot-alfa - --json",
+  );
+});
+
+// --- Wersje wpisów kolejki: kontrolowana kolejność zdarzeń (runda 4) ---
+
+const LIMITS_ID = "alfa/limity";
+
+/** Druga pula na tym samym budżecie: inny zakres, ta sama treść okna. */
+const GAMMA = `
+[[czujka.zrodlo.pula]]
+nazwa = "gamma"
+modele = "Model Gamma"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "tydzien"
+`;
+
+/**
+ * Wstrzymuje pierwsze wywołanie metody źródła czujki do `release()`;
+ * `reached` – wywołanie już trwa.
+ */
+function hold(d: Daemon, method: "poll" | "revalidate") {
+  const source = d.current(LIMITS_ID)!.source as unknown as Record<
+    string,
+    (...args: unknown[]) => Promise<unknown>
+  >;
+  const original = source[method].bind(source);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  source[method] = async (...args: unknown[]) => {
+    source[method] = original;
+    entered();
+    await gate;
+    return original(...args);
+  };
+  return { reached, release };
+}
+
+/** Oddaje pętlę zdarzeń, aż warunek się spełni (operacje w toku postępują). */
+async function until(cond: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 1000; i++) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  throw new Error(`nie doczekano się: ${what}`);
+}
+
+/** Zgłoszenie okna „tydzien” w kursorze czujki limitów. */
+function signal(d: Daemon): { withdrawn?: true; version?: number } {
+  const cursor = d.state.watches[LIMITS_ID].cursor as {
+    signals: Record<string, { withdrawn?: true; version?: number }>;
+  };
+  return cursor.signals.tydzien;
+}
+
+/** Wybudzenia z daną dostawą (ID w treści). */
+const wakesOf = (env: Env, id: string) =>
+  env.woken.filter((w) => w.text.includes(`Dostawa: ${id}`)).length;
+
+/**
+ * Wspólny początek: A niedoręczone (następna próba za godzinę), potem zakres B
+ * (inna dostawa) doręczony. Zwraca czekające A.
+ */
+async function pendingA(env: Env, cache: string, waznosc = "15m") {
+  const config = (extra = "") =>
+    LIMITS(cache, extra).replace('odstep = "30m"', 'odstep = "10m"')
+      .replace('waznosc = "15m"', `waznosc = "${waznosc}"`);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  const old = d.state.deliveries[0];
+  old.next = env.clock.now + 60 * 60_000;
+  env.wakeFails.value = false;
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config(GAMMA));
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.4);
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, "zakres gamma");
+  assert(!env.woken[0].text.includes(old.id));
+  return { d, old, config };
+}
+
+Deno.test("demon (L4-1): ocena starej wersji kończy się po jej zastąpieniu – wynik odrzucony, nowa wersja doręczona raz", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const { d, old, config } = await pendingA(env, cache, "2h");
+  // Ponowna ocena starego A (jeszcze w konfiguracji B: „zmieniły się
+  // zakresy”) wstrzymana w połowie.
+  old.next = env.clock.now;
+  const held = hold(d, "revalidate");
+  const first = d.tick();
+  await held.reached;
+  // W tym czasie konfiguracja wraca do A, a przebieg zgłasza A ponownie (ta
+  // sama treść, to samo ID): nowa wersja zastępuje wpis.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  later(env, 10 * 60_000);
+  await limitsWrite(env, cache, 11.6);
+  const second = d.tick();
+  await until(
+    () => d.state.deliveries[0]?.id === old.id && d.state.deliveries[0] !== old,
+    "nowa wersja A w kolejce",
+  );
+  held.release();
+  await Promise.all([first, second]);
+  // Nowa wersja czeka albo już wyszła (zależnie od tego, czy zapis przebiegu
+  // skończył się przed końcem oceny); ocena starej wersji bez skutku.
+  assert(
+    d.state.deliveries.every((x) => x.id === old.id && x !== old),
+    env.logs.join("\n"),
+  );
+  assert(signal(d).version! > old.version!, "zgłoszenie nowej wersji");
+  assert(
+    !env.logs.some((l) => l.includes("wycofane przed doręczeniem")),
+    "wynik oceny starej wersji odrzucony",
+  );
+  assertEquals(signal(d).withdrawn, undefined);
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.62);
+  assertEquals(wakesOf(env, old.id), 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[1].text, "zakres alfa");
+  assert(!env.woken[1].text.includes("zakres gamma"));
+  assertEquals(d.state.deliveries, []);
+  // Najwyżej raz: także po odstępie i po restarcie.
+  let used = 11.62;
+  for (let i = 0; i < 3; i++) {
+    later(env, 10 * 60_000);
+    await limitsTick(env, d, cache, used += 0.02);
+  }
+  const d2 = await env.daemon();
+  later(env, 10 * 60_000);
+  await limitsTick(env, d2, cache, used);
+  assertEquals(wakesOf(env, old.id), 1, env.logs.join("\n"));
+});
+
+Deno.test("demon (L4-2): stara wersja wygasa w trakcie przebiegu tworzącego nową – wycofanie dotyczy tylko starej", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const { d, old, config } = await pendingA(env, cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  later(env, 10 * 60_000);
+  assert(env.clock.now >= old.expires!, "kontrola: stara wersja wygasła");
+  old.next = env.clock.now;
+  await d.reload();
+  // Przebieg (odczyt kolektorów) wstrzymany; w tym czasie doręczanie porzuca
+  // wygasłą starą wersję.
+  const held = hold(d, "poll");
+  await limitsWrite(env, cache, 11.6);
+  const tick = d.tick();
+  await held.reached;
+  await until(() => d.state.deliveries.length === 0, "porzucenie starej");
+  assertEquals(d.state.watches[LIMITS_ID].withdrawals, [
+    { check: old.check!, version: old.version! },
+  ]);
+  held.release();
+  await tick;
+  // Nowa wersja (to samo ID) doręczona zaraz po przebiegu.
+  assertEquals(d.state.deliveries, [], env.logs.join("\n"));
+  assertEquals(wakesOf(env, old.id), 1, env.logs.join("\n"));
+  assert(signal(d).version! > old.version!, "zgłoszenie nowej wersji");
+  assertEquals(signal(d).withdrawn, undefined, "nowe zgłoszenie nieoznaczone");
+  assertEquals(d.state.watches[LIMITS_ID].withdrawals, undefined);
+  // Po odstępie (10 min) przy tym samym budżecie A nie wychodzi drugi raz.
+  let used = 11.62;
+  for (let i = 0; i < 3; i++) {
+    later(env, 10 * 60_000);
+    await limitsTick(env, d, cache, used += 0.02);
+  }
+  const d2 = await env.daemon();
+  later(env, 10 * 60_000);
+  await limitsTick(env, d2, cache, used);
+  assertEquals(wakesOf(env, old.id), 1, env.logs.join("\n"));
+});
+
+Deno.test("demon (L5-3): wysyłka do starego wątku nie zabiera nowszej wersji dla nowego wątku", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const { d, old, config } = await pendingA(env, cache, "2h");
+  const to = (thread: string) =>
+    config().replace('watek = "bot-limity"', `watek = "${thread}"`);
+  // Stara wersja A wysyłana do starego wątku, wysyłka wstrzymana w połowie.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, to("bot-limity"));
+  old.next = env.clock.now;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  env.wake = async (thread, text, environment) => {
+    env.wake = undefined;
+    entered();
+    await gate;
+    env.woken.push({ thread, text, ...(environment ? { environment } : {}) });
+  };
+  const first = d.tick();
+  await reached;
+  assert(d.state.deliveries.includes(old), "wysyłana stara wersja");
+  // W tym czasie zmienia się wątek docelowy, a przebieg zgłasza A ponownie
+  // (to samo ID, nowa wersja – dla nowego wątku).
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, to("bot-nowy"));
+  later(env, 10 * 60_000);
+  await limitsWrite(env, cache, 11.6);
+  const second = d.tick();
+  await until(
+    () => d.state.deliveries.some((x) => x.id === old.id && x !== old),
+    "nowa wersja w kolejce",
+  );
+  release();
+  await Promise.all([first, second]);
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.62);
+  const sent = env.woken.filter((w) => w.text.includes(`Dostawa: ${old.id}`));
+  assertEquals(
+    sent.map((w) => w.thread),
+    ["bot-limity", "bot-nowy"],
+    env.logs.join("\n"),
+  );
+  assertEquals(d.state.deliveries, []);
+});
+
+Deno.test("demon (L5-2): powrót do doręczonej wcześniej treści (A → A+G → A) dostaje nowe ID", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const config = (extra = "") =>
+    LIMITS(cache, extra).replace('odstep = "30m"', 'odstep = "10m"');
+  const idOf = (text: string) => /Dostawa: (\S+)/.exec(text)![1];
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  const d = await env.daemon();
+  // Zużycie rośnie w tempie rozgrzewki: budżet (w dół) się nie zmienia.
+  await limitsWarmUp(env, d, cache);
+  await limitsTick(env, d, cache, 11.2);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config(GAMMA));
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.4);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.6);
+  assertEquals(env.woken.length, 3, env.logs.join("\n"));
+  const ids = env.woken.map((w) => idOf(w.text));
+  assertStringIncludes(env.woken[1].text, "zakres gamma");
+  assert(!env.woken[2].text.includes("zakres gamma"));
+  // Treść jak w pierwszym wybudzeniu (ID z treści to samo), ale odbiorca
+  // dostaje nowe ID, a nie powtórkę doręczonego.
+  assertEquals(new Set(ids).size, 3, ids.join(" "));
+  assertEquals(ids[2], `${ids[0]}-1`);
+  assertEquals(d.state.deliveries, []);
+  // Zapamiętane doręczenia przetrwają restart.
+  const d2 = await env.daemon();
+  assertEquals(
+    d2.state.watches[LIMITS_ID].delivered?.find((e) => e[0] === ids[0]),
+    [ids[0], 2],
+  );
+});
+
+Deno.test("demon (L4-3): nowa wersja nie dziedziczy gotowości starej – przy błędzie zapisu nie wychodzi, po restarcie raz", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const { d, old, config } = await pendingA(env, cache, "2h");
+  // Stara wersja zapisana i ważna (następna próba za godzinę); nowa zastępuje
+  // ją w przebiegu, którego zapis się nie udaje.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  env.saveFails.value = true;
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.6);
+  assertEquals(d.state.deliveries.length, 1);
+  assertEquals(d.state.deliveries[0].id, old.id);
+  assert(d.state.deliveries[0] !== old, "zastąpiona w pamięci");
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.62);
+  assertEquals(wakesOf(env, old.id), 0, "niezapisana wersja nie wychodzi");
+  assert(env.logs.some((l) => l.includes("nie zapisano stanu")));
+  // Restart: stan z dysku (stara wersja i dawny kursor).
+  env.saveFails.value = false;
+  const d2 = await env.daemon();
+  let used = 11.62;
+  for (let i = 0; i < 12; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d2, cache, used += 0.01);
+  }
+  assertEquals(wakesOf(env, old.id), 1, env.logs.join("\n"));
+  assertEquals(d2.state.deliveries, []);
+});
+
+Deno.test("demon (L4-3): po udanym zapisie (bez restartu) nowa wersja wychodzi raz", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const { d, old, config } = await pendingA(env, cache, "2h");
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  env.saveFails.value = true;
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.6);
+  assertEquals(wakesOf(env, old.id), 0);
+  env.saveFails.value = false;
+  let used = 11.6;
+  for (let i = 0; i < 12; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.01);
+  }
+  assertEquals(wakesOf(env, old.id), 1, env.logs.join("\n"));
+  assertEquals(d.state.deliveries, []);
+});
+
+Deno.test("demon (L3-2): wygaśnięcie przy błędzie składni konfiguracji – wycofanie zapisane trwale i nałożone po naprawie", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  const old = d.state.deliveries[0];
+  env.wakeFails.value = false;
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, "[[czujka]\n");
+  later(env, 16 * 60_000);
+  await limitsTick(env, d, cache, 11.3);
+  assertEquals(d.state.deliveries, []);
+  assert(env.logs.some((l) => l.includes("wygasło przed doręczeniem")));
+  const pending = [{ check: old.check!, version: old.version! }];
+  assertEquals(d.state.watches[LIMITS_ID].withdrawals, pending);
+  assertEquals(signal(d).withdrawn, undefined, "jeszcze nie nałożone");
+  // Restart przy wciąż złej konfiguracji: zaległe wycofanie na dysku.
+  const d2 = await env.daemon();
+  assertEquals(d2.state.watches[LIMITS_ID].withdrawals, pending);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  later(env, 60_000);
+  await limitsTick(env, d2, cache, 11.3);
+  assertEquals(signal(d2).withdrawn, true, "nałożone po naprawie");
+  assertEquals(d2.state.watches[LIMITS_ID].withdrawals, undefined);
+  assertEquals(env.woken, [], "przed upływem odstępu okno nie wraca");
+  // Po odstępie i odbudowie ciągłej historii po przerwie (2 h) okno wraca, raz.
+  let used = 11.3;
+  for (let i = 0; i < 30; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d2, cache, used += 0.1);
+  }
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, "zakres alfa");
+});
+
+Deno.test("demon (runda 4): wycofanie w trakcie równoległego przebiegu nie ginie pod kursorem tego przebiegu", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  const old = d.state.deliveries[0];
+  env.wakeFails.value = false;
+  // Okno wyczerpane: ponowna ocena wycofa A, a przebieg (wstrzymany) nie
+  // zgłosi niczego nowego i zapisze kursor z odczytu sprzed wycofania.
+  later(env, 5 * 60_000);
+  old.next = env.clock.now;
+  await limitsWrite(env, cache, 100);
+  const held = hold(d, "poll");
+  const tick = d.tick();
+  await held.reached;
+  await until(() => d.state.deliveries.length === 0, "wycofanie A");
+  assert(env.logs.some((l) => l.includes("wycofane przed doręczeniem")));
+  held.release();
+  await tick;
+  assertEquals(signal(d).withdrawn, true, env.logs.join("\n"));
+  assertEquals(signal(d).version, old.version);
+  assertEquals(d.state.watches[LIMITS_ID].withdrawals, undefined);
+  assertEquals(env.woken, []);
+});
+
+Deno.test("demon (runda 4): oznaczenie przy samym wygaśnięciu – trwałe, nałożone w następnym przebiegu", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  const old = d.state.deliveries[0];
+  // Wygaśnięcie bez przebiegu w tym samym tyknięciu (czujka nie jest należna).
+  later(env, 15 * 60_000);
+  d.state.watches[LIMITS_ID].next = env.clock.now + 60_000;
+  old.next = env.clock.now;
+  await d.tick();
+  assertEquals(d.state.deliveries, []);
+  assertEquals(d.state.watches[LIMITS_ID].withdrawals, [
+    { check: old.check!, version: old.version! },
+  ]);
+  // Restart w tym punkcie: wycofanie zapisane, nakładane przez nowy proces.
+  env.wakeFails.value = false;
+  const d2 = await env.daemon();
+  later(env, 60_000);
+  await limitsTick(env, d2, cache, 11.3);
+  assertEquals(signal(d2).withdrawn, true);
+  assertEquals(d2.state.watches[LIMITS_ID].withdrawals, undefined);
+  assertEquals(env.woken, []);
+});
+
+Deno.test("demon (runda 4): kolejka sprzed wersjonowania (bez `version`) – ta sama dostawa, to samo ID, raz", async () => {
+  const env = await setup();
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa"),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  env.server.add(5, mail({ subject: "Nowy" }));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  const id = d.state.deliveries[0].id;
+  // Kształt kolejki z wersji 87b7809: wpis bez `version`, czujka bez
+  // `withdrawals`.
+  const path = `${env.dir}/dane/stan.json`;
+  const saved = JSON.parse(await Deno.readTextFile(path));
+  delete saved.deliveries[0].version;
+  delete saved.watches["alfa/maile"].withdrawals;
+  await Deno.writeTextFile(path, JSON.stringify(saved));
+  env.wakeFails.value = false;
+  const again = await env.daemon();
+  assertEquals(again.state.deliveries[0].version, undefined);
+  later(env);
+  await again.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, `Dostawa: ${id}`);
+  assertStringIncludes(env.woken[0].text, "UID 5");
+  later(env);
+  await again.tick();
+  assertEquals(env.woken.length, 1, "brak powtórki");
+  assertEquals(again.state.deliveries, []);
 });
