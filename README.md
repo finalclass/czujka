@@ -18,36 +18,45 @@ kilka godzin sprawdzać poczty w rutynie T3.
 4. Jeśli coś przeszło, demon wysyła do wątku bota **jedną** wiadomość na
    przebieg (`t3 thread send`): listę elementów z polami `od`, `temat`, `data`
    itd., bez treści maili. Pola z zewnątrz są oczyszczone, przycięte i opisane
-   jako dane, nie polecenia. Linia `Źródło:` podaje konto (nazwę klucza), folder
-   i UIDVALIDITY, żeby bot otworzył tę samą skrzynkę.
+   jako dane, nie polecenia; znane wartości sekretów są maskowane przed
+   skróceniem pola. Linia `Źródło:` podaje konto (nazwę klucza), UIDVALIDITY i
+   folder, żeby bot otworzył tę samą skrzynkę.
 5. Kursor i kolejka wybudzeń są zapisywane razem w
-   `~/.local/share/czujka/stan.json` (poprzednia wersja w `stan.prev.json`);
-   wiadomość idzie do T3 dopiero po udanym zapisie. ID wybudzenia wynika z
-   treści przebiegu, więc powtórzony przebieg nie dubluje wybudzenia. Gdy T3 nie
+   `~/.local/share/czujka/stan.json` (poprzednia dobra wersja w
+   `stan.prev.json`, puls osobno w `puls`). Zapis przechodzi przez ten sam
+   walidator co odczyt, jest synchronizowany na dysk (`fsync` pliku i katalogu),
+   a wiadomość idzie do T3 dopiero po nim. ID wybudzenia wynika z treści
+   przebiegu, więc powtórzony przebieg nie dubluje wybudzenia. Gdy T3 nie
    działa, wybudzenie czeka i jest ponawiane bez końca (30 s … 30 min); widać je
    w `czujka status`, usunąć można tylko poleceniem `czujka porzuc`.
-6. Wątek docelowy jest brany z bieżącej konfiguracji w chwili wysyłki. Wynik
-   przebiegu, w czasie którego zmienił się plik czujki, jest odrzucany.
-   Wybudzenia czujki usuniętej z pliku są usuwane (z wpisem w dzienniku).
+6. Wątek docelowy jest brany z bieżącej konfiguracji w chwili wysyłki; gdy
+   katalogu botów albo pliku bota nie da się odczytać, wybudzenie czeka. Zmiany
+   pliku są wykrywane po skrócie treści. Wynik przebiegu, w czasie którego
+   zmienił się plik czujki, jest odrzucany. Wybudzenia czujki usuniętej z pliku
+   są usuwane (z wpisem w dzienniku).
 
 ### Ciągłość poczty
 
-- Kursor jest związany ze skrótem skrzynki (serwer, użytkownik, folder) i z
-  UIDVALIDITY. Pamięta też datę ostatniego udanego przebiegu i skróty Message-ID
-  ostatnich 500 zgłoszonych maili.
-- Zmiana UIDVALIDITY, nieczytelny kursor albo utracony stan: czujka szuka maili
-  `SEARCH SINCE` (data ostatniego przebiegu minus 1 dzień), pomija Message-ID
-  już zgłoszone i dopisuje uwagę „Ciągłość przerwana”. Mail bez Message-ID (albo
-  po utracie stanu, gdy skrótów nie ma) może przyjść drugi raz.
+- Kursor jest związany ze skrótem skrzynki (serwer, port, użytkownik, folder) i
+  z UIDVALIDITY. Pamięta też datę ostatniego udanego przebiegu i skróty
+  Message-ID ostatnich 500 zgłoszonych maili. W zwykłym przebiegu liczy się
+  wyłącznie UID: dwa maile z tym samym Message-ID przyjdą oba.
+- Zmiana UIDVALIDITY albo nieczytelny kursor: czujka najpierw ustala granicę
+  (najwyższy UID), potem szuka maili `SEARCH SINCE` (data ostatniego przebiegu
+  minus 1 dzień) i dopisuje uwagę „Ciągłość przerwana”. Do granicy pomija maile
+  o Message-ID już zgłoszonym; mail bez Message-ID może przyjść drugi raz. Maile
+  powyżej granicy obsługuje zwykły przebieg.
 - Zmiana konta lub folderu w czujce: nowy punkt startowy i uwaga dla bota; maile
   ze starej skrzynki nie są nadrabiane.
 - Gdy oba pliki stanu są nieczytelne, są odkładane na bok
-  (`stan.json.zepsuty-…`), a każda czujka nadrabia od chwili ostatniej zmiany
-  pliku stanu, z uwagą dla bota. Nigdy nie ma cichego resetu.
+  (`stan.json.zepsuty-…`), a każda czujka nadrabia stałe 7 dni wstecz, z uwagą
+  dla bota, że mogą się trafić maile zgłoszone już wcześniej. Nigdy nie ma
+  cichego resetu.
 - Mail, którego nie da się odczytać, nie blokuje skrzynki: bot dostaje go z
-  dopiskiem „nie udało się ocenić; sprawdź sam”. Gdy treść jest ucięta (duży
-  mail), filtr oparty na treści nie odrzuca – bot dostaje mail z dopiskiem
-  „treść niepełna”.
+  dopiskiem „nie udało się ocenić; sprawdź sam”; tak samo, gdy filtr rzuci
+  wyjątek (wtedy kolejne filtry już nie oceniają). Gdy treść jest ucięta (duży
+  mail), filtr oparty na treści nie odrzuca, a mail zawsze ma dopisek „treść
+  niepełna”, także gdy przeszedł.
 - Każdy krok IMAP ma limit czasu (połączenie i logowanie 30 s, polecenie 60 s,
   pobranie jednego maila 120 s), odczyt sekretu 15 s. Gdy porcja urwie się w
   połowie, ukończona część jest zatwierdzana.
@@ -70,10 +79,10 @@ journalctl --user -u czujka -f # log: jedna linia na element
 `instaluj` przyjmuje `--katalog DIR` (katalog jednostek), `--bin DIR`,
 `--imap host:port,...` (dodatkowe serwery) i `--bez-uruchamiania`. Serwery IMAP
 są wyliczane z kont użytych w istniejących `czujki.toml`; po dodaniu czujki z
-nowym kontem trzeba ponowić `czujka instaluj` (`czujka sprawdz` to wykrywa).
-Usługa działa z wąskimi uprawnieniami Deno: odczyt katalogu botów i danych,
-zapis tylko danych, sieć tylko do Jev i tych serwerów, uruchamianie tylko `t3` i
-`config.ts`.
+nowym kontem trzeba ponowić `czujka instaluj` (`czujka sprawdz` to wykrywa). Gdy
+jednostka się zmieniła, `instaluj` restartuje działającą usługę. Usługa działa z
+wąskimi uprawnieniami Deno: odczyt katalogu botów i danych, zapis tylko danych,
+sieć tylko do Jev i tych serwerów, uruchamianie tylko `t3` i `config.ts`.
 
 Ścieżki można zmienić zmiennymi: `CZUJKA_BOTY`, `CZUJKA_DANE`, `CZUJKA_T3`,
 `CZUJKA_FLOTA_CONFIG_TS`, `CZUJKA_JEDNOSTKA` (plik jednostki systemd, z którego
@@ -141,8 +150,9 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
   konto i wątek każdej czujki; to samo pokazuje `czujka status`.
 - Jev ocenia treść maila, którą pisze nadawca, więc da się go zmanipulować (np.
   mail „to jest ogłoszenie parafialne”). Każde odrzucenie jest w dzienniku z UID
-  i oceną. Lepiej łączyć `jev` z filtrem `slowa` po nadawcy i ostrożnie ustawiać
-  próg.
+  i oceną. Skutek błędnie niskiej oceny: pasujący mail nie budzi bota i nikt się
+  o tym nie dowie poza dziennikiem (`journalctl --user -u czujka`). Lepiej
+  łączyć `jev` z filtrem `slowa` po nadawcy i ostrożnie ustawiać próg.
 - Gdy Jev nie odpowiada (ok. 15 min ponowień), elementy przechodzą dalej z
   dopiskiem, że filtr był niedostępny; przez następne 15 min model jest pytany
   bez ponowień.
@@ -155,8 +165,8 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
 - Stan zawiera treść oczekujących wybudzeń (pola maili); plik ma prawa 0600.
 - `--allow-run` dla `config.ts` i `t3` oznacza, że te programy działają poza
   piaskownicą Deno.
-- `czujka status` czyta tylko plik stanu; „działa” znaczy, że puls był w ciągu 3
-  min.
+- `czujka status` czyta tylko pliki stanu i pulsu; „działa” znaczy, że puls był
+  w ciągu 3 min.
 
 ## Rozwój
 
