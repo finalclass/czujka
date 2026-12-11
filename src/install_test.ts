@@ -4,6 +4,7 @@ import {
   install,
   installedEnvironmentsCommand,
   systemdQuote,
+  systemdUnquote,
   UNIT_MARKER,
 } from "./install.ts";
 import { dataDir, unitPath } from "./paths.ts";
@@ -167,6 +168,48 @@ Deno.test("instaluj (U-2): osobne polecenie T3 dla połączonych środowisk", as
     await installedEnvironmentsCommand(`${dir}/brak.service`),
     undefined,
   );
+});
+
+Deno.test("instaluj (L2-2): ścieżka z cudzysłowem, ukośnikiem i % czytana z jednostki tak, jak ją zapisano", async () => {
+  const dir = await Deno.makeTempDir();
+  const odd = '/opt/dziwne "nazwy"\\a 50%/t3';
+  const unit = await install({
+    repo: "/opt/czujka",
+    unitDir: `${dir}/systemd`,
+    binDir: `${dir}/bin`,
+    deno: "/opt/deno/bin/deno",
+    botsDir: "/home/u/.t3/boty",
+    dataDir: "/home/u/.local/share/czujka-botow",
+    t3: "/home/u/.local/bin/t3",
+    configScript: "/home/u/.agents/skills/config/config.ts",
+    endpoints: [],
+    start: false,
+    exec: () => Promise.resolve(),
+    t3Environments: odd,
+  });
+  const text = await Deno.readTextFile(unit);
+  assertStringIncludes(
+    text,
+    'Environment="CZUJKA_T3_SRODOWISKA=/opt/dziwne \\"nazwy\\"\\\\a 50%%/t3"\n',
+  );
+  // Wcześniej: fałszywe „brak”/„różnica” przy takiej ścieżce.
+  assertEquals(await installedEnvironmentsCommand(unit), odd);
+  // W obie strony, także dla wartości bez cudzysłowu.
+  for (
+    const value of [
+      "/a/b",
+      "/a b/50%",
+      'A="x"',
+      "C:\\d\\e",
+      '"',
+      "\\",
+      "%%",
+    ]
+  ) {
+    assertEquals(systemdUnquote(systemdQuote(value)), value);
+  }
+  assertEquals(systemdUnquote('"bez końca'), undefined);
+  assertEquals(systemdUnquote('"zły \\x"'), undefined);
 });
 
 Deno.test("instaluj: cytowanie ścieżek dla systemd", () => {

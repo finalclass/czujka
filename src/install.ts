@@ -234,6 +234,35 @@ export async function installedEnvironmentsCommand(
     if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
-  const match = /^Environment="?CZUJKA_T3_SRODOWISKA=([^"\n]+)"?$/m.exec(text);
-  return match ? match[1].replaceAll("%%", "%") : undefined;
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("Environment=")) continue;
+    const value = systemdUnquote(line.slice("Environment=".length));
+    if (value?.startsWith("CZUJKA_T3_SRODOWISKA=")) {
+      return value.slice("CZUJKA_T3_SRODOWISKA=".length);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Odwrotność {@link systemdQuote} (dla wartości, które sami zapisaliśmy):
+ * zdejmuje cudzysłów, odwraca `\\` i `\"`, potem `%%`. Nieznana postać → `undefined`.
+ */
+export function systemdUnquote(text: string): string | undefined {
+  let out = text;
+  if (text.startsWith('"')) {
+    if (text.length < 2 || !text.endsWith('"')) return undefined;
+    out = "";
+    const inner = text.slice(1, -1);
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === '"') return undefined;
+      if (ch === "\\") {
+        const next = inner[++i];
+        if (next !== "\\" && next !== '"') return undefined;
+        out += next;
+      } else out += ch;
+    }
+  } else if (/[\s"\\]/.test(text)) return undefined;
+  return out.replaceAll("%%", "%");
 }
