@@ -1,4 +1,10 @@
-/** `czujka instaluj`: jednostka systemd użytkownika z wąskimi uprawnieniami Deno. */
+/** `czujka-botow instaluj`: jednostka systemd użytkownika z wąskimi uprawnieniami Deno. */
+
+import { NAZWA } from "./paths.ts";
+
+/** Pierwsza linia jednostki; tylko jednostkę z nim `instaluj` wolno nadpisać. */
+export const UNIT_MARKER =
+  `# ${NAZWA}: zapisane przez \`${NAZWA} instaluj\`; nie edytuj ręcznie`;
 
 export interface InstallOptions {
   repo: string;
@@ -70,8 +76,9 @@ export function unitText(o: InstallOptions): string {
     CZUJKA_FLOTA_CONFIG_TS: o.configScript,
   };
   return [
+    UNIT_MARKER,
     "[Unit]",
-    "Description=czujka: demon budzący boty T3",
+    `Description=${NAZWA}: demon budzący boty T3 (czujki.toml)`,
     "",
     "[Service]",
     "Type=simple",
@@ -101,9 +108,56 @@ async function defaultExec(command: string, args: string[]): Promise<void> {
   }
 }
 
+/** Odmawia, gdy pod nazwą jednostki leży plik, którego nie zapisał ten demon. */
+async function assertOwnUnit(unit: string): Promise<void> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(unit);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+  if (text.split("\n", 1)[0] !== UNIT_MARKER) {
+    throw new Error(
+      `${unit} istnieje, ale nie pochodzi od \`${NAZWA} instaluj\`; nie nadpisuję go. ` +
+        "Usuń go albo zmień nazwę ręcznie, jeśli na pewno jest zbędny.",
+    );
+  }
+}
+
+/**
+ * Odmawia, gdy pod nazwą polecenia leży coś innego niż dowiązanie do `target`.
+ * Zwraca `true`, gdy właściwe dowiązanie już jest.
+ */
+async function assertOwnLink(link: string, target: string): Promise<boolean> {
+  let current: string;
+  try {
+    current = await Deno.readLink(link);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw new Error(
+      `${link} istnieje i nie jest dowiązaniem; nie nadpisuję go.`,
+    );
+  }
+  if (current !== target) {
+    throw new Error(
+      `${link} wskazuje na ${current}, nie na ${target}; nie nadpisuję go. ` +
+        "Usuń je ręcznie, jeśli na pewno jest zbędne.",
+    );
+  }
+  return true;
+}
+
 /** Zwraca ścieżkę zapisanej jednostki. */
 export async function install(o: InstallOptions): Promise<string> {
   const exec = o.exec ?? defaultExec;
+  const unit = `${o.unitDir}/${NAZWA}.service`;
+  const link = `${o.binDir}/${NAZWA}`;
+  const target = `${o.repo}/bin/${NAZWA}`;
+  // Najpierw sprawdzenie, potem cokolwiek innego: cudzej jednostki ani
+  // dowiązania nie ruszamy.
+  await assertOwnUnit(unit);
+  const linkOk = await assertOwnLink(link, target);
   await exec(o.deno, [
     "cache",
     "--frozen",
@@ -111,30 +165,18 @@ export async function install(o: InstallOptions): Promise<string> {
     `${o.repo}/src/main.ts`,
   ]);
   await Deno.mkdir(o.unitDir, { recursive: true });
-  const unit = `${o.unitDir}/czujka.service`;
-  const text = unitText(o);
-  await Deno.writeTextFile(unit, text);
-  await Deno.mkdir(o.binDir, { recursive: true });
-  const link = `${o.binDir}/czujka`;
-  try {
-    const info = await Deno.lstat(link);
-    if (!info.isSymlink) {
-      throw new Error(
-        `${link} istnieje i nie jest dowiązaniem; usuń go ręcznie.`,
-      );
-    }
-    await Deno.remove(link);
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  await Deno.writeTextFile(unit, unitText(o));
+  if (!linkOk) {
+    await Deno.mkdir(o.binDir, { recursive: true });
+    await Deno.symlink(target, link);
   }
-  await Deno.symlink(`${o.repo}/bin/czujka`, link);
   if (o.start) {
     await exec("systemctl", ["--user", "daemon-reload"]);
     // Zawsze restart: jednostka mogła się zmienić wcześniej (`--bez-uruchamiania`,
     // przerwana instalacja), a `enable --now` działającego demona nie restartuje.
     // `restart` uruchamia też usługę, która stoi.
-    await exec("systemctl", ["--user", "enable", "czujka.service"]);
-    await exec("systemctl", ["--user", "restart", "czujka.service"]);
+    await exec("systemctl", ["--user", "enable", `${NAZWA}.service`]);
+    await exec("systemctl", ["--user", "restart", `${NAZWA}.service`]);
   }
   return unit;
 }

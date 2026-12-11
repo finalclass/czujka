@@ -1,4 +1,4 @@
-/** CLI: czujka demon | sprawdz | test | status | instaluj */
+/** CLI: czujka-botow demon | sprawdz | test | status | instaluj */
 import { parseBotFile, scanBots, type Watch } from "./config.ts";
 import { Daemon } from "./daemon.ts";
 import { runChain } from "./filters/filter.ts";
@@ -17,16 +17,16 @@ import { StateStore } from "./state.ts";
 import { t3Waker } from "./wake.ts";
 
 const USAGE =
-  `czujka – demon, który budzi boty T3, gdy w źródle pojawi się coś nowego.
+  `czujka-botow – demon, który budzi boty T3, gdy w źródle pojawi się coś nowego.
 
 Polecenia:
-  czujka sprawdz <czujki.toml> [--bez-t3]          sprawdza plik, klucze Floty i wątek
-  czujka test <czujki.toml> [--ostatnie N] [--czujka NAZWA]
+  czujka-botow sprawdz <czujki.toml> [--bez-t3]   sprawdza plik, klucze Floty i wątek
+  czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]
                                                   ocenia ostatnie elementy; nikogo nie budzi
-  czujka status                                   stan demona, czujek i kolejki wybudzeń
-  czujka porzuc <id>                              usuwa niedoręczone wybudzenie (przy zatrzymanym demonie)
-  czujka demon                                    uruchamia demona (zwykle przez systemd)
-  czujka instaluj [--katalog DIR] [--bin DIR] [--imap HOST:PORT,...] [--bez-uruchamiania]
+  czujka-botow status                             stan demona, czujek i kolejki wybudzeń
+  czujka-botow porzuc <id>                        usuwa niedoręczone wybudzenie (przy zatrzymanym demonie)
+  czujka-botow demon                              uruchamia demona (zwykle przez systemd)
+  czujka-botow instaluj [--katalog DIR] [--bin DIR] [--imap HOST:PORT,...] [--bez-uruchamiania]
                                                   zapisuje usługę systemd użytkownika; dostęp
                                                   sieciowy wylicza z kont w plikach czujki.toml
 `;
@@ -76,7 +76,9 @@ async function check(args: string[]): Promise<number> {
   const secret = flotaSecrets(configScript());
   const installed = await installedEndpoints(unitPath());
   if (!installed) {
-    console.log("Usługa czujki nie jest zainstalowana (czujka instaluj).");
+    console.log(
+      "Usługa czujki nie jest zainstalowana (czujka-botow instaluj).",
+    );
   }
   let problems = 0;
   for (const watch of watches) {
@@ -143,7 +145,7 @@ async function checkNet(
   }
   console.log(
     "  BŁĄD  serwer tego konta nie jest w uprawnieniach zainstalowanej usługi; " +
-      "ponów `czujka instaluj`, żeby demon mógł się z nim łączyć",
+      "ponów `czujka-botow instaluj`, żeby demon mógł się z nim łączyć",
   );
   return 1;
 }
@@ -248,7 +250,7 @@ async function status(): Promise<number> {
   }
   if (state.deliveries.length) {
     console.log(
-      "Demon ponawia bez końca. Porzucić: zatrzymaj usługę, potem `czujka porzuc <id>`.",
+      "Demon ponawia bez końca. Porzucić: zatrzymaj usługę, potem `czujka-botow porzuc <id>`.",
     );
   }
   if (!ids.length && !Object.keys(state.files).length) {
@@ -288,7 +290,7 @@ async function abandon(args: string[]): Promise<number> {
   const lock = await tryLock(1_000);
   if (!lock) {
     throw new Error(
-      "Demon działa. Zatrzymaj usługę (systemctl --user stop czujka), potem ponów.",
+      "Demon działa. Zatrzymaj usługę (systemctl --user stop czujka-botow), potem ponów.",
     );
   }
   const store = new StateStore(dataDir());
@@ -352,7 +354,7 @@ async function installCmd(args: string[]): Promise<number> {
   }
   if (!endpoints.size) {
     console.log(
-      "Uwaga: żadna czujka nie wskazuje skrzynki; po dodaniu czujek ponów `czujka instaluj`.",
+      "Uwaga: żadna czujka nie wskazuje skrzynki; po dodaniu czujek ponów `czujka-botow instaluj`.",
     );
   }
   const unit = await install({

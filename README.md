@@ -22,16 +22,16 @@ kilka godzin sprawdzać poczty w rutynie T3.
    skróceniem pola, także po spłaszczeniu odstępów. Linia `Źródło:` podaje konto
    (nazwę klucza), UIDVALIDITY i folder, żeby bot otworzył tę samą skrzynkę.
    UIDVALIDITY jest zawsze w całości; bardzo długie konto albo folder są
-   skracane osobno, z wielokropkiem (pełna wartość w `czujka status` i w
+   skracane osobno, z wielokropkiem (pełna wartość w `czujka-botow status` i w
    dzienniku).
 5. Kursor i kolejka wybudzeń są zapisywane razem w
-   `~/.local/share/czujka/stan.json` (poprzednia dobra wersja w
+   `~/.local/share/czujka-botow/stan.json` (poprzednia dobra wersja w
    `stan.prev.json`, puls osobno w `puls`). Zapis przechodzi przez ten sam
    walidator co odczyt, jest synchronizowany na dysk (`fsync` pliku i katalogu),
    a wiadomość idzie do T3 dopiero po nim. ID wybudzenia wynika z treści
    przebiegu, więc powtórzony przebieg nie dubluje wybudzenia. Gdy T3 nie
    działa, wybudzenie czeka i jest ponawiane bez końca (30 s … 30 min); widać je
-   w `czujka status`, usunąć można tylko poleceniem `czujka porzuc`.
+   w `czujka-botow status`, usunąć można tylko poleceniem `czujka-botow porzuc`.
 6. Wątek docelowy jest brany z pliku bota czytanego ponownie tuż przed wysyłką;
    gdy katalogu botów albo pliku bota nie da się odczytać, wybudzenie czeka.
    Zmiany pliku są wykrywane po skrócie treści. Przed zatwierdzeniem wyniku
@@ -89,18 +89,23 @@ Wymaga Deno 2, T3 (`~/.local/bin/t3`) i zainstalowanego skilla `config` Floty.
 ```sh
 git clone https://github.com/finalclass/czujka.git
 cd czujka
-bin/czujka instaluj            # jednostka systemd użytkownika + dowiązanie ~/.local/bin/czujka
-journalctl --user -u czujka -f # log: jedna linia na element
+bin/czujka-botow instaluj   # jednostka czujka-botow.service + dowiązanie ~/.local/bin/czujka-botow
+journalctl --user -u czujka-botow -f   # log: jedna linia na element
 ```
+
+Program instaluje się pod nazwą `czujka-botow` (polecenie, jednostka
+`czujka-botow.service`, dane w `~/.local/share/czujka-botow/`), bo pod nazwą
+`czujka` bywa zainstalowany starszy, niezależny program. `instaluj` odmawia, gdy
+pod tymi nazwami leży jednostka albo dowiązanie, których sam nie zapisał.
 
 `instaluj` przyjmuje `--katalog DIR` (katalog jednostek), `--bin DIR`,
 `--imap host:port,...` (dodatkowe serwery) i `--bez-uruchamiania`. Serwery IMAP
 są wyliczane z kont użytych w istniejących `czujki.toml`; po dodaniu czujki z
-nowym kontem trzeba ponowić `czujka instaluj` (`czujka sprawdz` to wykrywa).
-`instaluj` (bez `--bez-uruchamiania`) zawsze restartuje usługę, żeby działała z
-zapisaną jednostką. Usługa działa z wąskimi uprawnieniami Deno: odczyt katalogu
-botów i danych, zapis tylko danych, sieć tylko do Jev i tych serwerów,
-uruchamianie tylko `t3` i `config.ts`.
+nowym kontem trzeba ponowić `czujka-botow instaluj` (`czujka-botow sprawdz` to
+wykrywa). `instaluj` (bez `--bez-uruchamiania`) zawsze restartuje usługę, żeby
+działała z zapisaną jednostką. Usługa działa z wąskimi uprawnieniami Deno:
+odczyt katalogu botów i danych, zapis tylko danych, sieć tylko do Jev i tych
+serwerów, uruchamianie tylko `t3` i `config.ts`.
 
 Ścieżki można zmienić zmiennymi: `CZUJKA_BOTY`, `CZUJKA_DANE`, `CZUJKA_T3`,
 `CZUJKA_FLOTA_CONFIG_TS`, `CZUJKA_JEDNOSTKA` (plik jednostki systemd, z którego
@@ -143,17 +148,17 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
 
 ## Polecenia
 
-- `czujka sprawdz <czujki.toml> [--bez-t3]` – składnia, obecność kluczy Floty
-  (bez wypisywania wartości), czy serwer konta jest w uprawnieniach usługi i
-  istnienie wątku.
-- `czujka test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia ostatnie
-  N maili z 30 dni i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi i
-  nie zmienia stanu.
-- `czujka status` – puls demona, błędy plików i katalogu, konto i wątek każdej
-  czujki, stan czujek i kolejka wybudzeń (próby, następna próba, błąd).
-- `czujka porzuc <ID>` – usuwa niedoręczone wybudzenie z kolejki; tylko przy
-  zatrzymanej usłudze (`systemctl --user stop czujka`).
-- `czujka demon` – sam demon (zwykle uruchamia go systemd).
+- `czujka-botow sprawdz <czujki.toml> [--bez-t3]` – składnia, obecność kluczy
+  Floty (bez wypisywania wartości), czy serwer konta jest w uprawnieniach usługi
+  i istnienie wątku.
+- `czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia
+  ostatnie N maili z 30 dni i pokazuje wiadomość, którą dostałby bot. Nikogo nie
+  budzi i nie zmienia stanu.
+- `czujka-botow status` – puls demona, błędy plików i katalogu, konto i wątek
+  każdej czujki, stan czujek i kolejka wybudzeń (próby, następna próba, błąd).
+- `czujka-botow porzuc <ID>` – usuwa niedoręczone wybudzenie z kolejki; tylko
+  przy zatrzymanej usłudze (`systemctl --user stop czujka-botow`).
+- `czujka-botow demon` – sam demon (zwykle uruchamia go systemd).
 
 ## Znane ograniczenia
 
@@ -165,11 +170,11 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
   wątek i dowolne konto z `config.toml` Floty, a demon tego nie sprawdza. Zasada
   dla botów (opisana w skillu `czujka`): wskazywać tylko własny wątek i konta,
   do których używania bot ma polecenie. Przy każdym wczytaniu dziennik podaje
-  konto i wątek każdej czujki; to samo pokazuje `czujka status`.
+  konto i wątek każdej czujki; to samo pokazuje `czujka-botow status`.
 - Jev ocenia treść maila, którą pisze nadawca, więc da się go zmanipulować (np.
   mail „to jest ogłoszenie parafialne”). Każde odrzucenie jest w dzienniku z UID
   i oceną. Skutek błędnie niskiej oceny: pasujący mail nie budzi bota i nikt się
-  o tym nie dowie poza dziennikiem (`journalctl --user -u czujka`). Lepiej
+  o tym nie dowie poza dziennikiem (`journalctl --user -u czujka-botow`). Lepiej
   łączyć `jev` z filtrem `slowa` po nadawcy i ostrożnie ustawiać próg.
 - Gdy Jev nie odpowiada (ok. 15 min ponowień), elementy przechodzą dalej z
   dopiskiem, że filtr był niedostępny; przez następne 15 min model jest pytany
@@ -183,8 +188,8 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
 - Stan zawiera treść oczekujących wybudzeń (pola maili); plik ma prawa 0600.
 - `--allow-run` dla `config.ts` i `t3` oznacza, że te programy działają poza
   piaskownicą Deno.
-- `czujka status` czyta tylko pliki stanu i pulsu; „działa” znaczy, że puls był
-  w ciągu 3 min.
+- `czujka-botow status` czyta tylko pliki stanu i pulsu; „działa” znaczy, że
+  puls był w ciągu 3 min.
 
 ## Rozwój
 

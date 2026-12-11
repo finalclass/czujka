@@ -1,5 +1,11 @@
 /** Ścieżki demona; wszystkie da się zmienić zmiennymi CZUJKA_*. */
 
+/**
+ * Nazwa instalacji: polecenie, jednostka systemd i katalog danych. Inna niż
+ * `czujka`, bo pod tą nazwą bywa zainstalowany starszy, niezależny program.
+ */
+export const NAZWA = "czujka-botow";
+
 function env(name: string): string | undefined {
   try {
     return Deno.env.get(name) || undefined;
@@ -20,7 +26,7 @@ export function botsDir(): string {
 
 export function dataDir(): string {
   return env("CZUJKA_DANE") ??
-    `${env("XDG_DATA_HOME") ?? `${home()}/.local/share`}/czujka`;
+    `${env("XDG_DATA_HOME") ?? `${home()}/.local/share`}/${NAZWA}`;
 }
 
 export function t3Path(): string {
@@ -30,7 +36,7 @@ export function t3Path(): string {
 /** Zainstalowana jednostka systemd (do sprawdzania uprawnień sieciowych). */
 export function unitPath(): string {
   return env("CZUJKA_JEDNOSTKA") ??
-    `${home()}/.config/systemd/user/czujka.service`;
+    `${home()}/.config/systemd/user/${NAZWA}.service`;
 }
 
 /** Skrypt skilla `config` Floty: pierwszy istniejący. */
