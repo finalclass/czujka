@@ -14,6 +14,20 @@ export interface Item {
   problem?: string;
 }
 
+/** Pochodzenie elementów: osobne wartości, każda z własnym limitem długości. */
+export interface Origin {
+  /** Rodzaj źródła, np. `poczta`. */
+  kind: string;
+  parts: OriginPart[];
+}
+
+export interface OriginPart {
+  name: string;
+  value: string;
+  /** Najwyżej tyle znaków (skrócenie z wielokropkiem); brak = zawsze w całości. */
+  limit?: number;
+}
+
 export interface PollResult {
   items: Item[];
   /** Kursor po przetworzeniu `items`; zapisywany dopiero po ocenie wszystkich. */
@@ -22,8 +36,8 @@ export interface PollResult {
   notes: string[];
   /** Czy źródło ma jeszcze kolejne elementy ponad limit. */
   more: boolean;
-  /** Skąd są elementy, np. konto, folder, UIDVALIDITY (bez sekretów). */
-  origin?: string;
+  /** Skąd są elementy, np. konto, UIDVALIDITY, folder (bez sekretów). */
+  origin?: Origin;
   /** Przebieg przerwany w połowie: `items` i `cursor` obejmują ukończoną część. */
   error?: string;
 }

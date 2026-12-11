@@ -185,7 +185,7 @@ async function test(args: string[]): Promise<number> {
         watchId: watch.id,
         deliveryId: "test",
         instruction: watch.instruction,
-        origin: watch.source.description,
+        origin: { kind: watch.source.description, parts: [] },
         matches,
         notes: [],
       }));

@@ -6,6 +6,7 @@ import { onlyKeys } from "../validate.ts";
 import {
   ConfigError,
   type Item,
+  type Origin,
   type PollResult,
   type SecretReader,
   type Source,
@@ -42,6 +43,8 @@ export const TIMEOUTS = {
   mail: 120_000,
 };
 const SEEN_LIMIT = 500;
+/** Limit konta i folderu w linii `Źródło:` wybudzenia (każde osobno). */
+export const ORIGIN_LIMIT = 120;
 const DAY_MS = 86_400_000;
 
 export function parseMailConfig(raw: Record<string, unknown>): MailConfig {
@@ -113,9 +116,16 @@ export class MailSource implements Source {
   poll(cursor: unknown, limit: number): Promise<PollResult> {
     return this.session(async (imap, mailbox, step) => {
       const validity = await step(imap.examine(this.config.folder));
-      // UIDVALIDITY przed folderem: długa nazwa folderu go nie wytnie.
-      const origin =
-        `poczta: konto ${this.config.konto}, UIDVALIDITY ${validity}, folder ${this.config.folder}`;
+      // Osobne wartości z własnymi limitami; UIDVALIDITY zawsze w całości. Pełne
+      // konto i folder są w dzienniku i w `czujka status` (opis czujki).
+      const origin: Origin = {
+        kind: "poczta",
+        parts: [
+          { name: "konto", value: this.config.konto, limit: ORIGIN_LIMIT },
+          { name: "UIDVALIDITY", value: validity },
+          { name: "folder", value: this.config.folder, limit: ORIGIN_LIMIT },
+        ],
+      };
       const saved = asCursor(cursor);
       const same = saved?.mailbox === mailbox &&
         saved.uidvalidity === validity;

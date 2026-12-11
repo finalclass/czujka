@@ -1,6 +1,6 @@
 /** Treść jednego wybudzenia bota: lista elementów, bez treści maili. */
 import { redact } from "./secrets.ts";
-import type { Item, Verdict } from "./types.ts";
+import type { Item, Origin, Verdict } from "./types.ts";
 
 export interface Match {
   item: Item;
@@ -12,7 +12,7 @@ export interface MessageInput {
   deliveryId: string;
   instruction: string;
   /** Skąd są elementy (konto, folder, UIDVALIDITY); bot sprawdza to przed odczytem. */
-  origin?: string;
+  origin?: Origin;
   matches: Match[];
   notes: string[];
 }
@@ -30,9 +30,17 @@ export function clean(value: string, limit = FIELD_LIMIT): string {
   return flat.length > limit ? flat.slice(0, limit - 1) + "…" : flat;
 }
 
+/** Każda wartość czyszczona i skracana osobno; bez limitu = w całości. */
+export function formatOrigin(origin: Origin): string {
+  const parts = origin.parts.map((p) =>
+    `${clean(p.name, 40)} ${clean(p.value, p.limit ?? Infinity)}`
+  );
+  return [clean(origin.kind), parts.join(", ")].filter(Boolean).join(": ");
+}
+
 export function formatMessage(input: MessageInput): string {
   const lines = [`[czujka] ${input.watchId}`, `Dostawa: ${input.deliveryId}`];
-  if (input.origin) lines.push(`Źródło: ${clean(input.origin)}`);
+  if (input.origin) lines.push(`Źródło: ${formatOrigin(input.origin)}`);
   if (input.instruction) lines.push("", input.instruction);
   if (input.notes.length) {
     lines.push("", "Uwagi czujki:");

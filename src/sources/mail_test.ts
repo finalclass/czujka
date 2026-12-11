@@ -13,7 +13,7 @@ import {
 } from "./mail.ts";
 import { ConfigError } from "../types.ts";
 import { FakeImap, mail } from "../testing/fakes.ts";
-import { formatMessage } from "../message.ts";
+import { formatMessage, formatOrigin } from "../message.ts";
 
 const values: Record<string, string> = {
   "przyklad.mail.user": "user@example.com",
@@ -21,10 +21,13 @@ const values: Record<string, string> = {
   "przyklad.mail.imap_host": "imap.example.com",
   "przyklad.mail.imap_port": "993",
 };
-const secret = (key: string) =>
-  key in values
-    ? Promise.resolve(values[key])
+// Każde konto dostaje te same zmyślone dane (liczy się tylko końcówka klucza).
+const secret = (key: string) => {
+  const own = `przyklad.mail.${key.split(".").pop()}`;
+  return own in values
+    ? Promise.resolve(values[own])
     : Promise.reject(new Error(`Brak klucza ${key}`));
+};
 
 function source(
   server: FakeImap,
@@ -82,7 +85,7 @@ Deno.test("poczta: pierwszy przebieg ustawia punkt startowy, potem tylko nowe ma
   assertEquals(it.text.trim(), "treść");
   assertEquals(it.incomplete, undefined);
   assertEquals(
-    second.origin,
+    formatOrigin(second.origin!),
     "poczta: konto przyklad.mail, UIDVALIDITY 100, folder INBOX",
   );
   assertEquals(cursorOf(second).uid, 11);
@@ -346,4 +349,27 @@ Deno.test("poczta: długa nazwa folderu nie wycina UIDVALIDITY z wybudzenia", as
     text,
     "konto przyklad.mail, UIDVALIDITY 100, folder FFF",
   );
+});
+
+Deno.test("poczta: długie konto i folder skracane osobno, z wielokropkiem; UIDVALIDITY w całości", async () => {
+  const server = new FakeImap();
+  server.uidvalidity = "4294967295";
+  const konto = "k".repeat(150) + ".mail";
+  const folder = "Archiwum/" + "F".repeat(250) + "/KONIEC";
+  const { src } = source(server, { konto, folder });
+  const result = await src.poll(undefined, 50);
+  const line = formatMessage({
+    watchId: "a/b",
+    deliveryId: "x",
+    instruction: "",
+    origin: result.origin,
+    matches: [],
+    notes: [],
+  }).split("\n").find((l) => l.startsWith("Źródło:"))!;
+  assertStringIncludes(line, ", UIDVALIDITY 4294967295, folder Archiwum/FF");
+  assertStringIncludes(line, "…, UIDVALIDITY");
+  assert(line.endsWith("…"), line);
+  // Pełne wartości są w opisie czujki (dziennik, `czujka status`).
+  assertStringIncludes(src.description, folder);
+  assertStringIncludes(src.description, konto);
 });

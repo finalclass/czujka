@@ -373,7 +373,13 @@ Deno.test("demon: ID wybudzenia wynika z treści przebiegu", async () => {
     cursor: 5,
     notes: [],
     more: false,
-    origin: "poczta: konto a, folder INBOX, UIDVALIDITY 1",
+    origin: {
+      kind: "poczta",
+      parts: [{ name: "konto", value: "a" }, {
+        name: "UIDVALIDITY",
+        value: "1",
+      }],
+    },
   };
   const id = await deliveryId("alfa/maile", result);
   assertEquals(await deliveryId("alfa/maile", { ...result }), id);
