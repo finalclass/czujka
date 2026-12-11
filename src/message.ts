@@ -15,7 +15,10 @@ export interface MessageInput {
   origin?: Origin;
   matches: Match[];
   notes: string[];
-  /** Źródło ma jeszcze kolejne elementy, które przyjdą w następnym wybudzeniu. */
+  /**
+   * Źródło ma jeszcze kolejne elementy; czujka oceni je zaraz i obudzi
+   * ponownie tylko przy trafieniu.
+   */
   more?: boolean;
   /** Nagłówek listy (domyślnie „Nowe elementy”). */
   heading?: string;
@@ -104,7 +107,7 @@ export function formatMessage(input: MessageInput): string {
     }
   }
   const moreText = input.more
-    ? "\n\nŹródło ma jeszcze kolejne nowe elementy: czujka zgłosi je w następnym wybudzeniu (zaraz po tym)."
+    ? "\n\nŹródło ma jeszcze kolejne nowe elementy: czujka oceni je zaraz po tym i obudzi ponownie tylko wtedy, gdy któryś przejdzie przez filtry."
     : "";
   if (input.matches.length) {
     lines.push(

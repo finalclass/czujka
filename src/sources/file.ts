@@ -343,7 +343,7 @@ export class FileSource implements Source {
     const info: string[] = [];
     if (snap.matches.length > FILE_LINES) {
       info.push(
-        `Pasujących linii jest ${snap.matches.length}; czujka zgłasza je po kolei, porcjami w kolejnych wybudzeniach.`,
+        `Pasujących linii jest ${snap.matches.length}; czujka ocenia je po kolei, porcjami; dalsze trafienia przyjdą w kolejnych wybudzeniach.`,
       );
     }
     const next: FileCursor = more

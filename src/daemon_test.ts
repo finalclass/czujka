@@ -1827,6 +1827,12 @@ slowa = ["${slowa}"]
   assertEquals(env.woken.length, 1);
   assertStringIncludes(env.woken[0].text, "śledzi tylko pierwsze 5000");
   assert(!env.woken[0].text.includes("porcjami"));
+  // Zapowiedź kolejnych porcji nie obiecuje wybudzenia, którego nie będzie.
+  assertStringIncludes(
+    env.woken[0].text,
+    "obudzi ponownie tylko wtedy, gdy któryś przejdzie przez filtry",
+  );
+  assert(!env.woken[0].text.includes("następnym wybudzeniu"));
 });
 
 Deno.test("demon: plik o stałej godzinie w ciszy – punkt w ciszy, pełny przebieg raz po ciszy (R2-2)", async () => {
