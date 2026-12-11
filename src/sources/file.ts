@@ -28,12 +28,6 @@ export const FILE_MATCHES = 5_000;
 export const FILE_LINES = 500;
 /** Skróty ostatnio zgłoszonych linii (do oznaczania nowych) – najwyżej tyle. */
 const KNOWN_LINES = 2_000;
-/**
- * Migawka pliku zmienionego krócej niż tyle przed odczytem nie jest ponownie
- * używana: kolejna zmiana w tej samej chwili (ta sama milisekunda w czasie
- * modyfikacji, ten sam rozmiar) byłaby niewidoczna w znaczniku.
- */
-const RACY_MS = 1_000;
 /** Wzorzec sprawdzany na początku linii tej długości. */
 const LINE_CHARS = 2_000;
 
@@ -46,8 +40,6 @@ export interface FileConfig {
 export interface FileLimits {
   bytes: number;
   matches: number;
-  /** Próg „świeżo zmienionego” pliku (domyślnie {@link RACY_MS}; testy). */
-  racyMs?: number;
 }
 
 interface FileCursor {
@@ -250,34 +242,30 @@ export class FileSource implements Source {
    * Tani znacznik aktualności pliku: ścieżka rzeczywista, rozmiar, czas
    * modyfikacji i zmiany stanu, i-węzeł; `null`, gdy pliku nie ma.
    */
-  private async stamp(): Promise<{ key: string; changed: number } | null> {
+  private async stamp(): Promise<string | null> {
     const real = await this.resolve();
     if (!real) return null;
     const info = await Deno.stat(real);
-    const mtime = info.mtime?.getTime() ?? null;
-    const ctime = info.ctime?.getTime() ?? null;
-    return {
-      key: JSON.stringify([
-        real,
-        info.size,
-        mtime,
-        ctime,
-        info.ino ?? null,
-        info.dev,
-      ]),
-      // Bez czasów pliku: jak zmieniony przed chwilą (bez ponownego użycia).
-      changed: Math.max(mtime ?? Infinity, ctime ?? Infinity),
-    };
+    // Bez czasów pliku znacznik nic nie gwarantuje: bez ponownego użycia.
+    if (!info.mtime || !info.ctime) return null;
+    return JSON.stringify([
+      real,
+      info.size,
+      info.mtime.getTime(),
+      info.ctime.getTime(),
+      info.ino ?? null,
+      info.dev,
+    ]);
   }
 
   /** Pełny odczyt pliku i skróty pasujących linii; zapamiętany jako migawka. */
   private async read(): Promise<Reading> {
     // Znacznik sprzed odczytu: zmiana w trakcie odczytu wymusi kolejny.
-    const before = await this.stamp();
-    const racy = this.limits.racyMs ?? RACY_MS;
-    const stamp = before && before.changed < Date.now() - racy
-      ? before.key
-      : null;
+    // Także świeżo zapisany plik: zmiana niewidoczna w znaczniku (ten sam
+    // rozmiar i takt zegara plików co odczyt) jest jak zmiana tuż po
+    // odczycie – zatwierdzony odcisk dotyczy w całości ocenionej migawki, a
+    // następny przebieg (bez porcji w toku) zawsze czyta plik od nowa.
+    const stamp = await this.stamp();
     const snap = await this.snapshot();
     this.reads++;
     const hashes = await Promise.all(snap.matches.map((m) => digest(m.text)));
@@ -303,7 +291,7 @@ export class FileSource implements Source {
     const saved = asCursor(cursor);
     const pending = saved?.pending;
     const reuse = pending && this.last?.order === pending.order &&
-      this.last.stamp === (await this.stamp())?.key;
+      this.last.stamp === await this.stamp();
     const { snap, hashes, fp, order } = reuse && this.last
       ? this.last
       : await this.read();

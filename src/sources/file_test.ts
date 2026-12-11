@@ -214,21 +214,17 @@ Deno.test("plik: przekroczenie twardych limitów budzi uwagą raz na stan (R1-2)
   assertStringIncludes(r.notes.join("\n"), "ponad 200 bajtów");
 });
 
-/**
- * Czas modyfikacji w przeszłości. ctime ustawia się wtedy na „teraz”, więc
- * takie źródło w testach dostaje zerowy próg świeżości (`SETTLED`).
- */
+/** Czas modyfikacji w przeszłości (ctime ustawia się wtedy na „teraz”). */
 async function settle(path: string) {
   const past = new Date(Date.now() - 60_000);
   await Deno.utime(path, past, past);
-  await new Promise((done) => setTimeout(done, 5));
 }
 
-const SETTLED: FileLimits = {
-  bytes: FILE_BYTES,
-  matches: FILE_MATCHES,
-  racyMs: 0,
-};
+/**
+ * Odstęp dłuższy niż takt zegara plików: zmiana w tym samym takcie co
+ * odczyt jest celowo traktowana jak zmiana tuż po nim (następny przebieg).
+ */
+const pause = () => new Promise((done) => setTimeout(done, 30));
 
 const tasks = (n: number) =>
   Array.from({ length: n }, (_, i) => `- [ ] p${i + 1}`);
@@ -269,11 +265,12 @@ Deno.test("plik: zmiana pliku między porcjami – ocena od nowa na nowej migawc
       const before = tasks(1000);
       await Deno.writeTextFile(path, before.join("\n"));
       if (old) await settle(path);
-      const s = old ? source("zadania.md", undefined, SETTLED) : source();
+      const s = source();
       let r = await s.poll(null, 500);
       assertEquals(r.items.length, 500);
       assert(r.more);
       const after = change(before);
+      await pause();
       await Deno.writeTextFile(path, after.join("\n"));
       if (old) await settle(path);
       // Od zmiany: wszystkie porcje aż do zatwierdzenia.
@@ -297,13 +294,12 @@ Deno.test("plik: zmiana pliku między porcjami – ocena od nowa na nowej migawc
   }
 });
 
-Deno.test("plik: jedna migawka na serię porcji – plik czytany raz, nie przy każdej porcji (R2-4)", async () => {
+Deno.test("plik: jedna migawka na serię porcji – plik czytany raz, nie przy każdej porcji, także świeżo zapisany (R2-4)", async () => {
   const { dir, source } = await bot();
   const path = `${dir}/zadania.md`;
   const many = tasks(1000);
   await Deno.writeTextFile(path, many.join("\n"));
-  await settle(path);
-  const s = source("zadania.md", undefined, SETTLED);
+  const s = source();
   let cursor: unknown = null;
   let r;
   const seen: string[] = [];
@@ -317,13 +313,13 @@ Deno.test("plik: jedna migawka na serię porcji – plik czytany raz, nie przy k
   // Sam znacznik zmieniony (ta sama treść): ponowny odczyt, seria trwa dalej.
   r = await s.poll(null, 50);
   const reads = s.reads;
+  await pause();
   await Deno.writeTextFile(path, many.join("\n"));
-  await settle(path);
   r = await s.poll(r.cursor, 50);
   assertEquals(r.items[0].text, "- [ ] p51", "kontynuacja od pozycji");
   assertEquals(s.reads, reads + 1);
   // Nowa instancja (restart demona): odczyt i kontynuacja tej samej migawki.
-  const fresh = source("zadania.md", undefined, SETTLED);
+  const fresh = source();
   r = await fresh.poll(r.cursor, 50);
   assertEquals(r.items[0].text, "- [ ] p101");
   assertEquals(fresh.reads, 1);
@@ -332,25 +328,47 @@ Deno.test("plik: jedna migawka na serię porcji – plik czytany raz, nie przy k
   assertEquals(FILE_MATCHES, 5_000);
 });
 
-Deno.test("plik: świeżo zmieniony plik czytany przy każdej porcji – zmiana w tej samej milisekundzie widoczna", async () => {
+Deno.test("plik: zmiana bez zmiany rozmiaru, z przywróconym czasem modyfikacji – ocena od nowa albo w następnym przebiegu, nic nie ginie", async () => {
   const { dir, source } = await bot();
   const path = `${dir}/zadania.md`;
   const many = tasks(200);
+  const rewrite = async (lines: string[]) => {
+    const info = await Deno.stat(path);
+    await Deno.writeTextFile(path, lines.join("\n"));
+    await Deno.utime(path, info.atime!, info.mtime!);
+  };
+  // Zmiana w tym samym takcie co odczyt (Deno podaje ctime z dokładnością do
+  // sekundy, czas modyfikacji przywrócony): znacznik może jej nie widzieć.
+  // Wtedy seria kończy się na ocenionej migawce, a następny przebieg czyta
+  // plik od nowa i zgłasza zmianę.
   await Deno.writeTextFile(path, many.join("\n"));
-  const s = source();
+  let s = source();
   let r = await s.poll(null, 50);
+  await rewrite(["- [ ] q1", ...many.slice(1)]);
+  const seen: string[] = [];
+  let cursor = r.cursor;
+  for (let i = 0; i < 20; i++) {
+    r = await s.poll(cursor, 50);
+    seen.push(...r.items.map((x) => x.text));
+    cursor = r.cursor;
+    if (!r.more && !r.items.length) break;
+  }
+  assert(seen.includes("- [ ] q1"), "zmiana zgłoszona");
+  assertEquals(r.items, [], "zatwierdzony bieżący stan");
+  // Zmiana po upływie sekundy: widoczna w znaczniku, ocena od nowa.
+  await Deno.writeTextFile(path, many.join("\n"));
+  s = source();
+  r = await s.poll(null, 50);
   r = await s.poll(r.cursor, 50);
-  assertEquals(s.reads, 2, "domyślny próg: migawka sprzed chwili niepewna");
-  // Zamiana linii bez zmiany rozmiaru, z przywróconym czasem modyfikacji.
-  const info = await Deno.stat(path);
-  const swapped = [
+  assertEquals(s.reads, 1);
+  await new Promise((done) => setTimeout(done, 1_100));
+  await rewrite([
     many[150],
     ...many.slice(1, 150),
     many[0],
     ...many.slice(151),
-  ];
-  await Deno.writeTextFile(path, swapped.join("\n"));
-  await Deno.utime(path, info.atime!, info.mtime!);
+  ]);
   r = await s.poll(r.cursor, 50);
   assertEquals(r.items[0].text, "- [ ] p151", "ocena od nowa");
+  assertEquals(s.reads, 2);
 });
