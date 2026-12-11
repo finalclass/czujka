@@ -970,3 +970,189 @@ Deno.test("demon: niższy start_uid dodany w trakcie pierwszego przebiegu wygryw
   await d.tick();
   assertEquals(env.woken.length, 1);
 });
+
+const TIMED = (plan: string, extra = "") => `
+[[czujka]]
+nazwa = "maile"
+watek = "bot-alfa"
+${plan}
+wiadomosc = "Sprawdź nowe maile."
+${extra}
+
+[czujka.zrodlo]
+typ = "poczta"
+konto = "przyklad.mail"
+`;
+
+const iso = (text: string) => Date.parse(text);
+
+async function timed(env: Env, plan: string, extra = "", now?: string) {
+  if (now) env.clock.now = iso(now);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TIMED(plan, extra),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  return d;
+}
+
+Deno.test("demon: stałe godziny – punkt startowy od razu, potem tylko o wskazanych godzinach", async () => {
+  const env = await setup();
+  const d = await timed(
+    env,
+    `strefa = "UTC"\no = ["07:00", "15:00"]`,
+    "",
+    "2026-12-10T10:00:00Z",
+  );
+  const ws = () => d.state.watches["alfa/maile"];
+  assert(ws().cursor !== null, "poczta ustala punkt od razu");
+  assertEquals(ws().next, iso("2026-12-10T15:00:00Z"));
+  env.server.add(1, mail({ subject: "Nowy" }));
+  env.clock.now = iso("2026-12-10T14:59:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  env.clock.now = iso("2026-12-10T15:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertEquals(ws().next, iso("2026-12-11T07:00:00Z"));
+});
+
+Deno.test("demon: stałe godziny – terminy pominięte przez postój dają jeden przebieg i jedno wybudzenie", async () => {
+  const env = await setup();
+  await timed(
+    env,
+    `strefa = "UTC"\no = ["07:00", "15:00"]`,
+    "",
+    "2026-12-10T10:00:00Z",
+  );
+  for (let uid = 1; uid <= 3; uid++) env.server.add(uid, mail({}));
+  // Demon stał od 10.12 do 12.12 wieczorem: cztery terminy minęły.
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  const again = await env.daemon();
+  await again.tick();
+  await again.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "Nowe elementy: 3.");
+  assertEquals(
+    again.state.watches["alfa/maile"].next,
+    iso("2026-12-13T07:00:00Z"),
+  );
+  env.clock.now += 60 * 60_000;
+  await again.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon: cisza – nie sprawdza i nie budzi, po ciszy jedno wybudzenie z całością", async () => {
+  const env = await setup();
+  const d = await timed(
+    env,
+    `co = "1m"\nstrefa = "UTC"`,
+    `[czujka.cisza]\ngodziny = "06:00-22:00"`,
+    "2026-12-10T21:00:00Z",
+  );
+  const runs = () => d.state.watches["alfa/maile"].lastRun;
+  const before = runs();
+  env.clock.now = iso("2026-12-10T23:00:00Z");
+  for (let uid = 1; uid <= 60; uid++) env.server.add(uid, mail({}));
+  for (let i = 0; i < 5; i++) {
+    later(env, 30 * 60_000);
+    await d.tick();
+  }
+  assertEquals(env.woken, []);
+  assertEquals(runs(), before, "w ciszy brak przebiegów");
+  assertEquals(
+    d.quietUntil(d.current("alfa/maile")!)?.until,
+    iso("2026-12-11T06:00:00Z"),
+  );
+  env.clock.now = iso("2026-12-11T06:00:10Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "Nowe elementy: 60.");
+  assertStringIncludes(env.woken[0].text, "UID 60");
+});
+
+Deno.test("demon: cisza – wybudzenie z kolejki czeka do końca ciszy", async () => {
+  const env = await setup();
+  const d = await timed(
+    env,
+    `co = "1m"\nstrefa = "UTC"`,
+    `[czujka.cisza]\ngodziny = "06:00-22:00"`,
+    "2026-12-10T21:50:00Z",
+  );
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  env.clock.now = iso("2026-12-10T23:00:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  env.clock.now = iso("2026-12-11T06:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertEquals(d.state.deliveries, []);
+});
+
+Deno.test("demon: zmiana planu (co → o, potem strefa) niczego nie gubi i nie przesuwa ponad nowy plan", async () => {
+  const env = await setup();
+  const d = await timed(env, `co = "1m"`, "", "2026-12-10T10:00:00Z");
+  const ws = () => d.state.watches["alfa/maile"];
+  const old = ws().next;
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TIMED(`strefa = "UTC"\no = ["07:00"]`),
+  );
+  await d.tick();
+  // Zaległy termin starego planu zostaje (wcześniejszy niż jutro 07:00).
+  assertEquals(ws().next, old);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertEquals(ws().next, iso("2026-12-11T07:00:00Z"));
+  // Inna strefa: 07:00 w Tokio (22:00 UTC) jest wcześniej niż 07:00 UTC.
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TIMED(`strefa = "Asia/Tokyo"\no = ["07:00"]`),
+  );
+  await d.tick();
+  assertEquals(ws().next, iso("2026-12-10T22:00:00Z"));
+  env.server.add(2, mail({}));
+  env.clock.now = iso("2026-12-10T22:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[1].text, "UID 2");
+  assertEquals(ws().next, iso("2026-12-11T22:00:00Z"));
+});
+
+Deno.test("demon: stan sprzed harmonogramów (bez pola plan) wczytany bez utraty kursora", async () => {
+  const env = await setup();
+  env.server.add(1, mail({}));
+  const d = await timed(env, `co = "2m"`, "", "2026-12-10T10:00:00Z");
+  const cursor = d.state.watches["alfa/maile"].cursor;
+  // Kształt stanu z wersji 60aff62: czujka z kursorem poczty, bez `plan`.
+  const path = `${env.dir}/dane/stan.json`;
+  const saved = JSON.parse(await Deno.readTextFile(path));
+  delete saved.watches["alfa/maile"].plan;
+  assertEquals(Object.keys(saved.watches["alfa/maile"]).sort(), [
+    "cursor",
+    "failures",
+    "lastRun",
+    "next",
+  ]);
+  await Deno.writeTextFile(path, JSON.stringify(saved));
+  const again = await env.daemon();
+  await again.tick();
+  const ws = again.state.watches["alfa/maile"];
+  assertEquals(ws.cursor, cursor);
+  assertEquals(ws.plan, "co 120000");
+  assert(ws.next <= env.clock.now + 120_000);
+  env.server.add(2, mail({}));
+  later(env, 121_000);
+  await again.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "UID 2");
+  assert(!env.woken[0].text.includes("UID 1\n"));
+});

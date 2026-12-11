@@ -60,6 +60,12 @@ export interface Source {
   recent(count: number): Promise<Item[]>;
   /** Pary host:port, z którymi źródło się łączy (do uprawnień usługi). */
   endpoints(): Promise<string[]>;
+  /**
+   * Pierwszy przebieg tylko ustala punkt startowy „od teraz” (poczta, Zulip).
+   * Nowa czujka z harmonogramem robi go od razu; inne źródła czekają do
+   * pierwszego terminu.
+   */
+  readonly startsNow?: boolean;
 }
 
 export interface Verdict {

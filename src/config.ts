@@ -1,5 +1,12 @@
 /** Plik bota `czujki.toml`: lista czujek ([[czujka]]) ze źródłem i filtrami. */
 import { parse } from "@std/toml";
+import {
+  parseQuiet,
+  parseSchedule,
+  type Quiet,
+  type Schedule,
+  validZone,
+} from "./czas.ts";
 import { buildFilter } from "./filters/filter.ts";
 import { JEV_KEY } from "./filters/jev.ts";
 import { buildSource, type SourceDeps } from "./sources/source.ts";
@@ -16,7 +23,14 @@ export interface Watch {
   /** `<katalog-bota>/<nazwa>` */
   id: string;
   thread: string;
+  /** Odstęp między przebiegami, gdy nie ma harmonogramu `o`. */
   intervalMs: number;
+  /** Stałe godziny przebiegów (zamiast `co`). */
+  schedule?: Schedule;
+  /** Okno ciszy: poza nim czujka nie sprawdza i nie budzi. */
+  quiet?: Quiet;
+  /** Odcisk planu przebiegów (`co` albo `o` ze strefą); zmiana przelicza termin. */
+  plan: string;
   instruction: string;
   source: Source;
   filters: Filter[];
@@ -79,7 +93,17 @@ function parseWatch(
   const r = raw as Record<string, unknown>;
   onlyKeys(
     r,
-    ["nazwa", "watek", "co", "wiadomosc", "zrodlo", "filtr"],
+    [
+      "nazwa",
+      "watek",
+      "co",
+      "o",
+      "strefa",
+      "cisza",
+      "wiadomosc",
+      "zrodlo",
+      "filtr",
+    ],
     "czujka",
   );
   if (typeof r.nazwa !== "string" || !NAME.test(r.nazwa)) {
@@ -98,6 +122,21 @@ function parseWatch(
   if (!Array.isArray(filters)) {
     throw new ConfigError("filtr: użyj [[czujka.filtr]]");
   }
+  if (r.co !== undefined && r.o !== undefined) {
+    throw new ConfigError("podaj co albo o, nie oba");
+  }
+  if ((r.o !== undefined || r.cisza !== undefined) && r.strefa === undefined) {
+    throw new ConfigError(
+      `strefa: wymagana przy o i cisza, np. "Europe/Warsaw"`,
+    );
+  }
+  if (r.strefa !== undefined && !validZone(r.strefa)) {
+    throw new ConfigError(`strefa: nazwa strefy IANA, np. "Europe/Warsaw"`);
+  }
+  const zone = r.strefa as string;
+  const schedule = r.o === undefined ? undefined : parseSchedule(r.o, zone);
+  const quiet = r.cisza === undefined ? undefined : parseQuiet(r.cisza, zone);
+  const intervalMs = r.co === undefined ? 120_000 : parseInterval(r.co);
   const built = buildSource(r.zrodlo, deps);
   const filterList = filters.map((f) => buildFilter(f, deps));
   const usesJev = filters.some((f) =>
@@ -106,7 +145,10 @@ function parseWatch(
   return {
     id: `${bot}/${r.nazwa}`,
     thread: r.watek,
-    intervalMs: r.co === undefined ? 120_000 : parseInterval(r.co),
+    intervalMs,
+    ...(schedule ? { schedule } : {}),
+    ...(quiet ? { quiet } : {}),
+    plan: schedule ? `o ${JSON.stringify(schedule)}` : `co ${intervalMs}`,
     instruction: instruction.trim(),
     source: built.source,
     filters: filterList,

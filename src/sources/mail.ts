@@ -118,6 +118,8 @@ export const connectTls: Connect = (hostname, port) =>
 
 export class MailSource implements Source {
   readonly description: string;
+  /** Pierwszy przebieg ustala punkt „od teraz” (bez wybudzenia). */
+  readonly startsNow = true;
 
   constructor(
     private readonly config: MailConfig,

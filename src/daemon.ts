@@ -1,5 +1,6 @@
 /** Pętla demona: wczytuje pliki botów, uruchamia należne czujki, doręcza wybudzenia. */
 import { type Deps, parseBotFile, type Watch } from "./config.ts";
+import { nextSlot, quietState } from "./czas.ts";
 import { runChain } from "./filters/filter.ts";
 import { digest } from "./hash.ts";
 import { formatMessage, type Match } from "./message.ts";
@@ -228,6 +229,7 @@ export class Daemon {
       changed = this.recover() || changed;
       changed = this.prune() || changed;
     }
+    changed = this.plans() || changed;
     if (this.now() - this.lastBeat >= 60_000) {
       this.lastBeat = this.now();
       await this.options.store.beat(new Date(this.lastBeat).toISOString())
@@ -355,6 +357,52 @@ export class Daemon {
     }
   }
 
+  /** Termin kolejnego przebiegu po udanym przebiegu w chwili `now`. */
+  private nextRun(watch: Watch, now: number): number {
+    return watch.schedule
+      ? nextSlot(watch.schedule, now)
+      : now + watch.intervalMs;
+  }
+
+  /**
+   * Plan przebiegów zgodny z konfiguracją. Nowa czujka z harmonogramem, której
+   * źródło nie ustala punktu „od teraz”, czeka do pierwszego terminu. Po zmianie
+   * planu (`co` ↔ `o`, godziny, strefa) termin to wcześniejszy z dotychczasowego
+   * i nowego: zaległy przebieg się wykona, a nic nie przesunie się w przyszłość
+   * ponad nowy plan. Stan sprzed harmonogramów (bez `plan`) przechodzi tak samo.
+   */
+  private plans(): boolean {
+    const now = this.now();
+    let changed = false;
+    for (const watch of this.watches()) {
+      const ws = this.state.watches[watch.id];
+      if (!ws) {
+        if (!watch.schedule || watch.source.startsNow) continue;
+        this.state.watches[watch.id] = {
+          cursor: null,
+          next: this.nextRun(watch, now),
+          failures: 0,
+          plan: watch.plan,
+        };
+        changed = true;
+        continue;
+      }
+      if (ws.plan === watch.plan || this.running.has(watch.id)) continue;
+      this.state.watches[watch.id] = {
+        ...ws,
+        next: Math.min(ws.next, this.nextRun(watch, now)),
+        plan: watch.plan,
+      };
+      changed = true;
+    }
+    return changed;
+  }
+
+  /** Koniec ciszy czujki albo `null`, gdy wolno sprawdzać i budzić. */
+  quietUntil(watch: Watch, now = this.now()) {
+    return watch.quiet ? quietState(watch.quiet, now) : null;
+  }
+
   /** Usuwa stan i wybudzenia czujek, których na pewno już nie ma. */
   private prune(): boolean {
     const gone = (id: string) => {
@@ -389,6 +437,8 @@ export class Daemon {
       if (this.running.has(watch.id)) continue;
       const ws = this.state.watches[watch.id];
       if (ws && ws.next > now) continue;
+      // W ciszy nie sprawdza; zaległy przebieg wykona się raz, po ciszy.
+      if (this.quietUntil(watch, now)) continue;
       const task = this.runWatch(watch).finally(() =>
         this.running.delete(watch.id)
       );
@@ -499,13 +549,13 @@ export class Daemon {
       cursor: result.cursor,
       lastRun: at,
       lastWake: ws.lastWake,
-      next: this.now() +
-        (result.error
-          ? backoff(failures)
-          : result.more
-          ? this.tickMs
-          : watch.intervalMs),
+      next: result.error
+        ? this.now() + backoff(failures)
+        : result.more
+        ? this.now() + this.tickMs
+        : this.nextRun(watch, this.now()),
       failures,
+      plan: watch.plan,
     };
     if (result.error) {
       next.error = `przerwano w połowie porcji: ${message(result.error)}`;
@@ -552,9 +602,12 @@ export class Daemon {
       // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
       // wysyłamy na cel z pamięci).
       if (!this.listed) break;
+      // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
+      const before = this.current(delivery.watch);
+      if (before && this.quietUntil(before)) continue;
       if (!(await this.fresh(botOf(delivery.watch)))) continue;
       const watch = this.current(delivery.watch);
-      if (!watch) continue;
+      if (!watch || this.quietUntil(watch)) continue;
       try {
         await this.options.wake(watch.thread, redact(delivery.text));
         this.state.deliveries = this.state.deliveries.filter((d) =>

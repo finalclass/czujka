@@ -22,6 +22,11 @@ export interface WatchState {
   next: number;
   failures: number;
   error?: string;
+  /**
+   * Odcisk planu przebiegów (`Watch.plan`), wg którego liczono `next`. Brak w
+   * stanie sprzed harmonogramów: demon uzupełnia go przy wczytaniu czujki.
+   */
+  plan?: string;
 }
 
 export interface Delivery {
@@ -58,7 +63,7 @@ const optString = (v: unknown) => v === undefined || typeof v === "string";
 function validWatch(v: unknown): boolean {
   return isObject(v) && v.cursor !== undefined && isNumber(v.next) &&
     Number.isSafeInteger(v.failures) && optString(v.lastRun) &&
-    optString(v.lastWake) && optString(v.error);
+    optString(v.lastWake) && optString(v.error) && optString(v.plan);
 }
 
 function validDelivery(v: unknown): boolean {
