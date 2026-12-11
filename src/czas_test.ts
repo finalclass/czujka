@@ -1,10 +1,13 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
   formatLocal,
+  localParts,
   nextSlot,
   parseDays,
   parseQuiet,
   parseSchedule,
+  type Quiet,
+  QUIET_RECHECK_MS,
   quietState,
   sunsetUtc,
 } from "./czas.ts";
@@ -106,6 +109,72 @@ Deno.test("czas: szabat od zachodu w piątek do zachodu w sobotę, z marginesem"
     quietState(q, at("2026-12-12T08:00:00Z"))?.until,
     saturday + 15 * 60_000,
   );
+});
+
+Deno.test("czas: margines po sobotnim zachodzie sięgający niedzieli (R1-5)", () => {
+  const place = { latitude: 43, longitude: -9 };
+  const q = parseQuiet({
+    szabat: { szerokosc: 43, dlugosc: -9, margines: 120 },
+  }, "Europe/Madrid");
+  const saturday = sunsetUtc(2026, 6, 13, place);
+  const sunday = saturday + 115 * 60_000;
+  assertEquals(localParts(sunday, "Europe/Madrid").weekday, 0);
+  assertEquals(quietState(q, sunday), {
+    until: saturday + 120 * 60_000,
+    reason: "szabat",
+  });
+  assertEquals(quietState(q, saturday + 121 * 60_000), null);
+});
+
+Deno.test("czas: druga 02:00 po cofnięciu zegara nie zatrzymuje obliczeń (R1-1)", () => {
+  const q = parseQuiet({ godziny: "02:45-24:00" }, "Europe/Warsaw");
+  // 01:00 UTC = druga 02:00 czasu lokalnego (CET) w dniu zmiany czasu.
+  assertEquals(quietState(q, at("2026-10-25T01:00:00Z")), {
+    until: at("2026-10-25T01:45:00Z"),
+    reason: "poza godzinami",
+  });
+});
+
+Deno.test("czas: cisza bez końca i miejsce bez zachodu – błąd konfiguracji, a obliczenia nie rzucają (R1-1)", () => {
+  const endless = {
+    godziny: "10:00-12:00",
+    dni: "sb",
+    szabat: { szerokosc: 48, dlugosc: 10 },
+  };
+  assertThrows(
+    () => parseQuiet(endless, "Europe/Berlin"),
+    ConfigError,
+    "ani chwili aktywności",
+  );
+  assertThrows(
+    () => parseQuiet({ szabat: { szerokosc: 66, dlugosc: 10 } }, "UTC"),
+    ConfigError,
+    "nie zachodzi",
+  );
+  // Te same ustawienia z pominięciem sprawdzenia: wynik zamiast wyjątku.
+  const now = at("2026-12-12T10:30:00Z");
+  const q: Quiet = {
+    zone: "Europe/Berlin",
+    activeFrom: 600,
+    activeTo: 720,
+    days: [6],
+    sabbath: { latitude: 48, longitude: 10, marginMinutes: 10 },
+  };
+  assertEquals(quietState(q, now), {
+    until: now + QUIET_RECHECK_MS,
+    reason: "szabat",
+    unknown: true,
+  });
+  const polar: Quiet = {
+    zone: "UTC",
+    activeFrom: 0,
+    activeTo: 1440,
+    days: [0, 1, 2, 3, 4, 5, 6],
+    sabbath: { latitude: 80, longitude: 10, marginMinutes: 10 },
+  };
+  for (const day of ["2026-06-12", "2026-06-13", "2026-12-12", "2026-06-15"]) {
+    quietState(polar, at(`${day}T12:00:00Z`));
+  }
 });
 
 Deno.test("czas: cisza – złe ustawienia odrzucone", () => {

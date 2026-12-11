@@ -43,6 +43,8 @@ export interface Quiet {
 export interface QuietState {
   until: number;
   reason: "poza godzinami" | "szabat";
+  /** Końca nie da się przewidzieć; `until` to chwila ponownego sprawdzenia. */
+  unknown?: true;
 }
 
 // ---------------------------------------------------------------- parsowanie
@@ -201,6 +203,8 @@ export function parseQuiet(value: unknown, zone: string): Quiet {
       marginMinutes: margin,
     };
   }
+  const problem = quietProblem(quiet, new Date().getUTCFullYear());
+  if (problem) throw new ConfigError(problem);
   return quiet;
 }
 
@@ -223,50 +227,145 @@ export function nextSlot(schedule: Schedule, after: number): number {
   throw new Error("Harmonogram nie ma żadnego terminu.");
 }
 
-/** `null`, gdy w chwili `now` czujka może działać; inaczej koniec ciszy. */
-export function quietState(quiet: Quiet, now: number): QuietState | null {
-  let t = now;
-  let reason: QuietState["reason"] | null = null;
-  for (let i = 0; i < 40; i++) {
-    const local = localParts(t, quiet.zone);
-    const window = quiet.sabbath ? sabbathWindow(quiet, local) : null;
-    let next: number | null = null;
-    if (window && t >= window.start && t < window.end) {
-      next = window.end;
-      reason ??= "szabat";
-    } else {
-      const minutes = local.hour * 60 + local.minute;
-      const today = quiet.days.includes(local.weekday);
-      if (today && minutes < quiet.activeFrom) {
-        next = zonedTime(local, quiet.activeFrom, quiet.zone);
-      } else if (!today || minutes >= quiet.activeTo) {
-        next = zonedTime(shiftDate(local, 1), quiet.activeFrom, quiet.zone);
-      }
-      if (next !== null) reason ??= "poza godzinami";
+/** Gdy końca ciszy nie da się przewidzieć, demon sprawdza ją ponownie po tym czasie. */
+export const QUIET_RECHECK_MS = 15 * 60_000;
+/** Dalej niż tyle naprzód koniec ciszy uznajemy za nieprzewidywalny. */
+const QUIET_HORIZON_MS = 8 * DAY_MS;
+
+/**
+ * Powód ciszy w chwili `t` albo `null`, gdy czujka może działać. Sama decyzja,
+ * bez przewidywania końca; nigdy nie rzuca wyjątku.
+ */
+export function quietReason(
+  quiet: Quiet,
+  t: number,
+): QuietState["reason"] | null {
+  const local = localParts(t, quiet.zone);
+  if (quiet.sabbath) {
+    for (const w of sabbathWindows(quiet, local)) {
+      if (t >= w.start && t < w.end) return "szabat";
     }
-    if (next === null) return reason ? { until: t, reason } : null;
-    // Zawsze naprzód (zabezpieczenie przed dziwnymi przejściami stref).
-    t = next > t ? next : t + 60_000;
   }
-  throw new Error("Nie udało się wyznaczyć końca ciszy.");
+  const minutes = local.hour * 60 + local.minute;
+  if (
+    !quiet.days.includes(local.weekday) || minutes < quiet.activeFrom ||
+    minutes >= quiet.activeTo
+  ) return "poza godzinami";
+  return null;
 }
 
-function sabbathWindow(
+/**
+ * Pierwsza chwila od `now`, w której czujka może działać (`now`, gdy już
+ * może), albo `null`, gdy nie da się jej wyznaczyć w horyzoncie 8 dni (np.
+ * godziny aktywności w całości w szabat). Kandydaci są zawsze sprawdzani przez
+ * {@link quietReason}, więc dziwne przejścia stref nie dają błędnego końca.
+ */
+export function quietEnd(quiet: Quiet, now: number): number | null {
+  let t = now;
+  for (let i = 0; i < 200 && t - now <= QUIET_HORIZON_MS; i++) {
+    if (!quietReason(quiet, t)) return t;
+    const local = localParts(t, quiet.zone);
+    const minutes = local.hour * 60 + local.minute;
+    const candidates = [
+      // Prosto naprzód po zegarze ściennym (np. druga 02:00 przy cofnięciu
+      // zegara, gdy pierwsze wystąpienie godziny już minęło).
+      t - (t % 60_000) + (quiet.activeFrom - minutes) * 60_000,
+      zonedTime(local, quiet.activeFrom, quiet.zone),
+      zonedTime(shiftDate(local, 1), quiet.activeFrom, quiet.zone),
+    ];
+    if (quiet.sabbath) {
+      for (const w of sabbathWindows(quiet, local)) candidates.push(w.end);
+    }
+    const ahead = candidates.filter((c) => c > t);
+    // Brak kandydata naprzód (np. powtórzona godzina przy zmianie czasu):
+    // krok o kwadrans, by nie utknąć.
+    t = ahead.length ? Math.min(...ahead) : t + QUIET_RECHECK_MS;
+  }
+  return null;
+}
+
+/**
+ * `null`, gdy w chwili `now` czujka może działać; inaczej powód i koniec
+ * ciszy. Gdy końca nie da się przewidzieć, `until` to `now` +
+ * {@link QUIET_RECHECK_MS}, a `unknown` jest ustawione. Nigdy nie rzuca.
+ */
+export function quietState(quiet: Quiet, now: number): QuietState | null {
+  const reason = quietReason(quiet, now);
+  if (!reason) return null;
+  const end = quietEnd(quiet, now);
+  return end === null
+    ? { until: now + QUIET_RECHECK_MS, reason, unknown: true }
+    : { until: end, reason };
+}
+
+/**
+ * Okna szabatu (od zachodu w piątek minus margines do zachodu w sobotę plus
+ * margines), które mogą obejmować dzień `local`: ostatniego piątku nie później
+ * niż dziś i następnego. Obowiązywanie sprawdza się porównaniem chwili z
+ * pełnym przedziałem, więc margines sięgający niedzieli też działa.
+ */
+function sabbathWindows(
   quiet: Quiet,
-  local: LocalParts,
-): { start: number; end: number } | null {
+  local: LocalDate,
+): { start: number; end: number }[] {
   const sabbath = quiet.sabbath!;
-  let friday: number;
-  if (local.weekday === 5) friday = 0;
-  else if (local.weekday === 6) friday = -1;
-  else return null;
-  const fri = shiftDate(local, friday);
-  const sat = shiftDate(local, friday + 1);
   const margin = sabbath.marginMinutes * 60_000;
-  return {
-    start: sunsetUtc(fri.year, fri.month, fri.day, sabbath) - margin,
-    end: sunsetUtc(sat.year, sat.month, sat.day, sabbath) + margin,
-  };
+  const back = (local.weekday + 2) % 7;
+  return [-back, 7 - back].map((offset) => {
+    const fri = shiftDate(local, offset);
+    const sat = shiftDate(local, offset + 1);
+    return {
+      start: safeSunset(fri, quiet) - margin,
+      end: safeSunset(sat, quiet) + margin,
+    };
+  });
+}
+
+/**
+ * Zachód słońca albo, gdy go nie ma (konfiguracja tego nie dopuszcza, ale
+ * demon nie może przez to stanąć), 18:00 czasu lokalnego tego dnia.
+ */
+function safeSunset(date: LocalDate, quiet: Quiet): number {
+  try {
+    return sunsetUtc(date.year, date.month, date.day, quiet.sabbath!);
+  } catch {
+    return zonedTime(date, 18 * 60, quiet.zone);
+  }
+}
+
+/**
+ * Błąd konfiguracji ciszy, której nie da się spełnić: w jakimś dniu roku nie
+ * ma zachodu słońca albo przez 8 dni od któregoś tygodnia roku czujka nie ma
+ * ani chwili aktywności (np. godziny w całości w szabat). Sprawdza rok `year`
+ * tydzień po tygodniu; `null`, gdy wszystko w porządku.
+ */
+export function quietProblem(quiet: Quiet, year: number): string | null {
+  if (quiet.sabbath) {
+    for (let d = 0; d < 366; d++) {
+      const date = new Date(Date.UTC(year, 0, 1 + d));
+      try {
+        sunsetUtc(
+          date.getUTCFullYear(),
+          date.getUTCMonth() + 1,
+          date.getUTCDate(),
+          quiet.sabbath,
+        );
+      } catch {
+        return `cisza.szabat: w tym miejscu słońce nie zachodzi (np. ${
+          date.toISOString().slice(0, 10)
+        }); wybierz miejsce bliżej równika`;
+      }
+    }
+  }
+  for (let week = 0; week < 53; week++) {
+    const from = Date.UTC(year, 0, 1 + 7 * week);
+    if (quietEnd(quiet, from) === null) {
+      return `cisza: od ${
+        new Date(from).toISOString().slice(0, 10)
+      } przez 8 dni czujka nie miałaby ani chwili aktywności (np. godziny w całości w szabat)`;
+    }
+  }
+  return null;
 }
 
 /**
