@@ -1085,24 +1085,23 @@ export class Daemon {
     // Czujki, których wpis został w kolejce na później (ponowienie, niezapisana
     // wersja, cisza, odrzucona ocena, błąd wysyłki): ich późniejsze wpisy
     // czekają za nim do następnego przebiegu, żeby odbiorca nie dostał
-    // nowszych zdarzeń przed starszymi. Wyjątek: sygnał zależny od stanu
-    // (osobny dla każdego okna, z terminem ważności), którego próba jeszcze
-    // nie jest należna – sygnały innych okien nie czekają za nim, bo
-    // wygasłyby w kolejce.
+    // nowszych zdarzeń przed starszymi. Jedyny wyjątek: sygnał zależny od
+    // stanu (osobny dla każdego okna, z terminem ważności), który czeka na
+    // przyszły termin ponowienia – sygnały innych okien nie czekają za nim, bo
+    // wygasłyby w kolejce. Sygnał z należną próbą, którego wersja czeka tylko
+    // na trwały zapis, wstrzymuje resztę jak każdy inny wpis.
     const held = new Set<string>();
     for (const delivery of [...this.state.deliveries]) {
       if (held.has(delivery.watch)) continue;
-      const due = delivery.next <= this.now() &&
-        this.durable.has(versionKey(delivery));
+      const retryLater = delivery.check !== undefined &&
+        delivery.next > this.now();
       try {
         await this.deliverOne(delivery);
       } catch (error) {
         if (error === STOP) break;
         throw error;
       } finally {
-        if (
-          (due || delivery.check === undefined) && this.waiting(delivery)
-        ) held.add(delivery.watch);
+        if (!retryLater && this.waiting(delivery)) held.add(delivery.watch);
       }
     }
   }

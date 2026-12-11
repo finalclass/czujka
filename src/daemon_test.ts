@@ -3404,3 +3404,38 @@ Deno.test("demon (C1-1, C2-1, runda 4): brak pliku w nowszym odczycie unieważni
   assertEquals(d.current(LIMITS_ID)!.thread, "bot-limity-2");
   assert(d.pausedUntil(d.current(LIMITS_ID)!));
 });
+
+Deno.test("demon (C4-1): należny sygnał czekający na zapis nowej wersji wstrzymuje sygnały innych okien", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA).replace('waznosc = "15m"', 'waznosc = "2h"'),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  const order = d.state.deliveries.map((x) => x.id);
+  env.wakeFails.value = false;
+  for (const x of d.state.deliveries) x.next = env.clock.now;
+  const inner = d as unknown as {
+    durable: Set<string>;
+    deliver(): Promise<void>;
+    persist(): Promise<boolean>;
+  };
+  // Próba A należna, ale jej (nowa) wersja nie jest jeszcze zapisana.
+  const a = d.state.deliveries[0];
+  inner.durable.delete(`${a.id}\u0000${a.version ?? ""}`);
+  await inner.deliver();
+  assertEquals(env.woken, [], "B nie wyprzedza A");
+  await inner.persist();
+  await inner.deliver();
+  assertEquals(
+    env.woken.map((w) => w.text.match(/Dostawa: (\S+)/)![1]),
+    order,
+    env.logs.join("\n"),
+  );
+});
