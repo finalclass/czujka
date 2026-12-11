@@ -120,6 +120,7 @@ sieć tylko do Jev i tych serwerów, uruchamianie tylko `t3` i `config.ts`. Plik
 źródła `plik` leżą w katalogu bota, więc obejmuje je odczyt katalogu botów.
 
 Ścieżki można zmienić zmiennymi: `CZUJKA_BOTY`, `CZUJKA_DANE`, `CZUJKA_T3`,
+`CZUJKA_T3_SRODOWISKA` (polecenie dla połączonych środowisk, niżej),
 `CZUJKA_FLOTA_CONFIG_TS`, `CZUJKA_JEDNOSTKA` (plik jednostki systemd, z którego
 `sprawdz` czyta uprawnienia sieciowe).
 
@@ -216,7 +217,8 @@ powstanie.
 Zbiera procentowe zużycie okien limitów subskrypcji modeli, prowadzi własną
 historię próbek i budzi bota tylko wtedy, gdy deterministyczna, ostrożna
 prognoza pokazuje realną nadwyżkę przed resetem okna. Same próbki nikogo nie
-budzą. Sygnał to wyłącznie rekomendacja: czujka niczego nie uruchamia.
+budzą. Sygnał to wyłącznie rekomendacja: czujka niczego nie uruchamia. Filtrów
+`jev` nie da się użyć z tym źródłem (wywołują model); `slowa` są dozwolone.
 
 ```toml
 [[czujka]]
@@ -229,16 +231,19 @@ wiadomosc = "Sprawdź świeżość limitu i zdecyduj, czy podjąć pracę."
 [czujka.zrodlo]
 typ = "limity"
 # parametry (wartości domyślne):
-# swiezosc = "20m"      # odczyt starszy = nieświeży
+# swiezosc = "20m"      # pomiar starszy = nieświeży
 # historia = "24h"      # najkrótsza historia odcinka przed pierwszą prognozą
 # min_probek = 12
 # pokrycie = 0.5        # udział czasu historii bez luk dłuższych niż `luka`
 # luka = "30m"
+# ciaglosc = "2h"       # po przerwie: tyle ciągłej historii przed prognozą
+# min_probek_ograniczenia = 3   # świeżych próbek okna-ograniczenia
 # bufor = 10            # pp zostawiane zawsze wolne
 # prog = 15             # najmniejsza rezerwa (pp ponad bufor), która daje sygnał
 # horyzont = "48h"      # sygnał tylko, gdy reset jest bliżej
-# odstep = "6h"         # ten sam odcinek puli/okna nie budzi częściej
-# waznosc = "2h"        # termin ważności sygnału
+# odstep = "6h"         # najmniejszy odstęp kolejnych sygnałów jednego okna
+# zmiana = 5            # pp; o tyle musi wzrosnąć budżet, by zgłosić ponownie
+# waznosc = "2h"        # najdłuższy termin ważności sygnału
 # rozbieznosc = 3       # pp; większa różnica między kolektorami = sprzeczność
 # margines = 1.25       # mnożnik ostrożności tempa zużycia
 
@@ -253,6 +258,16 @@ typ = "usage"                        # migawka GET /v1/usage (version 1)
 adres = "https://usage.example.test/v1/usage"
 login = "przyklad.usage.login"       # klucze config.toml Floty (HTTP Basic)
 haslo = "przyklad.usage.haslo"
+# plik_logowania = "/home/u/.config/przyklad/client.json"  # albo zamiast login/haslo
+
+[[czujka.zrodlo.okno]]
+nazwa = "tydzien"
+pomiary = ["host-a:dostawca-alfa/weekly", "uslugi:alfa/weekly"]
+# konto = "konto-alfa"               # opcjonalna etykieta konta (tożsamość okna)
+
+[[czujka.zrodlo.okno]]
+nazwa = "piec-godzin"
+pomiary = ["host-a:dostawca-alfa/five_hour"]
 
 [[czujka.zrodlo.pula]]
 nazwa = "alfa"
@@ -260,55 +275,90 @@ rodzaj = "subskrypcja"               # subskrypcja | przedplata | api
 modele = "Model Alfa (wszystkie warianty)"
 hosty = ["host-a", "host-b"]         # wspólne konto: jedna pula, nie dwie
 prace = ["weryfikacja", "testy"]     # dozwolone typy pracy (etykiety)
-
-[[czujka.zrodlo.pula.okno]]
-nazwa = "tydzien"
-rola = "prognoza"                    # prognoza | ograniczenie
-pomiary = ["host-a:dostawca-alfa/weekly", "uslugi:alfa/weekly"]
-
-[[czujka.zrodlo.pula.okno]]
-nazwa = "piec-godzin"
-rola = "ograniczenie"                # nie może być bliskie wyczerpania
-pomiary = ["host-a:dostawca-alfa/five_hour"]
+budzet = "tydzien"                   # okno, którego nadwyżkę się zgłasza
+ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wyczerpania
 ```
 
-- **Pule i okna.** Pula to jeden przydział u dostawcy (jedno konto), niezależnie
-  od tego, na ilu maszynach się go używa. Pomiar
-  (`<kolektor>:<dostawca>/<okno>`) może należeć tylko do jednej puli i jednego
-  okna, więc wspólnej puli nie da się policzyć dwa razy. Odczyty z kilku
-  kolektorów tego samego okna się porównuje (nigdy nie sumuje): różnica ponad
-  `rozbieznosc` albo różne terminy resetu to sprzeczność i brak sygnału;
-  nieświeży kolektor się pomija.
-- **Historia** jest osobna dla każdej pary pula/okno, w katalogu danych demona
-  (`limity/<skrót czujki>.json`, 0600, zapis atomowy). Odcinek kończy się przy
-  nowym terminie resetu albo spadku zużycia; po restarcie demona historia i
-  deduplikacja zostają.
+- **Okna i pule.** Okno (`[[czujka.zrodlo.okno]]`) to jeden licznik u dostawcy,
+  opisany raz, z listą pomiarów (`<kolektor>:<dostawca>/<okno>`). Pomiar należy
+  do jednego okna. Pula to zakres modeli i hostów korzystający z przydziału;
+  wskazuje okna przez `budzet` i `ograniczenia`. Kilka pul może mieć ten sam
+  `budzet` (wspólne okno, np. kilka modeli jednego dostawcy): sygnał jest wtedy
+  jeden na okno i wymienia wszystkie zakresy, bo budżet jest jeden. Jedno okno
+  jest albo budżetem, albo ograniczeniem; okno nieużywane przez żadną pulę to
+  błąd. Pule `przedplata` i `api` nie mają budżetu, ograniczeń ani prac i są
+  tylko pokazywane.
+- **Pomiary.** Odczyty z kilku kolektorów tego samego okna się porównuje (nigdy
+  nie sumuje): różnica ponad `rozbieznosc` albo różne terminy resetu to
+  sprzeczność i brak sygnału; nieświeży kolektor się pomija. Okno, które w
+  jednej migawce kolektora występuje dwa razy, jest sprzeczne. Dwa kolektory na
+  tym samym katalogu albo adresie to błąd konfiguracji. Wiek pomiaru liczy się
+  od czasu pomiaru (`updatedAt` usługi albo czasu w pliku cache), nie od chwili
+  odczytu.
+- **Kolektor `usage`**: miernik ze `stale`, `error` albo resetem w przeszłości
+  daje `LIMIT NIEZNANY`. Tekst błędu z usługi nie trafia do historii ani
+  `status` (zamiast niego własny opis znanego kodu błędu). Dane logowania:
+  klucze Floty (`login`, `haslo`) albo `plik_logowania` – plik JSON z polami
+  `username` i `password`, czytany w miejscu (do 64 KiB).
+- **Historia** jest osobna dla każdego okna, w katalogu danych demona
+  (`limity/<skrót czujki>.json`, 0600, zapis atomowy; przy błędzie zapisu demon
+  ponawia go w kolejnych przebiegach). Odcinek kończy się przy nowym terminie
+  resetu albo spadku zużycia. Tożsamość okna to konto i źródła pomiarów: po ich
+  zmianie historia i deduplikacja okna zaczynają się od zera (zimny start). Po
+  restarcie demona historia i deduplikacja zostają.
 - **Prognoza**: tempo = największe z (średnia bieżącego odcinka, ostatnia doba,
-  ostatnie zamknięte odcinki) × `margines`; prognoza przy resecie = zużycie +
-  tempo × czas do resetu; rezerwa = 100 − `bufor` − prognoza. Sygnał tylko gdy
-  rezerwa ≥ `prog`, reset jest bliżej niż `horyzont`, historia jest dość długa i
-  gęsta, a wszystkie okna `ograniczenie` mają zapas. Okien się nie sumuje:
-  budżet w sygnale to najmniejsza rezerwa.
+  ostatnie zamknięte odcinki) × `margines`; przyrost liczy się od czasu pomiaru;
+  prognoza przy resecie = zużycie + tempo × czas do resetu; rezerwa = 100 −
+  `bufor` − prognoza. Sygnał tylko gdy rezerwa ≥ `prog`, reset jest bliżej niż
+  `horyzont`, historia jest dość długa i gęsta (po przerwie potrzeba `ciaglosc`
+  ciągłej historii), a wszystkie ograniczenia mają zapas. Ograniczenie bez
+  historii (`min_probek_ograniczenia` świeżych próbek) albo bez terminu resetu
+  blokuje sygnał.
 - **Stan puli** w `status` i `test`: `NADWYŻKA`, `BRAK NADWYŻKI` (limit znany,
   nadwyżki nie da się wykazać, np. za krótka historia), `WYCZERPANE` (okno sięga
   bufora) albo `LIMIT NIEZNANY` (brak odczytu, dane nieświeże, błąd źródła albo
   sprzeczne pomiary). Stan nieznany jest jawnie odróżniony od wyczerpania i
   nigdy nie daje sugestii. Zimny start, brak terminu resetu i reset, który
-  minął, też nie dają sygnału. Pule `przedplata` i `api` są tylko pokazywane.
-- **Typy pracy**: sygnał podaje wyłącznie etykiety z `prace` swojej puli. Pula
-  bez `prace` nie daje sygnału. Ta sama etykieta może być w wielu pulach.
-- **Sygnał** (jeden element na pulę): modele, hosty, każde okno (zużycie, reset,
-  tempo, prognoza, rezerwa), budżet, dozwolone prace i `wazny_do`. Wiadomość
-  zawiera termin ważności i polecenie ponownego sprawdzenia świeżego odczytu
-  przed rozpoczęciem pracy. Wybudzenie, którego nie udało się doręczyć przed
-  terminem ważności, jest porzucane (z wpisem w dzienniku).
-- **Deduplikacja**: para pula/okno budzi najwyżej raz na `odstep`, chyba że
-  zmienił się termin resetu.
-- `srodowisko` (dowolna czujka): wątek w połączonym środowisku T3; demon wysyła
-  `t3 thread send --environment <id> <wątek>`. Wymaga CLI T3, które zna tę flagę
-  (`czujka-botow sprawdz` to sprawdza i niczego nie wysyła).
-- Katalogi kolektorów `cache` trafiają do `--allow-read` usługi, adres usługi
-  `usage` do `--allow-net`; po zmianie trzeba `czujka-botow instaluj`.
+  minął, też nie dają sygnału.
+- **Typy pracy**: sygnał podaje wyłącznie etykiety z `prace` puli. Pula bez
+  `prace` nie daje sygnału. Ta sama etykieta może być w wielu pulach.
+- **Sygnał** (jedno wybudzenie na okno-budżet): zakresy (pule z modelami i
+  hostami), okno i ograniczenia (zużycie, reset, tempo, prognoza, rezerwa),
+  budżet, dozwolone prace i `wazny_do`. Termin ważności to najwcześniejszy z:
+  teraz + `waznosc`, reset okna i resety ograniczeń; każde wybudzenie ma własny.
+  Wiadomość prosi o ponowne sprawdzenie świeżego odczytu przed pracą.
+- **Przed wysyłką** (także przy każdym ponowieniu) demon jeszcze raz czyta
+  pomiary i ocenia okno. Gdy nadwyżki już nie ma, zmienił się reset albo budżet
+  spadł o co najmniej `zmiana` pp, wybudzenie jest wycofywane (z wpisem w
+  dzienniku). Wybudzenie, którego nie udało się doręczyć przed terminem
+  ważności, jest porzucane.
+- **Deduplikacja**: okno budzi ponownie dopiero po `odstep` i tylko przy
+  istotnej zmianie (nowy termin resetu, budżet większy o co najmniej `zmiana` pp
+  albo nowe zakresy).
+- **Limity odczytu**: plik cache i ciało odpowiedzi do 1 MiB, najwyżej 100
+  plików dostawców, 50 okien w pliku i 100 mierników w migawce, 20 s na
+  zapytanie i ograniczony czas pracy kolektora; historia najwyżej 5000 próbek na
+  odcinek.
+- Katalogi kolektorów `cache` i pliki `plik_logowania` trafiają do
+  `--allow-read` usługi, adres usługi `usage` do `--allow-net`; po zmianie
+  trzeba `czujka-botow instaluj`.
+
+### Połączone środowiska (`srodowisko`)
+
+`srodowisko` (dowolna czujka) wskazuje wątek w połączonym środowisku T3. Zwykłe
+polecenie `t3` nie zna flagi `--environment`, więc takie dostawy idą osobnym
+poleceniem ze zmiennej `CZUJKA_T3_SRODOWISKA` (bezwzględna ścieżka do CLI T3 ze
+wsparciem `t3 thread send --environment <id>`). Ustaw ją przed
+`czujka-botow instaluj`; trafi do jednostki i do `--allow-run`. Dostawy bez
+`srodowisko` nadal idą przez `CZUJKA_T3`.
+
+- Bez tej zmiennej demon nie wysyła dostaw do połączonych środowisk (nigdy do
+  lokalnego wątku o tym samym identyfikatorze); zostają w kolejce z błędem.
+- `czujka-botow sprawdz` zgłasza błąd, gdy zmiennej brak albo zainstalowana
+  usługa ma inną, i sprawdza flagę `--environment` w pomocy tego polecenia
+  (niczego nie wysyła).
+- Odmowa połączonego środowiska (niezerowy kod i `Linked environment <id>: …`)
+  to zwykły błąd dostawy: wybudzenie jest ponawiane.
 
 ### Stałe godziny i okno ciszy
 
@@ -355,7 +405,8 @@ kwadrans i odnotowuje to w dzienniku.
 - `czujka-botow sprawdz <czujki.toml> [--bez-t3]` – składnia, plan przebiegów i
   okno ciszy, obecność kluczy Floty (bez wypisywania wartości), czy serwer konta
   jest w uprawnieniach usługi, czy obserwowany plik leży w katalogu bota, i
-  istnienie wątku.
+  istnienie wątku. Dla czujek ze `srodowisko` sprawdza `CZUJKA_T3_SRODOWISKA`
+  (także w zainstalowanej usłudze) i flagę `--environment` tego polecenia.
 - `czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia
   ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, pasujące linie
   pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi, nie zmienia
@@ -363,8 +414,10 @@ kwadrans i odnotowuje to w dzienniku.
 - `czujka-botow status` – puls demona, błędy plików i katalogu, konto i wątek
   każdej czujki, plan i okno ciszy (czy czujka jest w ciszy i do kiedy), stan
   czujek i kolejka wybudzeń (próby, następna próba, błąd). Dla źródła `limity`
-  także zdrowie i świeżość każdego kolektora (ostatnia próba i sukces, odkryci
-  dostawcy i okna) oraz ostatnia ocena każdej puli.
+  także każdy kolektor osobno: stan odczytu (czy plik albo odpowiedź dało się
+  przeczytać, ostatnia próba i sukces) i wiek najnowszego pomiaru (udany odczyt
+  starych danych to problem), odkryci dostawcy i okna oraz ostatnia ocena każdej
+  puli.
 - `czujka-botow porzuc <ID>` – usuwa niedoręczone wybudzenie z kolejki; tylko
   przy zatrzymanej usłudze (`systemctl --user stop czujka-botow`).
 - `czujka-botow demon` – sam demon (zwykle uruchamia go systemd).
