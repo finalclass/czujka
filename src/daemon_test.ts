@@ -2243,6 +2243,42 @@ budzet = "tydzien"
   );
 });
 
+Deno.test("demon (L3-2): po wycofaniu okno wraca po upływie odstępu przy tym samym budżecie i resecie", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  let used = 11.2;
+  await limitsTick(env, d, cache, used);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  // Prace zmienione przed wysyłką: dostawa wycofana.
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache).replace('prace = ["weryfikacja"]', 'prace = ["testy"]'),
+  );
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  d.state.deliveries[0].next = env.clock.now;
+  await limitsTick(env, d, cache, used);
+  assertEquals(d.state.deliveries.length, 0);
+  assert(env.logs.some((l) => l.includes("wycofane przed doręczeniem")));
+  // Prace przywrócone, zanim minął odstęp: ten sam budżet, reset i zakresy
+  // co w wycofanym zgłoszeniu.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  for (let i = 0; i < 5; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.1);
+  }
+  assertEquals(env.woken, [], "przed upływem odstępu nic");
+  later(env, 5 * 60_000);
+  await limitsTick(env, d, cache, used += 0.1);
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, "weryfikacja (tylko te typy pracy)");
+});
+
 Deno.test("demon (L1-11): każde okno to osobne wybudzenie z własnym terminem ważności", async () => {
   const env = await setup();
   const cache = `${env.dir}/cache`;

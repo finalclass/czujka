@@ -1688,6 +1688,38 @@ Deno.test("limity (L1-9, runda 2): inne konto w tym samym oknie i resecie = zimn
   assertEquals(saved.windows["beta-tydzien"].epoch, undefined);
 });
 
+Deno.test("limity (L1-2, runda 3): powód niedostępności spoza listy w zapisanym stanie nie jest pokazywany", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  await run(w, source(w, { dataDir: dir }), 0, 0, (h) => linear(w, h));
+  const file = `${dir}/limity/${
+    [...Deno.readDirSync(`${dir}/limity`)][0].name
+  }`;
+  const saved = JSON.parse(await Deno.readTextFile(file));
+  saved.collectors["host-a"].discovered = [
+    "dostawca-x: gotowy, limity niedostępne (tekst-z-pliku konto@example.com)",
+    "dostawca-y: stan-z-pliku, limity niedostępne (nieudane sprawdzenie limitów)",
+    "dostawca-z: gotowy, limity niedostępne (dostawca nie podaje limitów)",
+  ];
+  await Deno.writeTextFile(file, JSON.stringify(saved));
+  const text = await report(source(w, { dataDir: dir }));
+  assert(!text.includes("tekst-z-pliku"), text);
+  assert(!text.includes("konto@example.com"), text);
+  assert(!text.includes("stan-z-pliku"), text);
+  assertStringIncludes(
+    text,
+    "dostawca-x: gotowy, limity niedostępne (inny powód)",
+  );
+  assertStringIncludes(
+    text,
+    "dostawca-y: stan nieznany, limity niedostępne (nieudane sprawdzenie limitów)",
+  );
+  assertStringIncludes(
+    text,
+    "dostawca-z: gotowy, limity niedostępne (dostawca nie podaje limitów)",
+  );
+});
+
 Deno.test("limity (L1-9, runda 3): adres usługi (z zapytaniem) ani katalog cache nie trafiają do stanu, kursora, kolejki ani statusu", async () => {
   const dir = await Deno.makeTempDir();
   const w = world();

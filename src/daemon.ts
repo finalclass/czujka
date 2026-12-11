@@ -143,6 +143,11 @@ export class Daemon {
   private listed = false;
   private readonly running = new Map<string, Promise<void>>();
   private delivering: Promise<void> | undefined;
+  /**
+   * Dane sygnałów wycofanych w trakcie przebiegu czujki: przebieg zapisuje
+   * kursor wyliczony z wcześniejszego, więc wycofanie nakładane jest i na nowy.
+   */
+  private readonly withdrawals = new Map<string, string[]>();
   /** Czujki z zapisanym w dzienniku kłopotem z ciszą (rodzaj kłopotu). */
   private readonly quietNotes = new Map<string, string>();
   /**
@@ -698,6 +703,7 @@ export class Daemon {
   }
 
   private async runWatch(watch: Watch): Promise<void> {
+    this.withdrawals.delete(watch.id);
     const ws: WatchState = this.state.watches[watch.id] ??
       { cursor: null, next: 0, failures: 0 };
     // Termin wg harmonogramu liczony od chwili odczytu źródła – przy serii
@@ -819,6 +825,10 @@ export class Daemon {
         `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${group.length})`,
       );
     }
+    for (const check of this.withdrawals.get(watch.id) ?? []) {
+      next.cursor = watch.source.withdraw?.(next.cursor, check) ?? next.cursor;
+    }
+    this.withdrawals.delete(watch.id);
     // Kursor i kolejka w jednym zapisie; wysyłka dopiero po nim.
     this.state.watches[watch.id] = next;
     await this.persist();
@@ -835,6 +845,17 @@ export class Daemon {
     this.state.deliveries = this.state.deliveries.filter((d) =>
       d.id !== delivery.id
     );
+    // Sygnał zależny od stanu, który nie dotarł: kursor przestaje go uznawać
+    // za zgłoszony (wraca po upływie odstępu, w tym samym zapisie).
+    const source = this.current(delivery.watch)?.source;
+    const ws = this.state.watches[delivery.watch];
+    if (delivery.check !== undefined && source?.withdraw && ws) {
+      ws.cursor = source.withdraw(ws.cursor, delivery.check);
+      if (this.running.has(delivery.watch)) {
+        const late = this.withdrawals.get(delivery.watch) ?? [];
+        this.withdrawals.set(delivery.watch, [...late, delivery.check]);
+      }
+    }
     this.durable.delete(delivery.id);
     this.log(`${delivery.watch}: wybudzenie ${delivery.id} ${why}`);
     await this.persist();

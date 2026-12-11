@@ -108,6 +108,21 @@ const UNAVAILABLE_REASONS: Record<string, string> = {
   probeFailed: "nieudane sprawdzenie limitów",
 };
 
+/**
+ * Linia opisu kolektora z zapisanego stanu (np. sprzed zamkniętej listy
+ * powodów): stan dostawcy i powód niedostępności spoza zamkniętych list
+ * zamienione na opis ogólny, zanim cokolwiek je pokaże.
+ */
+export function safeDiscovered(line: string): string {
+  const m = /^(.*?): ([^,]*), limity niedostępne \((.*)\)$/s.exec(line);
+  if (!m) return line;
+  const allowed = (map: Record<string, string>, v: string, other: string) =>
+    Object.values(map).includes(v) ? v : other;
+  return `${m[1]}: ${
+    allowed(PROVIDER_STATES, m[2], "stan nieznany")
+  }, limity niedostępne (${allowed(UNAVAILABLE_REASONS, m[3], "inny powód")})`;
+}
+
 /** Własny opis znanej wartości; wszystko inne → jeden ogólny opis. */
 const known = (map: Record<string, string>, value: unknown, other: string) =>
   typeof value === "string" && Object.hasOwn(map, value) ? map[value] : other;

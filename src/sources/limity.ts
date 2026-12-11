@@ -24,6 +24,7 @@ import {
   type CollectorResult,
   collectUsage,
   type Reading,
+  safeDiscovered,
   usageEndpoint,
 } from "../limity/kolektory.ts";
 import {
@@ -74,6 +75,11 @@ interface Signal {
   epoch?: number;
   /** Zakresy z modelami, hostami i pracami (brak – stan sprzed zmiany). */
   detail?: string;
+  /**
+   * Dostawa tego zgłoszenia została wycofana albo porzucona bez doręczenia:
+   * po upływie odstępu okno może zostać zgłoszone ponownie.
+   */
+  withdrawn?: true;
 }
 
 interface Cursor {
@@ -106,6 +112,7 @@ function asCursor(value: unknown): Cursor {
         scopes: sig.scopes as string[],
         ...(finite(sig.epoch) ? { epoch: sig.epoch } : {}),
         ...(typeof sig.detail === "string" ? { detail: sig.detail } : {}),
+        ...(sig.withdrawn === true ? { withdrawn: true as const } : {}),
       };
     }
   }
@@ -418,7 +425,13 @@ export class LimitsSource implements Source {
 
   private async load(): Promise<History> {
     const file = await this.store();
-    return file ? await file.load() : this.memory;
+    const history = file ? await file.load() : this.memory;
+    for (const c of Object.values(history.collectors)) {
+      c.discovered = c.discovered.map((d) =>
+        typeof d === "string" ? safeDiscovered(d) : "wpis nieczytelny"
+      );
+    }
+    return history;
   }
 
   private async collect(c: Collector, now: number): Promise<CollectorResult> {
@@ -631,6 +644,7 @@ export class LimitsSource implements Source {
       (prev.epoch ?? 0) !== epoch
     ) return true;
     if (now - prev.at < p.spacingMs) return false;
+    if (prev.withdrawn) return true;
     if (Math.abs(prev.reset - reset) > RESET_TOLERANCE_MS) return true;
     return o.budget - prev.budget >= p.change ||
       o.pools.some((a) => !prev.scopes.includes(a.pool.name)) ||
@@ -758,6 +772,25 @@ export class LimitsSource implements Source {
       return `zmieniły się zakresy lub prace okna ${check.window}`;
     }
     return null;
+  }
+
+  /**
+   * Dostawa wycofana albo porzucona: sygnał kursora, który ją zgłosił (to samo
+   * okno, źródło, konto, reset, budżet i zakresy), oznaczony jako wycofany.
+   */
+  withdraw(cursor: unknown, text: string): unknown {
+    const check = parseCheck(text);
+    const c = asCursor(cursor);
+    const s = check ? c.signals[check.window] : undefined;
+    if (
+      !check || !s || s.identity !== check.identity ||
+      (s.epoch ?? 0) !== (check.epoch ?? 0) ||
+      Math.abs(s.reset - check.reset) > RESET_TOLERANCE_MS ||
+      s.budget !== check.budget || s.detail !== check.detail ||
+      s.scopes.join("\n") !== check.scopes.join("\n")
+    ) return cursor;
+    s.withdrawn = true;
+    return c;
   }
 
   /**
