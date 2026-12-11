@@ -70,6 +70,8 @@ interface Signal {
   scopes: string[];
   /** Licznik zmian konta okna w chwili zgłoszenia (brak – stan sprzed zmiany). */
   epoch?: number;
+  /** Zakresy z modelami, hostami i pracami (brak – stan sprzed zmiany). */
+  detail?: string;
 }
 
 interface Cursor {
@@ -91,7 +93,8 @@ function asCursor(value: unknown): Cursor {
       typeof sig?.identity === "string" && finite(sig.at) &&
       finite(sig.reset) && finite(sig.budget) && Array.isArray(sig.scopes) &&
       sig.scopes.every((x) => typeof x === "string") &&
-      (sig.epoch === undefined || finite(sig.epoch))
+      (sig.epoch === undefined || finite(sig.epoch)) &&
+      (sig.detail === undefined || typeof sig.detail === "string")
     ) {
       out.signals[key] = {
         identity: sig.identity,
@@ -100,6 +103,7 @@ function asCursor(value: unknown): Cursor {
         budget: sig.budget,
         scopes: sig.scopes as string[],
         ...(finite(sig.epoch) ? { epoch: sig.epoch } : {}),
+        ...(typeof sig.detail === "string" ? { detail: sig.detail } : {}),
       };
     }
   }
@@ -283,6 +287,23 @@ interface Check {
   scopes: string[];
   /** Licznik zmian konta okna (brak – dostawa sprzed tej zmiany). */
   epoch?: number;
+  /** Zakresy z modelami, hostami i pracami (brak – dostawa sprzed tej zmiany). */
+  detail?: string;
+}
+
+/**
+ * Treść zgłoszenia poza budżetem: zakresy z modelami, hostami i typami prac
+ * (posortowane, więc kolejność w pliku nie ma znaczenia).
+ */
+function scopeDetail(pools: PoolAssessment[]): string {
+  return JSON.stringify(
+    pools.map((a) => [
+      a.pool.name,
+      a.pool.models,
+      [...a.pool.hosts].sort(),
+      [...a.pool.work].sort(),
+    ]).sort((x, y) => x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0),
+  );
 }
 
 function parseCheck(text: string): Check | null {
@@ -291,7 +312,8 @@ function parseCheck(text: string): Check | null {
     return typeof c?.window === "string" && typeof c.identity === "string" &&
         finite(c.reset) && finite(c.budget) && Array.isArray(c.scopes) &&
         c.scopes.every((x: unknown) => typeof x === "string") &&
-        (c.epoch === undefined || finite(c.epoch))
+        (c.epoch === undefined || finite(c.epoch)) &&
+        (c.detail === undefined || typeof c.detail === "string")
       ? c
       : null;
   } catch {
@@ -518,6 +540,7 @@ export class LimitsSource implements Source {
       budget: o.budget,
       scopes: o.pools.map((a) => a.pool.name),
       epoch,
+      detail: scopeDetail(o.pools),
     };
     return {
       ref: `okno ${w.window.name} (reset ${
@@ -530,7 +553,12 @@ export class LimitsSource implements Source {
     };
   }
 
-  /** Czy okazja jest nowa wobec ostatniego zgłoszenia w tym oknie. */
+  /**
+   * Czy okazja jest nowa wobec ostatniego zgłoszenia w tym oknie. `odstep` to
+   * twardy limit częstości: także nowy reset nie daje sygnału przed jego
+   * upływem. Potem nowy reset albo istotna zmiana (budżet wyższy o co najmniej
+   * `zmiana` pp, nowy zakres, inne prace, modele lub hosty zakresów).
+   */
   private fresh(
     o: Opportunity,
     prev: Signal | undefined,
@@ -541,14 +569,13 @@ export class LimitsSource implements Source {
     const reset = o.window.result.reset!;
     if (
       !prev || prev.identity !== o.window.window.identity ||
-      (prev.epoch ?? 0) !== epoch ||
-      Math.abs(prev.reset - reset) > RESET_TOLERANCE_MS
+      (prev.epoch ?? 0) !== epoch
     ) return true;
-    // Ta sama okazja nie wraca; istotna zmiana (wzrost budżetu o co najmniej
-    // `zmiana` pp albo nowy zakres) – najwcześniej po odstępie.
     if (now - prev.at < p.spacingMs) return false;
+    if (Math.abs(prev.reset - reset) > RESET_TOLERANCE_MS) return true;
     return o.budget - prev.budget >= p.change ||
-      o.pools.some((a) => !prev.scopes.includes(a.pool.name));
+      o.pools.some((a) => !prev.scopes.includes(a.pool.name)) ||
+      (prev.detail !== undefined && prev.detail !== scopeDetail(o.pools));
   }
 
   async poll(cursor: unknown): Promise<PollResult> {
@@ -557,12 +584,14 @@ export class LimitsSource implements Source {
     const { windows, pools, found } = this.assess(history, readings, now);
     const prev = asCursor(cursor);
     const next: Cursor = { signals: {} };
-    // Zapamiętane zgłoszenia tylko do resetu i tylko dla bieżącej tożsamości
-    // (źródła i konta okna).
+    // Zapamiętane zgłoszenia do resetu, a także do upływu odstępu (twardy
+    // limit częstości), i tylko dla bieżącej tożsamości (źródła i konta okna).
+    const spacing = this.config.params.spacingMs;
     for (const [key, s] of Object.entries(prev.signals)) {
       const w = this.config.windows.find((x) => x.name === key);
       if (
-        s.reset > now && w?.identity === s.identity &&
+        (s.reset > now || now - s.at < spacing) &&
+        w?.identity === s.identity &&
         (s.epoch ?? 0) === this.epoch(history, key)
       ) next.signals[key] = s;
     }
@@ -579,6 +608,7 @@ export class LimitsSource implements Source {
         budget: o.budget,
         scopes: o.pools.map((a) => a.pool.name),
         epoch,
+        detail: scopeDetail(o.pools),
       };
     }
     history.assessments = { status: statusLines(windows, pools, now) };
@@ -635,6 +665,11 @@ export class LimitsSource implements Source {
       !o.pools.some((a) => a.pool.name === s)
     );
     if (lost.length) return `zakres ${lost.join(", ")} stracił zapas`;
+    // Inne zakresy, prace, modele albo hosty niż w zgłoszeniu (także dostawa
+    // sprzed tej kontroli): stara treść wycofana, nowa powstaje zwykłą drogą.
+    if (check.detail !== scopeDetail(o.pools)) {
+      return `zmieniły się zakresy lub prace okna ${check.window}`;
+    }
     return null;
   }
 

@@ -135,6 +135,8 @@ async function setup(): Promise<Env> {
     daemon: async () => {
       const deps: Deps = {
         secret: flotaSecrets(configTs),
+        // Jak w `main.ts`: historia limitów obok stanu, przetrwa przeładowanie.
+        dataDir: `${dir}/dane`,
         connect: async () => {
           env.gate.reached?.();
           await env.gate.wait;
@@ -625,6 +627,36 @@ Deno.test("demon: ID wybudzenia wynika z treści przebiegu", async () => {
     }) !== id,
   );
   assert(await deliveryId("beta/maile", result) !== id);
+});
+
+Deno.test("demon (L1-10, runda 2): ID wybudzenia uwzględnia dane kontroli; bez nich wzór jak dawniej", async () => {
+  const item = (check?: string) => ({
+    ref: "okno tydzien, reset 1, budżet 20 pp",
+    fields: {},
+    text: "",
+    ...(check !== undefined ? { check } : {}),
+  });
+  const result = (check?: string) => ({
+    items: [item(check)],
+    cursor: null,
+    notes: [],
+    more: false,
+  });
+  const one = await deliveryId("alfa/limity", result('{"scopes":["alfa"]}'));
+  const two = await deliveryId(
+    "alfa/limity",
+    result('{"scopes":["alfa","gamma"]}'),
+  );
+  assert(one !== two, "nowy zakres przy tym samym budżecie i resecie");
+  // Źródła bez danych kontroli (poczta, zulip, plik): ID jak przed zmianą,
+  // więc kolejka zapisana starszą wersją nie dubluje wybudzeń.
+  const bytes = new TextEncoder().encode(
+    JSON.stringify(["alfa/maile", "", [item().ref], []]),
+  );
+  const hex = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+  ).map((b) => b.toString(16).padStart(2, "0")).join("");
+  assertEquals(await deliveryId("alfa/maile", result()), hex.slice(0, 16));
 });
 
 Deno.test("demon: niedoręczone wybudzenie czeka bez końca (ponad 24 h), z przerwą do 30 min", async () => {
@@ -2079,6 +2111,85 @@ Deno.test("demon (L2-1): termin ważności sprawdzany ponownie po ponownej oceni
   assertEquals(d.state.deliveries.length, 0);
   assert(
     env.logs.some((l) => l.includes("wygasło przed doręczeniem")),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L1-1, runda 2): zmienione prace zakresu przed wysyłką wycofują sygnał", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache).replace('prace = ["weryfikacja"]', 'prace = ["testy"]'),
+  );
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  d.state.deliveries[0].next = env.clock.now;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(env.woken, [], "sygnał z dawnymi pracami nie budzi");
+  assertEquals(d.state.deliveries.length, 0);
+  assert(
+    env.logs.some((l) => l.includes("zmieniły się zakresy lub prace")),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L1-10, runda 2): nowy zakres przy tym samym budżecie i resecie to nowa dostawa, stara wycofana", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const config = (extra = "") =>
+    LIMITS(cache, extra).replace('odstep = "30m"', 'odstep = "10m"');
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  const old = d.state.deliveries[0].id;
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    config(`
+[[czujka.zrodlo.pula]]
+nazwa = "gamma"
+modele = "Model Gamma"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "tydzien"
+`),
+  );
+  env.wakeFails.value = false;
+  const budget = `najwyżej ${
+    /budżet (\d+) pp/.exec(env.logs.join("\n"))![1]
+  } pp`;
+  later(env, 10 * 60_000);
+  // Stara dostawa czeka jeszcze w kolejce (następna próba za minutę), gdy
+  // przebieg zgłasza nowy zakres – nie może zostać uznany za już zgłoszony.
+  d.state.deliveries[0].next = env.clock.now + 60_000;
+  // Ten sam trend zużycia: budżet i reset bez zmian, różni się tylko zakres.
+  await limitsTick(env, d, cache, 11.4);
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, budget);
+  assertStringIncludes(env.woken[0].text, "zakres gamma");
+  assertStringIncludes(env.woken[0].text, "zakres alfa");
+  assertEquals(
+    d.state.deliveries.map((x) => x.id),
+    [old],
+    "nowa dostawa ma własne ID; stara czeka na swoją kolej",
+  );
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.42);
+  assertEquals(env.woken.length, 1, "stara dostawa nie budzi drugi raz");
+  assertEquals(d.state.deliveries, [], "stara wycofana");
+  assert(
+    env.logs.some((l) => l.includes("zmieniły się zakresy lub prace")),
     env.logs.join("\n"),
   );
 });

@@ -54,17 +54,27 @@ function message(error: unknown): string {
   );
 }
 
-/** ID z zawartości: ten sam przebieg (czujka, skrzynka, elementy, uwagi) daje to samo ID. */
+/**
+ * ID z zawartości: ten sam przebieg (czujka, skrzynka, elementy, uwagi) daje to
+ * samo ID. Elementy z danymi do ponownej oceny (sygnały limitów) wnoszą też te
+ * dane: inna treść przy tym samym `ref` (np. nowy zakres przy tym samym
+ * budżecie) to inna dostawa, a nie duplikat czekającej. ID pozostałych źródeł
+ * się nie zmienia.
+ */
 export function deliveryId(
   watchId: string,
   result: PollResult,
 ): Promise<string> {
+  const checks = result.items.flatMap((i) =>
+    i.check !== undefined ? [i.check] : []
+  );
   return digest(
     JSON.stringify([
       watchId,
       result.origin ?? "",
       result.items.map((i) => i.ref),
       result.notes,
+      ...(checks.length ? [checks] : []),
     ]),
   );
 }

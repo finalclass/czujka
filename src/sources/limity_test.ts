@@ -1726,6 +1726,114 @@ Deno.test("limity (L1-1): ponowna ocena tuż przed wysyłką wycofuje nieaktualn
   assertEquals(await src.revalidate("{"), "nieczytelne dane sygnału");
 });
 
+Deno.test("limity (L1-1, runda 2): ponowna ocena porównuje zakresy i prace; różnica wycofuje", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir });
+  const { items } = await run(w, src, 0, 24, (h) => linear(w, h));
+  const check = items.flat()[0].check!;
+  assertEquals(await src.revalidate(check), null, "nic się nie zmieniło");
+  const changed = (from: string, to: string) =>
+    source(w, { dataDir: dir, config: CONFIG.replace(from, to) });
+  // Inne prace zakresu po zgłoszeniu (konfiguracja zmieniona przed wysyłką).
+  assertEquals(
+    await changed(
+      'prace = ["weryfikacja", "testy"]',
+      'prace = ["implementacja"]',
+    ).revalidate(check),
+    "zmieniły się zakresy lub prace okna alfa-tydzien",
+  );
+  // Inne modele albo hosty – też.
+  assertEquals(
+    await changed('modele = "Model Alfa (wszystkie warianty)"', 'modele = "X"')
+      .revalidate(check),
+    "zmieniły się zakresy lub prace okna alfa-tydzien",
+  );
+  // Dodany zakres na tym samym oknie budżetu.
+  assertEquals(
+    await source(w, {
+      dataDir: dir,
+      config:
+        `${CONFIG}\n[[pula]]\nnazwa = "delta"\nmodele = "Model Delta"\nhosty = ["host-a"]\nprace = ["dokumentacja"]\nbudzet = "alfa-tydzien"\n`,
+    }).revalidate(check),
+    "zmieniły się zakresy lub prace okna alfa-tydzien",
+  );
+  // Kolejność prac i hostów w pliku nie ma znaczenia.
+  assertEquals(
+    await changed(
+      'hosty = ["host-a", "host-b"]\nprace = ["weryfikacja", "testy"]',
+      'hosty = ["host-b", "host-a"]\nprace = ["testy", "weryfikacja"]',
+    ).revalidate(check),
+    null,
+  );
+  // Dostawa sprzed tej kontroli (bez opisu zakresów) – wycofana.
+  const { detail: _, ...legacy } = JSON.parse(check);
+  assertEquals(
+    await src.revalidate(JSON.stringify(legacy)),
+    "zmieniły się zakresy lub prace okna alfa-tydzien",
+  );
+});
+
+/** Jedno okno z cache, krótka historia i odstęp 6 h (scenariusz L1-10). */
+const SPACING = `
+typ = "limity"
+historia = "1h"
+min_probek = 3
+luka = "1h"
+horyzont = "200h"
+bufor = 10
+prog = 15
+odstep = "6h"
+waznosc = "2h"
+swiezosc = "20m"
+ciaglosc = "1h"
+
+[[kolektor]]
+nazwa = "host-a"
+typ = "cache"
+katalog = "/atrapa/cache"
+
+[[okno]]
+nazwa = "tydzien"
+pomiary = ["host-a:dostawca-alfa/weekly"]
+
+[[pula]]
+nazwa = "alfa"
+modele = "Model Alfa"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "tydzien"
+`;
+
+Deno.test("limity (L1-10, runda 2): odstęp to twardy limit, także przy nowym resecie", async () => {
+  const w = world();
+  const src = source(w, { config: SPACING });
+  const first = T0 + 75 * MIN;
+  const next = first + 168 * HOUR;
+  const set = (h: number) => {
+    const now = T0 + h * HOUR;
+    w.cache = {
+      "dostawca-alfa": {
+        weekly: now < first
+          ? [10 + 0.1 * h, first]
+          : [1 + 0.1 * (h - 1.25), next],
+      },
+    };
+  };
+  const { items, cursor } = await run(w, src, 0, 1, set, null, 0.25);
+  assertEquals(items.flat().map(win), ["tydzien"], "sygnał przed resetem");
+  const signalled = T0 + items.findIndex((x) => x.length) * 0.25 * HOUR;
+  // Reset 15 min po sygnale; po nim godzina historii wystarcza do nadwyżki,
+  // ale przed upływem 6 h od sygnału nie ma drugiego.
+  assertEquals(first - signalled <= 15 * MIN, true);
+  const during = await run(w, src, 1.25, 6.75, set, cursor, 0.25);
+  assertEquals(during.items.flat(), [], "przed upływem odstępu – cisza");
+  assertStringIncludes(await report(src), "tydzien [budzet, nadwyżka]");
+  // Po odstępie – zwykły sygnał dla nowego resetu.
+  const after = await run(w, src, 7, 7.5, set, during.cursor, 0.25);
+  assertEquals(after.items.flat().map(win), ["tydzien"]);
+});
+
 Deno.test("limity: próba na sucho nie zapisuje historii", async () => {
   const dir = await Deno.makeTempDir();
   const w = world();
