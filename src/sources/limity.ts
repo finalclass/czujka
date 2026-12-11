@@ -225,7 +225,7 @@ export function opportunities(
       window: w,
       pools: ok,
       skipped: users.filter((a) => !a.surplus),
-      budget: Math.floor(w.result.reserve!),
+      budget: Math.floor(w.result.reserveRaw ?? w.result.reserve!),
     });
   }
   return out;

@@ -28,7 +28,7 @@ import {
   writeAll,
 } from "../limity/historia.ts";
 import { combine, forecast, limit } from "../limity/prognoza.ts";
-import { LimitsSource } from "./limity.ts";
+import { LimitsSource, opportunities } from "./limity.ts";
 import { buildSource } from "./source.ts";
 
 const HOUR = 3_600_000;
@@ -894,6 +894,77 @@ Deno.test("limity prognoza (L1-5): ograniczenie bez historii lub resetu nie zatw
   assertStringIncludes(thin.reason!, "za mało zapasu w ograniczeniu");
   // 90% przy buforze 10: wyczerpane.
   assertEquals(limit(seg(90), m(90, short), now, p).state, "wyczerpane");
+});
+
+Deno.test("limity prognoza (L1-5, runda 2): starszy odczyt nie poprawia ograniczenia ani budżetu", () => {
+  const p = config().params;
+  const now = T0 + 3 * HOUR;
+  const short = now + 2 * HOUR;
+  // Historia: trzy kolejne próbki, ostatnia (teraz) 95%.
+  const seg = {
+    reset: short,
+    samples: [20, 10, 0].map((ago): Sample => [now - ago * MIN, 95]),
+  };
+  // Źródło zwraca spóźniony odczyt 10% zmierzony kwadrans temu.
+  const late = combine([reading(10, short, now - 15 * MIN)], now, p);
+  assert(late.ok);
+  const r = limit(seg, late, now, p);
+  assert(!r.ok);
+  assertEquals(r.state, "wyczerpane");
+  assertEquals(r.used, 95);
+  // Odczyt nowszy od historii liczy się normalnie.
+  const fresh = combine([reading(96, short, now + MIN)], now + MIN, p);
+  assertEquals(limit(seg, fresh, now + MIN, p).used, 96);
+
+  // Historia nie przyjmuje starszego pomiaru – także z innym resetem
+  // (spóźniony odczyt nie zamyka bieżącego odcinka).
+  const w: WindowHistory = { closed: [] };
+  assert(addSample(w, now, 95, short));
+  assertEquals(addSample(w, now - 15 * MIN, 10, short), false);
+  assertEquals(addSample(w, now - 15 * MIN, 10, short + 100 * HOUR), false);
+  assertEquals(w.current!.samples, [[now, 95]]);
+  assertEquals(w.closed.length, 0);
+
+  // Budżet: zużycie liczone od nowszej próbki historii, nie od starego 10%.
+  const hist = history(30);
+  const lastUsed = hist.samples[hist.samples.length - 1][1];
+  const at = T0 + 30 * HOUR;
+  const old = combine([reading(10, RESET, at - 15 * MIN)], at, p);
+  const f = forecast(hist, [], old, at, p);
+  assertEquals(f.used, lastUsed);
+});
+
+Deno.test("limity prognoza (L2-3): próg i budżet z wartości surowej, zaokrąglenie tylko w opisie", () => {
+  const p = config().params;
+  const now = T0 + 3 * HOUR;
+  const short = now + 2 * HOUR;
+  const seg = (used: number) => ({
+    reset: short,
+    samples: [60, 30, 0].map((ago): Sample => [now - ago * MIN, used]),
+  });
+  const m = (used: number) => combine([reading(used, short, now)], now, p);
+  // 75,04% przy buforze 10: zapas 14,96 pp < próg 15, choć w opisie „15”.
+  const edge = limit(seg(75.04), m(75.04), now, p);
+  assert(!edge.ok);
+  assertEquals(edge.state, "brak");
+  assertEquals(edge.reserve, 15);
+  assertStringIncludes(edge.reason!, "za mało zapasu w ograniczeniu");
+  assert(limit(seg(75), m(75), now, p).ok);
+
+  // Budżet okazji: część całkowita rezerwy surowej (15,96 → 15, nie 16).
+  const windows = new Map([[
+    "b",
+    {
+      window: { name: "b", role: "budzet" },
+      result: { ok: true, state: "nadwyzka", reserve: 16, reserveRaw: 15.96 },
+    },
+  ]]);
+  const pools = [{ pool: { budget: "b" }, surplus: true }];
+  const out = opportunities(
+    windows as unknown as Parameters<typeof opportunities>[0],
+    pools as unknown as Parameters<typeof opportunities>[1],
+  );
+  assertEquals(out.map((o) => o.budget), [15]);
 });
 
 /** Odcinek z próbkami co pół godziny: zużycie 20 + 0,5 pp/h od T0 do `toH`. */

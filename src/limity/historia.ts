@@ -148,13 +148,19 @@ export function addSample(
   reset: number,
 ): boolean {
   let seg = w.current;
+  // Ten sam albo starszy pomiar niczego nie zmienia – także gdy ma inny termin
+  // resetu (spóźniony odczyt nie zamyka bieżącego odcinka).
+  if (
+    seg && seg.samples.length && at <= seg.samples[seg.samples.length - 1][0]
+  ) {
+    return false;
+  }
   if (seg && Math.abs(seg.reset - reset) > RESET_TOLERANCE_MS) {
     close(w, "reset");
     seg = undefined;
   }
   if (seg && seg.samples.length) {
     const last = seg.samples[seg.samples.length - 1];
-    if (at <= last[0]) return false; // ten sam albo starszy pomiar
     if (used < last[1] - DROP_PP) {
       // Spadek bez zmiany resetu: ciągłość przerwana, liczymy od nowa.
       close(w, "spadek");

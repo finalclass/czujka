@@ -118,8 +118,10 @@ export interface Forecast {
   ratePerDay?: number;
   /** Zużycie przewidywane przy resecie. */
   projected?: number;
-  /** Rezerwa (pp) ponad bufor. */
+  /** Rezerwa (pp) ponad bufor, zaokrąglona do prezentacji. */
   reserve?: number;
+  /** Rezerwa bez zaokrąglenia: z nią porównuje się próg i liczy budżet. */
+  reserveRaw?: number;
   /** Godziny historii bieżącego odcinka i jej pokrycie próbkami. */
   historyHours?: number;
   coverage?: number;
@@ -310,6 +312,7 @@ function forecastRaw(
     ratePerDay: round1(perDay),
     projected: round1(projected),
     reserve: round1(reserve),
+    reserveRaw: reserve,
   };
   if (m.reset - now > p.horizonMs) {
     return {
@@ -354,8 +357,19 @@ function limitRaw(
 ): Raw {
   if (!measure.ok) return { ok: false, reason: measure.reason };
   const m = measure.measure;
-  const available = round1(100 - p.buffer - m.used);
-  const base = { used: m.used, reserve: available };
+  const same = seg && m.reset !== null &&
+      Math.abs(seg.reset - m.reset) <= RESET_TOLERANCE_MS
+    ? seg.samples
+    : [];
+  // Starszy odczyt (np. spóźniona odpowiedź źródła) nie poprawia wyniku:
+  // liczy się najnowszy znany pomiar tego odcinka.
+  const newest = same.length ? same[same.length - 1] : undefined;
+  const used = newest && newest[0] > m.at
+    ? Math.max(m.used, newest[1])
+    : m.used;
+  // Próg porównujemy z wartością surową; zaokrąglenie tylko do prezentacji.
+  const available = 100 - p.buffer - used;
+  const base = { used, reserve: round1(available), reserveRaw: available };
   if (m.reset === null) {
     return { ok: false, unknown: true, reason: "brak terminu resetu", ...base };
   }
@@ -368,17 +382,13 @@ function limitRaw(
     };
   }
   const withReset = { ...base, reset: m.reset };
-  if (m.used >= 100 - p.buffer) {
+  if (used >= 100 - p.buffer) {
     return {
       ok: false,
-      reason:
-        `ograniczenie wyczerpane (${m.used}% zużyte, bufor ${p.buffer} pp)`,
+      reason: `ograniczenie wyczerpane (${used}% zużyte, bufor ${p.buffer} pp)`,
       ...withReset,
     };
   }
-  const same = seg && Math.abs(seg.reset - m.reset) <= RESET_TOLERANCE_MS
-    ? seg.samples
-    : [];
   const recent = same.slice(-p.limitSamples);
   const steady = recent.length >= p.limitSamples &&
     recent.every((x, i) => i === 0 || x[0] - recent[i - 1][0] <= p.gapMs) &&
@@ -396,7 +406,7 @@ function limitRaw(
     return {
       ok: false,
       reason:
-        `za mało zapasu w ograniczeniu (${available} pp ponad bufor < próg ${p.threshold})`,
+        `za mało zapasu w ograniczeniu (${base.reserve} pp ponad bufor < próg ${p.threshold})`,
       ...withReset,
     };
   }
