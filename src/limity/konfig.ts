@@ -3,6 +3,7 @@
  * konkretnego użytkownika (kolektory, adresy, pule, hosty, dozwolone typy pracy),
  * żyje w prywatnym `czujki.toml`; kod zna tylko mechanizm.
  */
+import { createHash } from "node:crypto";
 import { ConfigError } from "../types.ts";
 import { onlyKeys } from "../validate.ts";
 
@@ -57,7 +58,8 @@ export interface WindowConfig {
   account?: string;
   /**
    * Tożsamość okna: konto, pomiary i źródła kolektorów. Historia i deduplikacja
-   * są z nią związane; zmiana źródła = zimny start.
+   * są z nią związane; zmiana źródła = zimny start. Tylko skrót (bez adresu
+   * usługi i ścieżki katalogu).
    */
   identity: string;
 }
@@ -341,13 +343,18 @@ function parseWindow(
   const account = r.konto === undefined
     ? undefined
     : label(r.konto, `${where}: konto`);
-  const identity = JSON.stringify([
-    account ?? null,
-    measures.map((m) =>
-      `${collectorSource(collectors.get(m.collector)!)}|${m.key}`
-    )
-      .sort(),
-  ]);
+  // Do stanu, kolejki i kursora trafia tylko skrót: adres usługi (z
+  // zapytaniem) ani ścieżka katalogu nie są nigdzie zapisywane.
+  const identity = createHash("sha256").update(
+    `czujka-botow/okno/v1\n${
+      JSON.stringify([
+        account ?? null,
+        measures.map((m) =>
+          `${collectorSource(collectors.get(m.collector)!)}|${m.key}`
+        ).sort(),
+      ])
+    }`,
+  ).digest("hex").slice(0, 32);
   return {
     name: windowName,
     measures,

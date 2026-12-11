@@ -39,8 +39,10 @@ import {
   type Forecast,
   forecast,
   limit,
+  trusted,
   type WindowState,
 } from "../limity/prognoza.ts";
+import type { Params } from "../limity/konfig.ts";
 import type { Item, PollResult, SecretReader, Source } from "../types.ts";
 
 export interface LimitsDeps {
@@ -322,15 +324,24 @@ function parseCheck(text: string): Check | null {
 }
 
 /**
- * Pilnuje konta okna: znacznik konta każdego wiarygodnego odczytu porównany z
- * zapamiętanym dla tego pomiaru. Nowy pomiar (albo historia sprzed tej
+ * Pilnuje konta okna: znacznik konta każdego wiarygodnego odczytu (świeżego,
+ * poprawnego, nieobciętego – patrz {@link trusted}) porównany z zapamiętanym
+ * dla tego pomiaru. Odczyt nieświeży, błędny albo obcięty nie zmienia ani
+ * znacznika, ani historii. Nowy pomiar (albo historia sprzed tej
  * funkcji) – znacznik przyjęty bez zerowania. Inny znacznik (także pojawienie
  * się albo zniknięcie znacznika) – inne konto: zimny start historii i nowy
  * licznik `epoch`, który unieważnia wcześniejsze zgłoszenia.
  */
-function sameAccount(wh: WindowHistory, list: Reading[]): WindowHistory {
+function sameAccount(
+  wh: WindowHistory,
+  list: Reading[],
+  now: number,
+  p: Params,
+): WindowHistory {
   const seen: Record<string, string | null> = {};
-  for (const r of list) if (!r.stale) seen[r.ref] = r.account ?? null;
+  for (const r of list) {
+    if (trusted(r, now, p)) seen[r.ref] = r.account ?? null;
+  }
   const known = wh.accounts ?? {};
   const changed = Object.entries(seen).some(([ref, tag]) =>
     ref in known && known[ref] !== tag
@@ -429,10 +440,13 @@ export class LimitsSource implements Source {
     );
     await this.sameSources(results);
     const now = Math.max(start, this.now());
+    const p = this.config.params;
     const readings = new Map<string, Reading[]>();
     for (const r of results) {
       const prev = history.collectors[r.name];
-      const reliable = r.readings.filter((x) => !x.stale && x.measuredAt <= now)
+      // Wiarygodny = jak w ocenie okna, także po wieku pomiaru: odpowiedź z
+      // samymi pomiarami starszymi niż `swiezosc` to nie zdrowy kolektor.
+      const reliable = r.readings.filter((x) => trusted(x, now, p))
         .map((x) => x.measuredAt);
       const newest = reliable.length
         ? Math.max(...reliable, prev?.newest ?? 0)
@@ -454,7 +468,6 @@ export class LimitsSource implements Source {
         readings.set(reading.ref, list);
       }
     }
-    const p = this.config.params;
     const names = new Set(this.config.windows.map((w) => w.name));
     for (const key of Object.keys(history.windows)) {
       if (!names.has(key)) delete history.windows[key];
@@ -468,7 +481,7 @@ export class LimitsSource implements Source {
       const list = w.measures.flatMap((x) =>
         readings.get(`${x.collector}:${x.key}`) ?? []
       );
-      wh = history.windows[w.name] = sameAccount(wh, list);
+      wh = history.windows[w.name] = sameAccount(wh, list, now, p);
       const m = combine(list, now, p);
       if (!m.ok || m.measure.reset === null || m.measure.reset <= now) {
         continue;

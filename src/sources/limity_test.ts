@@ -1278,7 +1278,7 @@ Deno.test("limity (L1-12): udany odczyt starego pomiaru to PROBLEM, wiek pomiaru
   const text = await report(src);
   assertStringIncludes(
     text,
-    "kolektor host-a (cache): PROBLEM; odczyt udany",
+    "kolektor host-a (cache): PROBLEM (odpowiada, dane nieświeże); odczyt udany",
   );
   assertStringIncludes(
     text,
@@ -1299,6 +1299,28 @@ Deno.test("limity (L1-12, runda 2): świeża odpowiedź z samymi nieświeżymi d
   // poprzedni wiarygodny pomiar jest wciąż w oknie świeżości.
   w.usageStale = true;
   await run(w, src, 5 / 60, 5 / 60, (h) => linear(w, h));
+  const text = await report(src);
+  assertStringIncludes(
+    text,
+    "kolektor uslugi (usage): PROBLEM (odpowiada, dane nieświeże); odczyt udany",
+  );
+  assert(!text.includes("kolektor uslugi (usage): zdrowy"));
+});
+
+Deno.test("limity (L1-12, runda 3): odpowiedź z samym pomiarem starszym niż świeżość (bez flagi stale) to nie „zdrowy”", async () => {
+  const w = world();
+  const src = source(w);
+  await run(w, src, 0, 0, (h) => linear(w, h));
+  assertStringIncludes(
+    await report(src),
+    "kolektor uslugi (usage): zdrowy; odczyt udany",
+  );
+  // Pięć minut później usługa odpowiada bez flagi `stale`, ale z pomiarem
+  // sprzed 21 min (świeżość 20 min); poprzedni pomiar wciąż jest świeży.
+  w.now = T0 + 5 * MIN;
+  w.usageAt = () => w.now - 21 * MIN;
+  linear(w, 5 / 60);
+  await src.poll(undefined);
   const text = await report(src);
   assertStringIncludes(
     text,
@@ -1614,6 +1636,64 @@ Deno.test("limity (L1-9, runda 2): inne konto w tym samym oknie i resecie = zimn
   }
   // Inne okna (inne konta) nie tracą historii.
   assertEquals(saved.windows["beta-tydzien"].epoch, undefined);
+});
+
+Deno.test("limity (L1-9, runda 3): adres usługi (z zapytaniem) ani katalog cache nie trafiają do stanu, kursora, kolejki ani statusu", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, {
+    dataDir: dir,
+    config: CONFIG.replace(
+      'adres = "https://usage.example.test/v1/usage"',
+      'adres = "https://usage.example.test/v1/usage?klucz=zapytanie-tajne"',
+    ),
+  });
+  const { items, cursor } = await run(w, src, 0, 26, (h) => linear(w, h));
+  const all = items.flat();
+  assert(all.length, "kontrola: jest sygnał");
+  const dump = [
+    await Deno.readTextFile(
+      `${dir}/limity/${[...Deno.readDirSync(`${dir}/limity`)][0].name}`,
+    ),
+    JSON.stringify(cursor),
+    JSON.stringify(all),
+    await report(src),
+    (await src.dryRun()).lines.join("\n"),
+  ].join("\n");
+  for (
+    const secret of [
+      "usage.example.test",
+      "zapytanie-tajne",
+      "/v1/usage",
+      "/atrapa/cache",
+    ]
+  ) {
+    assert(!dump.includes(secret), secret);
+  }
+  assertEquals(await src.revalidate(all[all.length - 1].check!), null);
+});
+
+Deno.test("limity (L1-9, runda 3): nieświeży pomiar innego konta nie zmienia znacznika ani historii", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  w.account = { "dostawca-alfa": { fingerprint: "odcisk-pierwszy" } };
+  const src = source(w, { dataDir: dir });
+  const { cursor } = await run(w, src, 0, 26, (h) => linear(w, h));
+  const before = (await savedHistory(dir)).windows["alfa-tydzien"];
+  assert(before.current!.samples.length > 10);
+  // Plik cache: inne konto, ale pomiar sprzed 21 min (świeżość 20 min);
+  // usługa Usage daje świeży odczyt tego okna.
+  w.account["dostawca-alfa"] = { fingerprint: "odcisk-drugi" };
+  w.cacheAt = () => w.now - 21 * MIN;
+  const late = await run(w, src, 26.5, 27, (h) => linear(w, h), cursor);
+  const saved = (await savedHistory(dir)).windows["alfa-tydzien"];
+  assertEquals(saved.epoch, undefined, "znacznik konta bez zmian");
+  assertEquals(saved.accounts, before.accounts);
+  assert(saved.current!.samples.length > before.current!.samples.length);
+  // Kontrola: ten sam pomiar innego konta, gdy jest świeży – zimny start.
+  w.cacheAt = () => w.now;
+  await run(w, src, 27.5, 27.5, (h) => linear(w, h), late.cursor);
+  assertEquals((await savedHistory(dir)).windows["alfa-tydzien"].epoch, 1);
 });
 
 Deno.test("limity (L1-9, runda 2): historia sprzed znaczników konta przyjęta bez zerowania, tylko raz", async () => {

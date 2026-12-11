@@ -39,6 +39,15 @@ export type MeasureResult =
  * Łączy odczyty jednego okna z kilku kolektorów (np. dwie maszyny na tym samym
  * koncie). To ta sama pula, więc wartości się porównuje, nigdy nie sumuje.
  */
+/**
+ * Odczyt wiarygodny w chwili `now`: nieoznaczony przez źródło jako nieaktualny,
+ * niesprzeczny, nie z przyszłości i nie starszy niż `swiezosc`.
+ */
+export function trusted(r: Reading, now: number, p: Params): boolean {
+  return !r.stale && !r.conflict && r.measuredAt <= now + FUTURE_MS &&
+    now - r.measuredAt <= p.freshMs;
+}
+
 export function combine(
   readings: Reading[],
   now: number,
@@ -51,10 +60,7 @@ export function combine(
       reason: "sprzeczne pomiary (okno powtórzone w jednej migawce)",
     };
   }
-  const fresh = readings.filter((r) =>
-    !r.stale && r.measuredAt <= now + FUTURE_MS &&
-    now - r.measuredAt <= p.freshMs
-  );
+  const fresh = readings.filter((r) => trusted(r, now, p));
   if (!fresh.length) {
     const newest = Math.max(...readings.map((r) => r.measuredAt));
     return {
