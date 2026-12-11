@@ -70,7 +70,7 @@ export function validZone(zone: unknown): zone is string {
   }
 }
 
-function dayName(raw: string, where: string): number {
+export function dayName(raw: string, where: string): number {
   const key = raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
   const day = DAY_NAMES[key];
   if (day === undefined) {
@@ -102,7 +102,11 @@ export function parseDays(text: string, where: string): number[] {
   return [...out].sort();
 }
 
-function parseClock(text: string, where: string, allowEnd = false): number {
+export function parseClock(
+  text: string,
+  where: string,
+  allowEnd = false,
+): number {
   const m = /^(\d{2}):(\d{2})$/.exec(text);
   const minute = m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
   if (
@@ -430,7 +434,7 @@ function solar(jc: number): { declination: number; equationOfTime: number } {
   return { declination, equationOfTime };
 }
 
-interface LocalDate {
+export interface LocalDate {
   year: number;
   month: number;
   day: number;
@@ -506,7 +510,7 @@ function offsetMs(ms: number, zone: string): number {
   return asUtc - Math.floor(ms / 1000) * 1000;
 }
 
-function shiftDate(local: LocalDate, days: number): LocalDate {
+export function shiftDate(local: LocalDate, days: number): LocalDate {
   const d = new Date(Date.UTC(local.year, local.month - 1, local.day + days));
   return {
     year: d.getUTCFullYear(),
@@ -562,7 +566,11 @@ function nextOffsetChange(t: number, zone: string): number | null {
  * nieistniejąca przy przestawieniu naprzód – chwila zaraz po przestawieniu
  * (np. 02:30 → 03:30). Ten sam lokalny termin daje zawsze tę samą chwilę.
  */
-function zonedTime(date: LocalDate, minuteOfDay: number, zone: string): number {
+export function zonedTime(
+  date: LocalDate,
+  minuteOfDay: number,
+  zone: string,
+): number {
   return zonedTimes(date, minuteOfDay, zone)[0];
 }
 
