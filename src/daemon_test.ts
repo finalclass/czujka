@@ -41,7 +41,7 @@ interface Env {
   dir: string;
   bots: string;
   server: FakeImap;
-  woken: { thread: string; text: string }[];
+  woken: { thread: string; text: string; environment?: string }[];
   logs: string[];
   clock: { now: number };
   wakeFails: { value: boolean };
@@ -153,11 +153,15 @@ async function setup(): Promise<Env> {
       const d = new Daemon({
         botsDir: bots,
         store: new FlakyStore(`${dir}/dane`, env.saveFails),
-        wake: (thread, text) => {
+        wake: (thread, text, environment) => {
           if (env.wakeFails.value) {
             return Promise.reject(new Error("serwer T3 nie działa"));
           }
-          env.woken.push({ thread, text });
+          env.woken.push({
+            thread,
+            text,
+            ...(environment ? { environment } : {}),
+          });
           return Promise.resolve();
         },
         deps,
@@ -1869,4 +1873,100 @@ Deno.test("demon: plik o stałej godzinie w ciszy – punkt w ciszy, pełny prze
   assertEquals(env.woken.length, 1, "po ciszy raz");
   assertStringIncludes(env.woken[0].text, "linia 1 (nowa)");
   assertEquals(ws().next, iso("2026-12-11T07:00:00Z"));
+});
+
+/** Czujka limitów na krótkich, zmyślonych parametrach (cache na dysku). */
+const LIMITS = (cache: string) => `
+[[czujka]]
+nazwa = "limity"
+watek = "bot-limity"
+srodowisko = "srodowisko-zdalne-1"
+co = "5m"
+wiadomosc = "Sprawdź świeżość i zdecyduj."
+[czujka.zrodlo]
+typ = "limity"
+historia = "1h"
+min_probek = 6
+luka = "10m"
+horyzont = "48h"
+waznosc = "15m"
+odstep = "30m"
+[[czujka.zrodlo.kolektor]]
+nazwa = "host-a"
+typ = "cache"
+katalog = "${cache}"
+[[czujka.zrodlo.pula]]
+nazwa = "alfa"
+modele = "Model Alfa"
+hosty = ["host-a"]
+prace = ["weryfikacja"]
+[[czujka.zrodlo.pula.okno]]
+nazwa = "tydzien"
+pomiary = ["host-a:dostawca/weekly"]
+`;
+
+/** Termin resetu okna w atrapie (stały, jak u prawdziwego dostawcy). */
+const LIMITS_RESET = 1_000_000 + 30 * 3_600_000;
+
+async function limitsTick(env: Env, d: Daemon, cache: string, used: number) {
+  await Deno.writeTextFile(
+    `${cache}/dostawca.json`,
+    JSON.stringify({
+      status: "ready",
+      enabled: true,
+      usageLimits: {
+        checkedAt: new Date(env.clock.now).toISOString(),
+        windows: [{
+          id: "weekly",
+          usedPercent: used,
+          resetsAt: new Date(LIMITS_RESET).toISOString(),
+        }],
+      },
+    }),
+  );
+  await d.tick();
+}
+
+Deno.test("demon: sygnał limitów z terminem ważności do wątku w połączonym środowisku; wygasły porzucony", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  // Próbki nie budzą: ponad godzina przebiegów bez wybudzenia (zimny start).
+  for (let i = 0; i < 12; i++) {
+    await limitsTick(env, d, cache, 10 + i * 0.1);
+    assertEquals(env.woken, [], `przebieg ${i}`);
+    later(env, 5 * 60_000);
+  }
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(env.woken.length, 1);
+  assertEquals(env.woken[0].thread, "bot-limity");
+  assertEquals(env.woken[0].environment, "srodowisko-zdalne-1");
+  assertStringIncludes(env.woken[0].text, "pula alfa");
+  assertStringIncludes(env.woken[0].text, "weryfikacja (tylko te typy pracy)");
+  assertStringIncludes(env.woken[0].text, "Sygnał ważny do");
+  assertStringIncludes(env.woken[0].text, "ponownie sprawdź świeży odczyt");
+
+  // Następny sygnał (po odstępie) nie dochodzi, bo T3 leży aż do wygaśnięcia.
+  env.wakeFails.value = true;
+  let used = 11.2;
+  for (let i = 0; i < 6; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.1);
+  }
+  assertEquals(d.state.deliveries.length, 1);
+  const expires = d.state.deliveries[0].expires!;
+  assertEquals(expires, env.clock.now + 15 * 60_000);
+  for (let i = 0; i < 3; i++) {
+    later(env, 5 * 60_000);
+    await limitsTick(env, d, cache, used += 0.1);
+  }
+  assertEquals(env.clock.now, expires);
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  await limitsTick(env, d, cache, used);
+  assertEquals(env.woken.length, 1, "wygasły sygnał nie budzi");
+  assertEquals(d.state.deliveries.length, 0);
+  assert(env.logs.some((l) => l.includes("wygasło przed doręczeniem")));
 });

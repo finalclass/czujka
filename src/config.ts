@@ -17,12 +17,14 @@ import {
   type Source,
 } from "./types.ts";
 import { onlyKeys } from "./validate.ts";
-import { validThread } from "./wake.ts";
+import { validEnvironment, validThread } from "./wake.ts";
 
 export interface Watch {
   /** `<katalog-bota>/<nazwa>` */
   id: string;
   thread: string;
+  /** Środowisko T3 wątku, gdy jest inne niż lokalne (połączone środowisko). */
+  environment?: string;
   /** Odstęp między przebiegami, gdy nie ma harmonogramu `o`. */
   intervalMs: number;
   /** Stałe godziny przebiegów (zamiast `co`). */
@@ -147,6 +149,7 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
     [
       "nazwa",
       "watek",
+      "srodowisko",
       "co",
       "o",
       "strefa",
@@ -159,6 +162,11 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
   );
   if (typeof r.watek !== "string" || !validThread(r.watek)) {
     throw new ConfigError("watek: podaj identyfikator wątku bota");
+  }
+  if (r.srodowisko !== undefined && !validEnvironment(r.srodowisko)) {
+    throw new ConfigError(
+      "srodowisko: identyfikator połączonego środowiska T3 (t3 environment list)",
+    );
   }
   const instruction = r.wiadomosc ?? "";
   if (typeof instruction !== "string" || instruction.length > 2_000) {
@@ -183,7 +191,10 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
   const schedule = r.o === undefined ? undefined : parseSchedule(r.o, zone);
   const quiet = r.cisza === undefined ? undefined : parseQuiet(r.cisza, zone);
   const intervalMs = r.co === undefined ? 120_000 : parseInterval(r.co);
-  const built = buildSource(r.zrodlo, deps);
+  const built = buildSource(r.zrodlo, {
+    ...deps,
+    watchId: `${bot}/${r.nazwa}`,
+  });
   const filterList = filters.map((f) => buildFilter(f, deps));
   const usesJev = filters.some((f) =>
     (f as Record<string, unknown>)?.typ === "jev"
@@ -191,6 +202,7 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
   return {
     id: `${bot}/${r.nazwa}`,
     thread: r.watek,
+    ...(r.srodowisko ? { environment: r.srodowisko as string } : {}),
     intervalMs,
     ...(schedule ? { schedule } : {}),
     ...(quiet ? { quiet } : {}),

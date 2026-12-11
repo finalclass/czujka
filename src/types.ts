@@ -53,6 +53,11 @@ export interface PollResult {
   base?: unknown;
   /** Nagłówek listy w wybudzeniu (domyślnie „Nowe elementy”). */
   heading?: string;
+  /**
+   * Termin ważności wybudzenia (ms od epoki): niedoręczone do tej chwili jest
+   * porzucane, bo jego treść przestała być prawdziwa (np. sygnał limitów).
+   */
+  expires?: number;
 }
 
 export interface Source {
@@ -79,6 +84,12 @@ export interface Source {
    * pierwszy przebieg po ciszy zgłosi cały bieżący stan. Błąd jak w `poll`.
    */
   establish?(): Promise<unknown>;
+  /** Katalogi czytane poza katalogiem botów (do uprawnień usługi). */
+  readPaths?(): string[];
+  /** Dodatkowe linie do `czujka-botow status` (zdrowie, świeżość; bez sieci). */
+  report?(): Promise<string[]>;
+  /** Próba na sucho do `czujka-botow test`: elementy i linie oceny. */
+  dryRun?(): Promise<{ items: Item[]; lines: string[] }>;
 }
 
 export interface Verdict {

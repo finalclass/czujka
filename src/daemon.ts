@@ -773,6 +773,7 @@ export class Daemon {
           created: this.now(),
           attempts: 0,
           next: this.now(),
+          ...(result.expires !== undefined ? { expires: result.expires } : {}),
         });
       }
       next.lastWake = at;
@@ -796,6 +797,17 @@ export class Daemon {
       // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
       // wysyłamy na cel z pamięci).
       if (!this.listed) break;
+      if (delivery.expires !== undefined && this.now() >= delivery.expires) {
+        this.state.deliveries = this.state.deliveries.filter((d) =>
+          d.id !== delivery.id
+        );
+        this.durable.delete(delivery.id);
+        this.log(
+          `${delivery.watch}: wybudzenie ${delivery.id} wygasło przed doręczeniem (porzucone)`,
+        );
+        await this.persist();
+        continue;
+      }
       try {
         // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
         const before = this.current(delivery.watch);
@@ -803,7 +815,11 @@ export class Daemon {
         if (!(await this.fresh(botOf(delivery.watch)))) continue;
         const watch = this.current(delivery.watch);
         if (!watch || this.quietUntil(watch)) continue;
-        await this.options.wake(watch.thread, redact(delivery.text));
+        await this.options.wake(
+          watch.thread,
+          redact(delivery.text),
+          watch.environment,
+        );
         this.state.deliveries = this.state.deliveries.filter((d) =>
           d.id !== delivery.id
         );

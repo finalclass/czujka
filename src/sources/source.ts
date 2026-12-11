@@ -1,6 +1,7 @@
 /** Rejestr typów źródeł. Nowy typ = nowa pozycja w SOURCES. */
 import { ConfigError, type SecretReader, type Source } from "../types.ts";
 import { FileSource, parseFileConfig } from "./file.ts";
+import { limitsSecretKeys, LimitsSource, parseLimits } from "./limity.ts";
 import { parseZulipConfig, zulipSecretKeys, ZulipSource } from "./zulip.ts";
 import {
   type Connect,
@@ -17,6 +18,10 @@ export interface SourceDeps {
   /** HTTP dla źródła `zulip` (w testach atrapa). */
   fetch?: typeof fetch;
   now?: () => number;
+  /** Katalog danych demona (źródło `limity` trzyma w nim historię próbek). */
+  dataDir?: string;
+  /** Identyfikator czujki `<bot>/<nazwa>`. */
+  watchId?: string;
 }
 
 export interface BuiltSource {
@@ -42,6 +47,19 @@ const SOURCES: Record<
       throw new ConfigError("zrodlo plik: nieznany katalog bota");
     }
     return { source: new FileSource(config, deps.botDir), secretKeys: [] };
+  },
+  limity: (raw, deps) => {
+    const config = parseLimits(raw);
+    return {
+      source: new LimitsSource(config, {
+        secret: deps.secret,
+        fetch: deps.fetch,
+        now: deps.now,
+        dataDir: deps.dataDir,
+        watchId: deps.watchId,
+      }),
+      secretKeys: limitsSecretKeys(config),
+    };
   },
   zulip: (raw, deps) => {
     const config = parseZulipConfig(raw);

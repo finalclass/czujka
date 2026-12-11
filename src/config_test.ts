@@ -43,6 +43,19 @@ Deno.test("config: przykład się wczytuje", () => {
   );
 });
 
+Deno.test("config: wątek w połączonym środowisku (srodowisko)", () => {
+  const [w] = parseBotFile(
+    "przyklad",
+    EXAMPLE.replace('watek = "bot-', 'srodowisko = "env-1234"\nwatek = "bot-'),
+    deps,
+  );
+  assertEquals(w.environment, "env-1234");
+  assertEquals(
+    parseBotFile("przyklad", EXAMPLE, deps)[0].environment,
+    undefined,
+  );
+});
+
 Deno.test("config: czytelne błędy", () => {
   const bad = (text: string, message: string) =>
     assertThrows(() => parseBotFile("b", text, deps), ConfigError, message);
@@ -59,6 +72,10 @@ Deno.test("config: czytelne błędy", () => {
     "czujka #1 (ogloszenia): filtr: nieznany typ",
   );
   bad(EXAMPLE.replace('typ = "poczta"', 'typ = "rss"'), "zrodlo: nieznany typ");
+  bad(
+    EXAMPLE.replace('watek = "bot-', 'srodowisko = "--x"\nwatek = "bot-'),
+    "srodowisko",
+  );
   assertEquals(parseBotFile("b", "", deps), []);
 });
 

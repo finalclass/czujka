@@ -17,6 +17,8 @@ export interface InstallOptions {
   configScript: string;
   /** Pary host:port skrzynek (z kont w czujki.toml i z flagi --imap). */
   endpoints: string[];
+  /** Dodatkowe katalogi tylko do odczytu (np. cache limitów T3). */
+  readPaths?: string[];
   start: boolean;
   /** Uruchamia polecenie; domyślnie Deno.Command, w testach atrapa. */
   exec?: (command: string, args: string[]) => Promise<void>;
@@ -43,6 +45,16 @@ export function systemdQuote(arg: string): string {
   return `"${escaped.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
+function readPaths(o: InstallOptions): string[] {
+  const out = [...new Set(o.readPaths ?? [])].sort();
+  for (const path of out) {
+    if (!path.startsWith("/") || /[,\p{Cc}]/u.test(path)) {
+      throw new Error(`Nieprawidłowa ścieżka do odczytu: ${path}`);
+    }
+  }
+  return out;
+}
+
 export function denoArgs(o: InstallOptions): string[] {
   for (const e of o.endpoints) {
     if (!ENDPOINT.test(e)) {
@@ -56,7 +68,7 @@ export function denoArgs(o: InstallOptions): string[] {
     "--cached-only",
     "--frozen",
     `--config=${o.repo}/deno.json`,
-    `--allow-read=${o.botsDir},${o.dataDir}`,
+    `--allow-read=${[o.botsDir, o.dataDir, ...readPaths(o)].join(",")}`,
     `--allow-write=${o.dataDir}`,
     `--allow-net=${net.join(",")}`,
     `--allow-run=${o.t3},${o.configScript}`,

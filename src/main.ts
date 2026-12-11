@@ -106,7 +106,7 @@ function loadFile(path: string): BotConfig {
   return parseBot(
     bot,
     Deno.readTextFileSync(abs),
-    { secret },
+    { secret, dataDir: dataDir() },
     abs.slice(0, abs.lastIndexOf("/")) || "/",
   );
 }
@@ -148,6 +148,10 @@ async function check(args: string[]): Promise<number> {
     problems += await checkNet(watch, installed);
     problems += await checkFile(watch);
     if (opts.has("--bez-t3")) continue;
+    if (watch.environment) {
+      problems += await checkRemoteThread(watch.environment);
+      continue;
+    }
     const result = await new Deno.Command(t3Path(), {
       args: ["thread", "show", watch.thread, "--messages", "1"],
       stdin: "null",
@@ -167,6 +171,49 @@ async function check(args: string[]): Promise<number> {
   }
   console.log(problems ? `Problemów: ${problems}.` : "Wszystko w porządku.");
   return problems ? 1 : 0;
+}
+
+/**
+ * Wątek w połączonym środowisku: `t3 thread show` widzi tylko lokalne wątki,
+ * więc sprawdzamy, czy środowisko jest połączone i czy `t3 thread send` umie
+ * je wskazać (`--environment`). Nic nie jest wysyłane.
+ */
+async function checkRemoteThread(environment: string): Promise<number> {
+  let problems = 0;
+  const run = (args: string[]) =>
+    new Deno.Command(t3Path(), {
+      args,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output().catch(() => undefined);
+  const list = await run(["environment", "list", "--json"]);
+  let linked = false;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(list?.stdout));
+    linked = Array.isArray(parsed) &&
+      parsed.some((e) => e?.environmentId === environment);
+  } catch {
+    // niżej jako błąd
+  }
+  if (linked) console.log(`  ok    środowisko ${environment} połączone`);
+  else {
+    problems++;
+    console.log(
+      `  BŁĄD  środowisko ${environment} nie jest połączone (t3 environment list)`,
+    );
+  }
+  const help = await run(["thread", "send", "--help"]);
+  if (new TextDecoder().decode(help?.stdout).includes("--environment")) {
+    console.log("  ok    t3 thread send zna --environment");
+  } else {
+    problems++;
+    console.log(
+      "  BŁĄD  t3 thread send nie zna --environment: tej wersji T3 nie da się użyć do wątku w innym środowisku",
+    );
+  }
+  console.log("  uwaga istnienia wątku w innym środowisku nie sprawdzono");
+  return problems;
 }
 
 /** Czy serwery czujki mieszczą się w `--allow-net` zainstalowanej usługi. */
@@ -240,7 +287,9 @@ async function test(args: string[]): Promise<number> {
       })`,
     );
     const matches = [];
-    for (const item of await watch.source.recent(count)) {
+    const dry = watch.source.dryRun ? await watch.source.dryRun() : undefined;
+    for (const line of dry?.lines ?? []) console.log(line);
+    for (const item of dry?.items ?? await watch.source.recent(count)) {
       const chain = await runChain(watch.filters, item);
       console.log(
         `${chain.pass ? "PASUJE   " : "pominięty"} ${item.ref} «${
@@ -289,7 +338,10 @@ async function status(): Promise<number> {
   }
   // Konto i wątek z plików (bez sekretów): każdy bot może wskazać dowolne, więc warto patrzeć.
   const noSecrets = () => Promise.reject(new Error("bez sekretów"));
-  const scans = await scanBots(botsDir(), { secret: noSecrets }).catch(
+  const scans = await scanBots(botsDir(), {
+    secret: noSecrets,
+    dataDir: dataDir(),
+  }).catch(
     () => [],
   );
   const watches = new Map(
@@ -312,8 +364,15 @@ async function status(): Promise<number> {
     const error = broken.get(id);
     if (error) console.log(`  BŁĄD czujki (wstrzymana): ${redact(error)}`);
     if (watch) {
-      console.log(`  ${watch.source.description}; wątek ${watch.thread}`);
+      console.log(
+        `  ${watch.source.description}; wątek ${watch.thread}${
+          watch.environment ? ` (środowisko ${watch.environment})` : ""
+        }`,
+      );
       for (const line of planLines(watch)) console.log(line);
+      for (const line of await watch.source.report?.() ?? []) {
+        console.log(`  ${line}`);
+      }
     }
     console.log(
       `  ostatni przebieg: ${ws?.lastRun ?? "—"}, ostatnie wybudzenie: ${
@@ -411,7 +470,7 @@ async function daemon(): Promise<number> {
     botsDir: botsDir(),
     store: new StateStore(dir),
     wake: t3Waker(t3Path()),
-    deps: { secret },
+    deps: { secret, dataDir: dir },
   }).run(new AbortController().signal);
   return 0;
 }
@@ -424,6 +483,7 @@ async function installCmd(args: string[]): Promise<number> {
     typeof imap === "string" ? imap.split(",").filter(Boolean) : [],
   );
   const secret = flotaSecrets(configScript());
+  const readPaths = new Set<string>();
   for (const scan of await scanBots(botsDir(), { secret })) {
     if (scan.error) {
       console.log(`Pominięto ${scan.path}: ${redact(scan.error)}`);
@@ -434,6 +494,7 @@ async function installCmd(args: string[]): Promise<number> {
     for (const watch of scan.watches) {
       try {
         for (const e of await watch.source.endpoints()) endpoints.add(e);
+        for (const r of watch.source.readPaths?.() ?? []) readPaths.add(r);
       } catch (error) {
         console.log(
           `Pominięto ${watch.id}: ${
@@ -458,6 +519,7 @@ async function installCmd(args: string[]): Promise<number> {
     t3: t3Path(),
     configScript: configScript(),
     endpoints: [...endpoints],
+    readPaths: [...readPaths],
     start: !opts.has("--bez-uruchamiania"),
   });
   console.log(

@@ -73,6 +73,43 @@ Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez system
   ]);
 });
 
+Deno.test("instaluj: katalogi cache źródła limitów tylko do odczytu", async () => {
+  const dir = await Deno.makeTempDir();
+  const options = {
+    repo: "/opt/czujka",
+    unitDir: `${dir}/systemd`,
+    binDir: `${dir}/bin`,
+    deno: "/opt/deno/bin/deno",
+    botsDir: "/home/u/.t3/boty",
+    dataDir: "/home/u/.local/share/czujka-botow",
+    t3: "/home/u/.local/bin/t3",
+    configScript: "/home/u/.agents/skills/config/config.ts",
+    endpoints: ["usage.example.test:443"],
+    readPaths: ["/home/u/.t3/caches", "/home/u/.t3/caches"],
+    start: false,
+    exec: () => Promise.resolve(),
+  };
+  const text = await Deno.readTextFile(await install(options));
+  assertStringIncludes(
+    text,
+    "--allow-read=/home/u/.t3/boty,/home/u/.local/share/czujka-botow,/home/u/.t3/caches ",
+  );
+  assertStringIncludes(
+    text,
+    "--allow-write=/home/u/.local/share/czujka-botow ",
+  );
+  await assertRejects(
+    () => install({ ...options, readPaths: ["wzgledna/sciezka"] }),
+    Error,
+    "ścieżka do odczytu",
+  );
+  await assertRejects(
+    () => install({ ...options, readPaths: ["/a,/b"] }),
+    Error,
+    "ścieżka do odczytu",
+  );
+});
+
 Deno.test("instaluj: cytowanie ścieżek dla systemd", () => {
   assertEquals(systemdQuote("/a/b"), "/a/b");
   assertEquals(systemdQuote("/a b/50%"), '"/a b/50%%"');

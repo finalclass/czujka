@@ -15,6 +15,17 @@ Deno.test("wake: t3 thread send z treścią przez stdin", async () => {
     "thread\nsend\nbot-123\n-\n--json\n",
   );
   assertEquals(await Deno.readTextFile(`${dir}/stdin`), "treść «x»\n");
+  // Wątek w połączonym środowisku T3.
+  await t3Waker(t3)("bot-123", "x", "env-1234");
+  assertEquals(
+    await Deno.readTextFile(`${dir}/args`),
+    "thread\nsend\n--environment\nenv-1234\nbot-123\n-\n--json\n",
+  );
+  await assertRejects(
+    () => t3Waker(t3)("bot-123", "x", "--all"),
+    Error,
+    "środowisk",
+  );
 });
 
 Deno.test("wake: błąd t3, zły JSON i zły identyfikator", async () => {

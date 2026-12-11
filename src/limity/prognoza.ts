@@ -1,0 +1,305 @@
+/**
+ * Deterministyczna, ostrożna prognoza zużycia okna do resetu. Czyste funkcje:
+ * te same dane i ten sam czas dają ten sam wynik. Każda niepewność (zimny
+ * start, brak resetu, nieświeże albo sprzeczne pomiary, za mało historii)
+ * kończy się brakiem sygnału – nigdy sygnałem nadwyżki.
+ */
+import type { Params } from "./konfig.ts";
+import type { ClosedSegment, Segment } from "./historia.ts";
+import { RESET_TOLERANCE_MS } from "./historia.ts";
+import type { Reading } from "./kolektory.ts";
+
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+/** Ostatnie tyle czasu daje osobne, „bieżące” tempo. */
+const RECENT_MS = DAY;
+/** Bieżące tempo tylko z co najmniej takiego odcinka. */
+const RECENT_MIN_MS = 6 * HOUR;
+/** Tempo zamkniętych odcinków tylko z co najmniej takiego odcinka. */
+const CLOSED_MIN_MS = DAY;
+/** Pomiar z przyszłości ponad tyle (zegar źródła) jest podejrzany. */
+const FUTURE_MS = 5 * 60_000;
+
+export type WindowState = "nadwyzka" | "brak" | "wyczerpane" | "nieznany";
+
+/** Bieżący pomiar okna złożony z odczytów kolektorów. */
+export interface Measure {
+  used: number;
+  reset: number | null;
+  at: number;
+  /** Kolektory, które dały świeży odczyt. */
+  sources: string[];
+}
+
+export type MeasureResult =
+  | { ok: true; measure: Measure }
+  | { ok: false; reason: string };
+
+/**
+ * Łączy odczyty jednego okna z kilku kolektorów (np. dwie maszyny na tym samym
+ * koncie). To ta sama pula, więc wartości się porównuje, nigdy nie sumuje.
+ */
+export function combine(
+  readings: Reading[],
+  now: number,
+  p: Params,
+): MeasureResult {
+  if (!readings.length) return { ok: false, reason: "brak odczytu" };
+  const fresh = readings.filter((r) =>
+    !r.stale && r.measuredAt <= now + FUTURE_MS &&
+    now - r.measuredAt <= p.freshMs
+  );
+  if (!fresh.length) {
+    const newest = Math.max(...readings.map((r) => r.measuredAt));
+    return {
+      ok: false,
+      reason: `dane nieświeże (najnowszy pomiar ${
+        Math.round((now - newest) / 60_000)
+      } min temu${
+        readings.some((r) => r.stale) ? ", oznaczony jako nieaktualny" : ""
+      }${
+        [...new Set(readings.flatMap((r) => r.sourceError ?? []))]
+          .map((e) => `, błąd źródła ${e}`).join("")
+      })`,
+    };
+  }
+  const used = fresh.map((r) => r.usedPercent);
+  if (Math.max(...used) - Math.min(...used) > p.tolerance) {
+    return {
+      ok: false,
+      reason: `sprzeczne pomiary (${used.join(" / ")}%)`,
+    };
+  }
+  const resets = fresh.map((r) => r.resetsAt);
+  if (resets.some((r) => r === null) && resets.some((r) => r !== null)) {
+    return { ok: false, reason: "sprzeczne pomiary (termin resetu)" };
+  }
+  const known = resets.filter((r): r is number => r !== null);
+  if (
+    known.length &&
+    Math.max(...known) - Math.min(...known) > RESET_TOLERANCE_MS
+  ) {
+    return { ok: false, reason: "sprzeczne pomiary (różne terminy resetu)" };
+  }
+  // Ostrożnie: najwyższe zużycie, najwcześniejszy reset, najstarszy czas.
+  const worst = fresh.reduce((a, b) => b.usedPercent > a.usedPercent ? b : a);
+  return {
+    ok: true,
+    measure: {
+      used: worst.usedPercent,
+      reset: known.length ? Math.min(...known) : null,
+      at: worst.measuredAt,
+      sources: [...new Set(fresh.map((r) => r.ref.split(":")[0]))],
+    },
+  };
+}
+
+export interface Forecast {
+  ok: boolean;
+  /**
+   * Stan okna: `nieznany` – brak wiarygodnego pomiaru (brak odczytu, dane
+   * nieświeże, błąd źródła, sprzeczne pomiary); `wyczerpane` – zużycie sięga
+   * bufora; `brak` – limit znany, ale nadwyżki nie da się wykazać;
+   * `nadwyzka` – jest (tylko gdy `ok`).
+   */
+  state: WindowState;
+  /** Powód braku sygnału (gdy `ok` = false). */
+  reason?: string;
+  used?: number;
+  reset?: number;
+  /** pp na dobę po mnożniku ostrożności. */
+  ratePerDay?: number;
+  /** Zużycie przewidywane przy resecie. */
+  projected?: number;
+  /** Rezerwa (pp) ponad bufor. */
+  reserve?: number;
+  /** Godziny historii bieżącego odcinka i jej pokrycie próbkami. */
+  historyHours?: number;
+  coverage?: number;
+}
+
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+/** Udział czasu odcinka pokryty próbkami (przerwy ponad `gapMs` się nie liczą). */
+export function coverage(samples: Segment["samples"], gapMs: number): number {
+  if (samples.length < 2) return 0;
+  const span = samples[samples.length - 1][0] - samples[0][0];
+  if (span <= 0) return 0;
+  let covered = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const gap = samples[i][0] - samples[i - 1][0];
+    if (gap <= gapMs) covered += gap;
+  }
+  return covered / span;
+}
+
+function rate(from: [number, number], to: [number, number]): number {
+  const days = (to[0] - from[0]) / DAY;
+  return days > 0 ? Math.max(0, (to[1] - from[1]) / days) : 0;
+}
+
+/**
+ * Tempo zużycia (pp/dobę): największe z trzech – średnia bieżącego odcinka,
+ * ostatnia doba, ostatnie zamknięte odcinki – razy mnożnik ostrożności. Całe
+ * zaobserwowane zużycie (także równoległe, np. rutyny i prace podjęte po
+ * wcześniejszych sygnałach) liczy się razem: to górna estymacja.
+ */
+export function usageRate(
+  seg: Segment,
+  closed: ClosedSegment[],
+  p: Params,
+): number {
+  const s = seg.samples;
+  const last = s[s.length - 1];
+  const rates = [rate(s[0], last)];
+  const recent = s.find((x) => x[0] >= last[0] - RECENT_MS);
+  if (recent && last[0] - recent[0] >= RECENT_MIN_MS) {
+    rates.push(rate(recent, last));
+  }
+  for (const c of closed.slice(-3)) {
+    if (c.end - c.start >= CLOSED_MIN_MS) {
+      rates.push(rate([c.start, c.from], [c.end, c.to]));
+    }
+  }
+  return Math.max(...rates) * p.margin;
+}
+
+type Raw = Omit<Forecast, "state">;
+
+/** Nadaje stan: nieznany (brak pomiaru), wyczerpane, brak nadwyżki, nadwyżka. */
+function withState(f: Raw, measured: boolean, p: Params): Forecast {
+  const state: WindowState = !measured
+    ? "nieznany"
+    : f.ok
+    ? "nadwyzka"
+    : f.used !== undefined && f.used >= 100 - p.buffer
+    ? "wyczerpane"
+    : "brak";
+  return { ...f, state };
+}
+
+/** Prognoza okna z rolą `prognoza`. */
+export function forecast(
+  seg: Segment | undefined,
+  closed: ClosedSegment[],
+  measure: MeasureResult,
+  now: number,
+  p: Params,
+): Forecast {
+  return withState(forecastRaw(seg, closed, measure, now, p), measure.ok, p);
+}
+
+function forecastRaw(
+  seg: Segment | undefined,
+  closed: ClosedSegment[],
+  measure: MeasureResult,
+  now: number,
+  p: Params,
+): Raw {
+  if (!measure.ok) return { ok: false, reason: measure.reason };
+  const m = measure.measure;
+  const base = { used: m.used };
+  if (m.reset === null) {
+    return { ok: false, reason: "brak terminu resetu", ...base };
+  }
+  if (m.reset <= now) {
+    return {
+      ok: false,
+      reason: "termin resetu minął, czekam na nowy odczyt",
+      ...base,
+    };
+  }
+  const withReset = { ...base, reset: m.reset };
+  if (
+    !seg || Math.abs(seg.reset - m.reset) > RESET_TOLERANCE_MS ||
+    !seg.samples.length
+  ) {
+    return {
+      ok: false,
+      reason: "zimny start (brak historii odcinka)",
+      ...withReset,
+    };
+  }
+  const s = seg.samples;
+  const span = s[s.length - 1][0] - s[0][0];
+  const cover = coverage(s, p.gapMs);
+  const quality = {
+    historyHours: round1(span / HOUR),
+    coverage: Math.round(cover * 100) / 100,
+  };
+  if (s.length < p.minSamples || span < p.historyMs) {
+    return {
+      ok: false,
+      reason:
+        `za krótka historia (${quality.historyHours} h, ${s.length} próbek; potrzeba ${
+          round1(p.historyMs / HOUR)
+        } h i ${p.minSamples})`,
+      ...withReset,
+      ...quality,
+    };
+  }
+  if (cover < p.coverage) {
+    return {
+      ok: false,
+      reason:
+        `za słabe pokrycie historii (${quality.coverage} < ${p.coverage})`,
+      ...withReset,
+      ...quality,
+    };
+  }
+  const perDay = usageRate(seg, closed, p);
+  // Zużycie liczymy od bieżącego pomiaru, nie od ostatniej próbki historii.
+  const used = Math.max(m.used, s[s.length - 1][1]);
+  const projected = Math.min(100, used + perDay * (m.reset - now) / DAY);
+  const reserve = 100 - p.buffer - projected;
+  const numbers = {
+    ...withReset,
+    ...quality,
+    used,
+    ratePerDay: round1(perDay),
+    projected: round1(projected),
+    reserve: round1(reserve),
+  };
+  if (m.reset - now > p.horizonMs) {
+    return {
+      ok: false,
+      reason: `reset za ${round1((m.reset - now) / HOUR)} h (horyzont ${
+        round1(p.horizonMs / HOUR)
+      } h)`,
+      ...numbers,
+    };
+  }
+  if (reserve < p.threshold) {
+    return {
+      ok: false,
+      reason:
+        `brak nadwyżki (rezerwa ${numbers.reserve} pp < próg ${p.threshold})`,
+      ...numbers,
+    };
+  }
+  return { ok: true, ...numbers };
+}
+
+/** Okno z rolą `ograniczenie`: tylko nie może być bliskie wyczerpania. */
+export function limit(
+  measure: MeasureResult,
+  now: number,
+  p: Params,
+): Forecast {
+  if (!measure.ok) {
+    return withState({ ok: false, reason: measure.reason }, false, p);
+  }
+  const m = measure.measure;
+  const available = 100 - p.buffer - m.used;
+  const out: Raw = {
+    ok: available >= p.threshold,
+    used: m.used,
+    reserve: round1(available),
+    ...(m.reset !== null && m.reset > now ? { reset: m.reset } : {}),
+  };
+  if (!out.ok) {
+    out.reason =
+      `ograniczenie wyczerpane (${m.used}% zużyte, zostaje ${out.reserve} pp ponad bufor)`;
+  }
+  return { ...out, state: out.ok ? "nadwyzka" : "wyczerpane" };
+}
