@@ -291,10 +291,15 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
 - **Pomiary.** Odczyty z kilku kolektorów tego samego okna się porównuje (nigdy
   nie sumuje): różnica ponad `rozbieznosc` albo różne terminy resetu to
   sprzeczność i brak sygnału; nieświeży kolektor się pomija. Okno, które w
-  jednej migawce kolektora występuje dwa razy, jest sprzeczne. Dwa kolektory na
-  tym samym katalogu albo adresie to błąd konfiguracji. Wiek pomiaru liczy się
-  od czasu pomiaru (`updatedAt` usługi albo czasu w pliku cache), nie od chwili
-  odczytu.
+  jednej migawce kolektora występuje dwa razy z identycznym odczytem, liczy się
+  raz; dwa różne odczyty tego okna to sprzeczność. Migawka obcięta limitem
+  rekordów (więcej okien w pliku albo mierników w odpowiedzi niż limit) jest w
+  całości niewiarygodna – pominięty wpis mógł przeczyć przeczytanemu – więc daje
+  `LIMIT NIEZNANY` i nie trafia do historii. Dwa kolektory na tym samym katalogu
+  albo adresie to błąd konfiguracji; adresy porównuje się bez fragmentu (`#…`),
+  wielkości liter w nazwie hosta, domyślnego portu i końcowego `/` ścieżki (inna
+  ścieżka albo zapytanie to inne źródło). Wiek pomiaru liczy się od czasu
+  pomiaru (`updatedAt` usługi albo czasu w pliku cache), nie od chwili odczytu.
 - **Kolektor `usage`**: miernik ze `stale`, `error` albo resetem w przeszłości
   daje `LIMIT NIEZNANY`. Tekst błędu z usługi nie trafia do historii ani
   `status` (zamiast niego własny opis znanego kodu błędu). Dane logowania:
@@ -305,7 +310,18 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   ponawia go w kolejnych przebiegach). Odcinek kończy się przy nowym terminie
   resetu albo spadku zużycia. Tożsamość okna to konto i źródła pomiarów: po ich
   zmianie historia i deduplikacja okna zaczynają się od zera (zimny start). Po
-  restarcie demona historia i deduplikacja zostają.
+  restarcie demona historia i deduplikacja zostają. Pomiar starszy niż ostatnia
+  próbka okna jest pomijany (nie poprawia ani zużycia, ani budżetu).
+- **Tożsamość konta.** Demon zapisuje przy oknie skrót konta, z którego pochodzi
+  odczyt (same skróty, bez danych konta). Kolektor `cache` bierze go z pól pliku
+  dostawcy (odcisk poświadczeń, przestrzeń robocza, e-mail), gdy któreś jest
+  podane. Usługa `usage` nie podaje konta dostawcy, więc jej znacznikiem jest
+  adres usługi i login (klucz Floty albo `plik_logowania`): przelogowanie usługi
+  na inne konto bez zmiany loginu nie jest wykrywane. Gdy znacznik konta okna
+  się zmieni – także gdy pojawi się albo zniknie, np. po aktualizacji klienta,
+  który zaczął go zapisywać – okno zaczyna od zera (zimny start, jednorazowo), a
+  sygnał z poprzedniego konta jest wycofywany. Historia sprzed znaczników jest
+  przyjmowana bez zerowania.
 - **Prognoza**: tempo = największe z (średnia bieżącego odcinka, ostatnia doba,
   ostatnie zamknięte odcinki) × `margines`; przyrost liczy się od czasu pomiaru;
   prognoza przy resecie = zużycie + tempo × czas do resetu; rezerwa = 100 −
@@ -320,6 +336,14 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   sprzeczne pomiary). Stan nieznany jest jawnie odróżniony od wyczerpania i
   nigdy nie daje sugestii. Zimny start, brak terminu resetu i reset, który
   minął, też nie dają sygnału.
+- **Stan kolektora** w `status` i `test` rozdziela odczyt (czy plik albo
+  odpowiedź dało się przeczytać) od wieku najnowszego wiarygodnego pomiaru:
+  `zdrowy` tylko przy udanym odczycie ze świeżym pomiarem. Kolektor, który
+  odpowiada, ale w ostatnim odczycie nie dał żadnego wiarygodnego pomiaru, to
+  `PROBLEM (odpowiada, dane nieświeże)` albo
+  `PROBLEM (odpowiada, brak odczytów
+  okien)` – także gdy wcześniejszy pomiar
+  jest jeszcze w oknie świeżości.
 - **Typy pracy**: sygnał podaje wyłącznie etykiety z `prace` puli. Pula bez
   `prace` nie daje sygnału. Ta sama etykieta może być w wielu pulach.
 - **Sygnał** (jedno wybudzenie na okno-budżet): zakresy (pule z modelami i
@@ -328,17 +352,24 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   teraz + `waznosc`, reset okna i resety ograniczeń; każde wybudzenie ma własny.
   Wiadomość prosi o ponowne sprawdzenie świeżego odczytu przed pracą.
 - **Przed wysyłką** (także przy każdym ponowieniu) demon jeszcze raz czyta
-  pomiary i ocenia okno. Gdy nadwyżki już nie ma, zmienił się reset albo budżet
-  spadł o co najmniej `zmiana` pp, wybudzenie jest wycofywane (z wpisem w
-  dzienniku). Wybudzenie, którego nie udało się doręczyć przed terminem
+  pomiary i ocenia okno. Gdy nadwyżki już nie ma, zmienił się reset, konto albo
+  zakresy (dodany lub utracony zakres, inne modele, hosty lub prace – kolejność
+  w pliku bez znaczenia), albo budżet spadł o co najmniej `zmiana` pp,
+  wybudzenie jest wycofywane (z wpisem w dzienniku); ewentualny nowy sygnał
+  powstaje zwykłą drogą. Termin ważności sprawdza się jeszcze raz tuż przed
+  wysyłką, po ponownej ocenie, a świeżość pomiarów liczy się zegarem z chwili po
+  odczycie kolektorów. Wybudzenie, którego nie udało się doręczyć przed terminem
   ważności, jest porzucane.
-- **Deduplikacja**: okno budzi ponownie dopiero po `odstep` i tylko przy
-  istotnej zmianie (nowy termin resetu, budżet większy o co najmniej `zmiana` pp
-  albo nowe zakresy).
+- **Deduplikacja**: `odstep` to twardy limit – okno nie budzi ponownie przed
+  jego upływem, także przy nowym terminie resetu. Po nim budzi tylko przy
+  istotnej zmianie (nowy termin resetu, budżet większy o co najmniej `zmiana`
+  pp, nowe zakresy albo inne prace, modele lub hosty zakresów). Nowy zakres przy
+  tym samym budżecie i resecie to nowe wybudzenie, nie duplikat poprzedniego.
 - **Limity odczytu**: plik cache i ciało odpowiedzi do 1 MiB, najwyżej 100
   plików dostawców, 50 okien w pliku i 100 mierników w migawce, 20 s na
-  zapytanie i ograniczony czas pracy kolektora; historia najwyżej 5000 próbek na
-  odcinek.
+  zapytanie usługi i 10 s na cały odczyt katalogu cache (limit obejmuje każdy
+  pojedynczy odczyt pliku, także zawieszony); historia najwyżej 5000 próbek na
+  odcinek. Kod stanu z pliku cache spoza znanej listy nie trafia do `status`.
 - Katalogi kolektorów `cache` i pliki `plik_logowania` trafiają do
   `--allow-read` usługi, adres usługi `usage` do `--allow-net`; po zmianie
   trzeba `czujka-botow instaluj`.
