@@ -125,7 +125,13 @@ function nowLine(watch: Watch, now: number): string {
   const until = quiet.unknown
     ? "nieznanej chwili"
     : formatLocal(quiet.until, watch.quiet!.zone);
-  return `  teraz poza oknem ciszy, ale trwa cisza czujki (${quiet.reason}) do ${until}: demon nie budziłby do jej końca`;
+  // Cisza czujki może skończyć się w oknie ciszy: wtedy wybudzenia czekają
+  // dłużej.
+  const out = quiet.unknown ? quiet.until : wakeFrom(watch, now);
+  const tail = out === quiet.until
+    ? ""
+    : `; ${wakeText(watch, now, watch.pauses?.[0]?.zone ?? watch.quiet!.zone)}`;
+  return `  teraz poza oknem ciszy, ale trwa cisza czujki (${quiet.reason}) do ${until}: demon nie budziłby do jej końca${tail}`;
 }
 
 /** Okna ciszy czujki: czy cisza trwa, do kiedy i kiedy zaczyna się następna. */
@@ -146,16 +152,10 @@ function pauseLines(watch: Watch, now: number): string[] {
           : formatLocal(quiet.until, watch.quiet!.zone)
       }) i nie budzi`
       : "zbiera zdarzenia, nie budzi";
-    const out = wakeFrom(watch, current.end);
-    const after = out === current.end
-      ? "wybudzenia wyjdą po oknie"
-      : out === null
-      ? "wybudzenia wyjdą po oknie i ciszy czujki (chwila nieznana)"
-      : `wybudzenia wyjdą najwcześniej ${
-        formatLocal(out, zone)
-      } (po oknie i ciszy czujki)`;
     lines.push(
-      `  TRWA CISZA do ${formatLocal(current.end, zone)}: ${doing}; ${after}`,
+      `  TRWA CISZA do ${formatLocal(current.end, zone)}: ${doing}; ${
+        wakeText(watch, current.end, zone)
+      }`,
     );
   }
   const next = nextPause(watch.pauses, current ? current.end : now);
@@ -167,25 +167,44 @@ function pauseLines(watch: Watch, now: number): string[] {
   return lines;
 }
 
+/** Horyzont szukania chwili wyjścia wybudzeń ({@link wakeFrom}). */
+const WAKE_HORIZON_MS = 366 * 86_400_000;
+
 /**
- * Pierwsza chwila od `from`, w której nie trwa ani okno ciszy, ani cisza
- * czujki; `null`, gdy końca ciszy czujki nie da się przewidzieć albo granice
- * nie kończą się w rozsądnej liczbie kroków.
+ * Pierwsza chwila od `from` (w ciągu {@link WAKE_HORIZON_MS}), w której nie
+ * trwa ani okno ciszy, ani cisza czujki: `"unknown"`, gdy końca ciszy czujki
+ * nie da się przewidzieć, `"none"`, gdy takiej chwili nie ma w horyzoncie.
  */
-function wakeFrom(watch: Watch, from: number): number | null {
+export function wakeFrom(
+  watch: Watch,
+  from: number,
+): number | "unknown" | "none" {
   let t = from;
-  for (let i = 0; i < 20; i++) {
+  while (t < from + WAKE_HORIZON_MS) {
     const pause = pausedAt(watch.pauses, t);
-    if (pause) {
-      t = pause.end;
-      continue;
-    }
-    const quiet = watch.quiet ? quietState(watch.quiet, t) : null;
-    if (!quiet) return t;
-    if (quiet.unknown) return null;
-    t = quiet.until;
+    const quiet = pause || !watch.quiet ? null : quietState(watch.quiet, t);
+    if (!pause && !quiet) return t;
+    if (quiet?.unknown) return "unknown";
+    const next = pause ? pause.end : quiet!.until;
+    // Granica, która nie posuwa czasu naprzód (nie powinna się zdarzyć).
+    if (next <= t) return "unknown";
+    t = next;
   }
-  return null;
+  return "none";
+}
+
+/** Opis chwili wyjścia wybudzeń po oknie ciszy i ciszy czujki. */
+function wakeText(watch: Watch, from: number, zone: string): string {
+  const out = wakeFrom(watch, from);
+  return out === from
+    ? "wybudzenia wyjdą po oknie"
+    : out === "unknown"
+    ? "wybudzenia wyjdą po oknie i ciszy czujki (chwila nieznana)"
+    : out === "none"
+    ? "brak wspólnej chwili poza oknami ciszy i ciszą czujki w najbliższym roku: wybudzenia nie wyjdą"
+    : `wybudzenia wyjdą najwcześniej ${
+      formatLocal(out, zone)
+    } (po oknie i ciszy czujki)`;
 }
 
 /**

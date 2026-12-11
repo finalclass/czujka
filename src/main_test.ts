@@ -5,7 +5,10 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { installedEndpoints } from "./install.ts";
-import { main } from "./main.ts";
+import { main, wakeFrom } from "./main.ts";
+import { parseBot } from "./config.ts";
+import { pausedAt } from "./okna_ciszy.ts";
+import { quietState } from "./czas.ts";
 import { StateStore } from "./state.ts";
 
 const TOML = `
@@ -561,6 +564,129 @@ sciezka = "zadania.md"
   assertStringIncludes(
     run.out,
     `wybudzenia wyjdą najwcześniej ${tomorrow.toISOString().slice(0, 10)} ${
+      two(active)
+    }:00 (UTC) (po oknie i ciszy czujki)`,
+  );
+});
+
+Deno.test("wakeFrom (C2-3, runda 4): wspólna chwila po oknie i ciszy czujki szukana do roku naprzód", () => {
+  const text = (pause: string, hours: string) =>
+    `[[okno_ciszy]]
+strefa = "Europe/Berlin"
+szerokosc = 50.0
+dlugosc = 10.0
+${pause}
+
+[[czujka]]
+nazwa = "zadania"
+watek = "bot-alfa"
+co = "5m"
+strefa = "Europe/Berlin"
+[czujka.cisza]
+godziny = "${hours}"
+dni = "sb"
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "zadania.md"
+`;
+  const deps = { secret: () => Promise.resolve("x") };
+  // Okno od piątkowego do sobotniego zachodu, aktywność tylko w soboty
+  // 17:00–17:30: latem sobota 17:00 wypada w oknie, wspólna przerwa dopiero
+  // jesienią, po wielu tygodniach.
+  const sunset = parseBot(
+    "alfa",
+    text(
+      'od = { dzien = "pt", zachod = 0 }\ndo = { dzien = "sb", zachod = 0 }',
+      "17:00-17:30",
+    ),
+    deps,
+    "/nie/ma",
+  ).watches[0];
+  const from = Date.parse("2027-06-04T12:00:00Z");
+  const out = wakeFrom(sunset, from);
+  assert(typeof out === "number", String(out));
+  assert(out > from + 90 * 86_400_000, new Date(out).toISOString());
+  assert(out < from + 366 * 86_400_000, new Date(out).toISOString());
+  assertEquals(pausedAt(sunset.pauses, out), null);
+  assertEquals(quietState(sunset.quiet!, out), null);
+  // Sobota 17:00 czasu lokalnego.
+  const local = new Intl.DateTimeFormat("pl-PL", {
+    timeZone: "Europe/Berlin",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(out);
+  assertStringIncludes(local, "17:00");
+  // Aktywność tylko w czasie okna: brak wspólnej chwili w najbliższym roku.
+  const never = parseBot(
+    "alfa",
+    text(
+      'od = { dzien = "pt", godzina = "00:00" }\ndo = { dzien = "nd", godzina = "00:00" }',
+      "10:00-11:00",
+    ),
+    deps,
+    "/nie/ma",
+  ).watches[0];
+  assertEquals(wakeFrom(never, from), "none");
+});
+
+Deno.test("test (C2-3, runda 4): cisza czujki kończy się w oknie ciszy – wybudzenia dopiero po obu", async () => {
+  const root = await Deno.makeTempDir();
+  const bot = `${root}/boty/alfa`;
+  await Deno.mkdir(bot, { recursive: true });
+  await Deno.mkdir(`${root}/dane`);
+  await Deno.writeTextFile(`${bot}/zadania.md`, "- [ ] zadanie\n");
+  const now = new Date();
+  const two = (n: number) => String(n).padStart(2, "0");
+  const days = ["nd", "pn", "wt", "sr", "cz", "pt", "sb"];
+  // Aktywność HH:00–HH:30 za ok. 12 h; okno ciszy HH:00–HH+1:00 tego dnia:
+  // cisza czujki kończy się w oknie, a po oknie znów trwa (do jutra HH:00).
+  const active = (now.getUTCHours() + 12) % 24;
+  const day = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + (active > now.getUTCHours() ? 0 : 1),
+  );
+  const start = new Date(day + active * 3_600_000);
+  const end = new Date(start.getTime() + 3_600_000);
+  const wake = new Date(start.getTime() + 86_400_000);
+  const env = {
+    CZUJKA_JEDNOSTKA: `${root}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${root}/config.ts`,
+    CZUJKA_BOTY: `${root}/boty`,
+    CZUJKA_DANE: `${root}/dane`,
+  };
+  const file = `${bot}/czujki.toml`;
+  await Deno.writeTextFile(
+    file,
+    `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "${days[start.getUTCDay()]}", godzina = "${two(active)}:00" }
+do = { dzien = "${days[end.getUTCDay()]}", godzina = "${
+      two(end.getUTCHours())
+    }:00" }
+
+[[czujka]]
+nazwa = "zadania"
+watek = "bot-alfa"
+co = "5m"
+strefa = "UTC"
+[czujka.cisza]
+godziny = "${two(active)}:00-${two(active)}:30"
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "zadania.md"
+`,
+  );
+  const run = await captured(() => withEnv(env, () => main(["test", file])));
+  assertEquals(run.code, 0, run.out);
+  assertStringIncludes(
+    run.out,
+    "teraz poza oknem ciszy, ale trwa cisza czujki",
+  );
+  assertStringIncludes(
+    run.out,
+    `wybudzenia wyjdą najwcześniej ${wake.toISOString().slice(0, 10)} ${
       two(active)
     }:00 (UTC) (po oknie i ciszy czujki)`,
   );
