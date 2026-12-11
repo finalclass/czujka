@@ -32,7 +32,13 @@ import {
   type WindowHistory,
   writeAll,
 } from "../limity/historia.ts";
-import { combine, forecast, limit, vet } from "../limity/prognoza.ts";
+import {
+  combine,
+  forecast,
+  limit,
+  measureWindow,
+  vet,
+} from "../limity/prognoza.ts";
 import { LimitsSource, opportunities } from "./limity.ts";
 import { buildSource } from "./source.ts";
 
@@ -1010,6 +1016,7 @@ Deno.test("limity prognoza (L1-5, runda 3): inny odczyt z tym samym czasem pomia
 Deno.test("limity prognoza (L1-5, runda 4): każdy kolektor sprawdzany osobno, przed połączeniem", () => {
   const p = config().params;
   const at = T0 + 3 * HOUR;
+  const now = at + 5 * MIN;
   const short = at + 2 * HOUR;
   const seen = {
     "k:a/b": { at, used: 74, reset: short, account: null },
@@ -1017,7 +1024,7 @@ Deno.test("limity prognoza (L1-5, runda 4): każdy kolektor sprawdzany osobno, p
   // Ten sam czas pomiaru, inne zużycie (ponad `rozbieznosc`) – sprzeczność,
   // nawet gdy drugi kolektor podaje coś zgodnego z historią.
   const other = { ...reading(71, short, at + 5 * MIN), ref: "m:a/b" };
-  const twin = vet([reading(68, short, at), other], seen, p);
+  const twin = vet([reading(68, short, at), other], seen, now, p);
   assert(!twin.ok);
   assertEquals(
     twin.reason,
@@ -1026,29 +1033,52 @@ Deno.test("limity prognoza (L1-5, runda 4): każdy kolektor sprawdzany osobno, p
   // Bez osobnej kontroli połączenie (najwyższe zużycie) sprzeczność ukrywa.
   assert(combine([reading(68, short, at), other], at + 5 * MIN, p).ok);
   // Ten sam czas, inny termin resetu – sprzeczność.
-  assert(!vet([reading(74, short + HOUR, at)], seen, p).ok);
+  assert(!vet([reading(74, short + HOUR, at)], seen, now, p).ok);
   // Starszy odczyt nie obniża zużycia; starszy z innym resetem – nieaktualny.
-  const late = vet([reading(60, short, at - 5 * MIN)], seen, p);
+  const late = vet([reading(60, short, at - 5 * MIN)], seen, now, p);
   assert(late.ok);
   assertEquals(late.readings[0].usedPercent, 74);
-  const moved = vet([reading(60, short + HOUR, at - 5 * MIN)], seen, p);
+  const moved = vet([reading(60, short + HOUR, at - 5 * MIN)], seen, now, p);
   assert(moved.ok);
   assertEquals(moved.readings[0].stale, true);
   // W granicach `rozbieznosc` – bez sprzeczności, ale bez spadku.
-  const close = vet([reading(72, short, at)], seen, p);
+  const close = vet([reading(72, short, at)], seen, now, p);
   assert(close.ok);
   assertEquals(close.readings[0].usedPercent, 74);
   // Nowszy odczyt (także niższy: nowy odcinek) i odczyt innego konta – bez zmian.
-  const newer = vet([reading(10, short, at + MIN)], seen, p);
+  const newer = vet([reading(10, short, at + MIN)], seen, now, p);
   assert(newer.ok);
   assertEquals(newer.readings[0].usedPercent, 10);
   const account = vet(
     [{ ...reading(10, short, at), account: "inne" }],
     seen,
+    now,
     p,
   );
   assert(account.ok);
   assertEquals(account.readings[0].usedPercent, 10);
+});
+
+Deno.test("limity prognoza (L5-7): nieświeży odczyt nie bierze udziału w kontroli kolektora", () => {
+  const p = config().params;
+  assertEquals(p.freshMs, 20 * MIN);
+  const at = T0 + 3 * HOUR;
+  const now = at + 30 * MIN;
+  const short = at + 2 * HOUR;
+  const seen = {
+    "k:a/b": { at, used: 74, reset: short, account: null },
+  };
+  // Kolektor k: sprzeczny z historią, ale sprzed 30 min; m: świeży, zgodny.
+  const old = reading(68, short, at);
+  const fresh = { ...reading(74, short, now - MIN), ref: "m:a/b" };
+  const checked = vet([old, fresh], seen, now, p);
+  assert(checked.ok);
+  const m = measureWindow([old, fresh], seen, now, p);
+  assert(m.ok, m.ok ? "" : m.reason);
+  assertEquals(m.measure.used, 74);
+  assertEquals(m.measure.sources, ["m"]);
+  // Ten sam sprzeczny odczyt, gdy jeszcze świeży – okno bez pomiaru.
+  assert(!vet([old, fresh], seen, at + 5 * MIN, p).ok);
 });
 
 Deno.test("limity prognoza (L2-3): próg i budżet z wartości surowej, zaokrąglenie tylko w opisie", () => {
