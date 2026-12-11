@@ -560,12 +560,13 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   (także w zainstalowanej usłudze) i flagę `--environment` tego polecenia.
 - `czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia
   ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, pasujące linie
-  pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi, nie zmienia
-  stanu i nie patrzy na okno ciszy.
+  pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi i nie
+  zmienia stanu. Okna ciszy go nie wstrzymują, ale pokazuje ich stan teraz (czy
+  cisza trwa i do kiedy, kiedy następna).
 - `czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka
   NAZWA]`
   – granice okien ciszy (`okno_ciszy`) przez 8 dni od podanej daty, bez
-  sprawdzania źródeł i bez wysyłki.
+  sprawdzania źródeł i bez wysyłki. Niemożliwa data albo godzina to błąd.
 - `czujka-botow status` – puls demona, błędy plików i katalogu, konto i wątek
   każdej czujki, plan i okno ciszy (czy czujka jest w ciszy i do kiedy), stan
   czujek i kolejka wybudzeń (próby, następna próba, błąd). Dla źródła `limity`

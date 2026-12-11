@@ -144,6 +144,9 @@ function pauseLines(watch: Watch, now: number): string[] {
 function pauseDate(text: string, zone: string): number {
   const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(text);
   if (m) {
+    if (m[4] !== undefined && (+m[4] > 23 || +m[5] > 59)) {
+      throw new Error(`--cisza-na: nie ma takiej godziny: ${text}`);
+    }
     const date = localParts(Date.UTC(+m[1], +m[2] - 1, +m[3], 12), "UTC");
     if (date.month !== +m[2] || date.day !== +m[3]) {
       throw new Error(`--cisza-na: nie ma takiej daty: ${text}`);
@@ -413,9 +416,17 @@ async function test(args: string[]): Promise<number> {
   for (const watch of watches) {
     console.log(
       `== ${watch.id} (ostatnie ${count}, bez budzenia i bez zmiany stanu${
-        watch.quiet || watch.pauses ? "; okno ciszy pominięte" : ""
+        watch.quiet || watch.pauses ? "; cisza nie wstrzymuje testu" : ""
       })`,
     );
+    // Stan okien teraz: test ich nie respektuje, ale pokazuje, co zrobiłby demon.
+    if (watch.pauses?.length) {
+      const lines = pauseLines(watch, Date.now());
+      if (!lines.some((l) => l.includes("TRWA CISZA"))) {
+        lines.splice(1, 0, "  teraz poza ciszą: demon budziłby od razu");
+      }
+      for (const line of lines) console.log(line);
+    }
     const matches = [];
     const dry = watch.source.dryRun ? await watch.source.dryRun() : undefined;
     for (const line of dry?.lines ?? []) console.log(line);

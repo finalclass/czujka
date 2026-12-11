@@ -392,6 +392,30 @@ sciezka = "zadania.md"
     run.out,
     "cisza: 2026-12-11 18:00 (UTC) → 2026-12-12 20:00 (UTC)",
   );
+  // C1-11: niemożliwa godzina to błąd, nie „poza ciszą” z kodem 0.
+  for (
+    const bad of ["2026-12-11T99:99", "2026-12-11T24:00", "2026-12-11T18:60"]
+  ) {
+    await assertRejects(
+      () =>
+        captured(() =>
+          withEnv(env, () => main(["test", file, "--cisza-na", bad]))
+        ),
+      Error,
+      "nie ma takiej godziny",
+    );
+  }
+  // C1-11: zwykły test pokazuje stan okien (trwa cisza albo nie, następna).
+  run = await captured(() => withEnv(env, () => main(["test", file])));
+  assertEquals(run.code, 0, run.out);
+  assert(!run.out.includes("okno ciszy pominięte"), run.out);
+  assertStringIncludes(run.out, "cisza nie wstrzymuje testu");
+  assertStringIncludes(run.out, "okna ciszy: pt 18:00 → sb 20:00 (UTC)");
+  assert(
+    /TRWA CISZA do |teraz poza ciszą: demon budziłby od razu/.test(run.out),
+    run.out,
+  );
+  assertStringIncludes(run.out, "następna cisza: ");
   run = await captured(() =>
     withEnv(env, () => main(["sprawdz", file, "--bez-t3"]))
   );
