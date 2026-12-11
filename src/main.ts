@@ -1,5 +1,11 @@
 /** CLI: czujka-botow demon | sprawdz | test | status | instaluj */
 import { parseBotFile, scanBots, type Watch } from "./config.ts";
+import {
+  describeQuiet,
+  describeSchedule,
+  formatLocal,
+  quietState,
+} from "./czas.ts";
 import { Daemon } from "./daemon.ts";
 import { runChain } from "./filters/filter.ts";
 import { install, installedEndpoints } from "./install.ts";
@@ -13,6 +19,7 @@ import {
   unitPath,
 } from "./paths.ts";
 import { flotaSecrets, redact } from "./secrets.ts";
+import { FileSource } from "./sources/file.ts";
 import { StateStore } from "./state.ts";
 import { t3Waker } from "./wake.ts";
 
@@ -61,6 +68,29 @@ function absolute(path: string): string {
   return path.startsWith("/") ? path : `${Deno.cwd()}/${path}`;
 }
 
+/** Plan przebiegów i okno ciszy czujki, z informacją, czy trwa cisza. */
+function planLines(watch: Watch, now = Date.now()): string[] {
+  const lines = [
+    `  plan: ${
+      watch.schedule
+        ? describeSchedule(watch.schedule)
+        : `co ${watch.intervalMs / 1000}s`
+    }`,
+  ];
+  if (watch.quiet) {
+    lines.push(`  okno: ${describeQuiet(watch.quiet)}`);
+    const quiet = quietState(watch.quiet, now);
+    if (quiet) {
+      lines.push(
+        `  W CISZY (${quiet.reason}) do ${
+          formatLocal(quiet.until, watch.quiet.zone)
+        }: nie sprawdza i nie budzi; potem nadrobi jednym wybudzeniem`,
+      );
+    }
+  }
+  return lines;
+}
+
 function loadFile(path: string): Watch[] {
   const abs = absolute(path);
   const parts = abs.split("/");
@@ -88,10 +118,9 @@ async function check(args: string[]): Promise<number> {
   let problems = 0;
   for (const watch of watches) {
     console.log(
-      `${watch.id}: ${watch.source.description}; wątek ${watch.thread}; co ${
-        watch.intervalMs / 1000
-      }s`,
+      `${watch.id}: ${watch.source.description}; wątek ${watch.thread}`,
     );
+    for (const line of planLines(watch)) console.log(line);
     for (const key of watch.secretKeys) {
       try {
         await secret(key);
@@ -106,6 +135,7 @@ async function check(args: string[]): Promise<number> {
       }
     }
     problems += await checkNet(watch, installed);
+    problems += await checkFile(watch);
     if (opts.has("--bez-t3")) continue;
     const result = await new Deno.Command(t3Path(), {
       args: ["thread", "show", watch.thread, "--messages", "1"],
@@ -142,7 +172,7 @@ async function checkNet(
     );
     return 1;
   }
-  if (!installed) return 0;
+  if (!installed || !endpoints.length) return 0;
   const missing = endpoints.filter((e) => !installed.includes(e));
   if (!missing.length) {
     console.log("  ok    serwer w uprawnieniach usługi");
@@ -153,6 +183,27 @@ async function checkNet(
       "ponów `czujka-botow instaluj`, żeby demon mógł się z nim łączyć",
   );
   return 1;
+}
+
+/** Źródło `plik`: czy ścieżka jest w katalogu bota (brak pliku to nie błąd). */
+async function checkFile(watch: Watch): Promise<number> {
+  if (!(watch.source instanceof FileSource)) return 0;
+  try {
+    const real = await watch.source.resolve();
+    console.log(
+      real
+        ? "  ok    plik w katalogu bota"
+        : "  uwaga pliku jeszcze nie ma; czujka zacznie go czytać, gdy powstanie",
+    );
+    return 0;
+  } catch (error) {
+    console.log(
+      `  BŁĄD  ${
+        redact(error instanceof Error ? error.message : String(error))
+      }`,
+    );
+    return 1;
+  }
 }
 
 async function test(args: string[]): Promise<number> {
@@ -169,14 +220,19 @@ async function test(args: string[]): Promise<number> {
   if (!watches.length) throw new Error("Brak pasujących czujek.");
   for (const watch of watches) {
     console.log(
-      `== ${watch.id} (ostatnie ${count}, bez budzenia i bez zmiany stanu)`,
+      `== ${watch.id} (ostatnie ${count}, bez budzenia i bez zmiany stanu${
+        watch.quiet ? "; okno ciszy pominięte" : ""
+      })`,
     );
     const matches = [];
     for (const item of await watch.source.recent(count)) {
       const chain = await runChain(watch.filters, item);
       console.log(
         `${chain.pass ? "PASUJE   " : "pominięty"} ${item.ref} «${
-          clean(item.fields.temat ?? "", 80)
+          clean(
+            item.fields.temat ?? item.fields.tresc ?? item.fields.od ?? "",
+            80,
+          )
         }»`,
       );
       console.log(
@@ -231,6 +287,7 @@ async function status(): Promise<number> {
     console.log(id);
     if (watch) {
       console.log(`  ${watch.source.description}; wątek ${watch.thread}`);
+      for (const line of planLines(watch)) console.log(line);
     }
     console.log(
       `  ostatni przebieg: ${ws?.lastRun ?? "—"}, ostatnie wybudzenie: ${
@@ -359,7 +416,7 @@ async function installCmd(args: string[]): Promise<number> {
   }
   if (!endpoints.size) {
     console.log(
-      "Uwaga: żadna czujka nie wskazuje skrzynki; po dodaniu czujek ponów `czujka-botow instaluj`.",
+      "Uwaga: żadna czujka nie wskazuje serwera (poczta, Zulip); po dodaniu czujek ponów `czujka-botow instaluj`.",
     );
   }
   const unit = await install({
@@ -375,7 +432,7 @@ async function installCmd(args: string[]): Promise<number> {
     start: !opts.has("--bez-uruchamiania"),
   });
   console.log(
-    `Zapisano ${unit} (serwerów poczty w uprawnieniach: ${endpoints.size}).`,
+    `Zapisano ${unit} (serwerów w uprawnieniach: ${endpoints.size}; pliki czujek typu plik czyta z katalogu botów).`,
   );
   if (opts.has("--bez-uruchamiania")) {
     console.log("Usługi nie uruchomiono (--bez-uruchamiania).");

@@ -440,3 +440,40 @@ function deg(r: number): number {
 function mod(a: number, n: number): number {
   return ((a % n) + n) % n;
 }
+
+// ---------------------------------------------------------------- opisy
+
+function clockText(minute: number): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${two(Math.floor(minute / 60))}:${two(minute % 60)}`;
+}
+
+function daysText(days: number[]): string {
+  if (days.length === 7) return "codziennie";
+  // Kolejność od poniedziałku.
+  return [1, 2, 3, 4, 5, 6, 0].filter((d) => days.includes(d))
+    .map((d) => DAY_LABELS[d]).join(",");
+}
+
+/** Np. „o 07:00 codziennie; 13:00 pn,wt (Europe/Warsaw)”. */
+export function describeSchedule(schedule: Schedule): string {
+  return `o ${
+    schedule.slots.map((s) => `${clockText(s.minute)} ${daysText(s.days)}`)
+      .join("; ")
+  } (${schedule.zone})`;
+}
+
+/** Np. „aktywna 07:00–22:00 pn,wt,śr,cz,pt; szabat (margines 10 min) (Europe/Warsaw)”. */
+export function describeQuiet(quiet: Quiet): string {
+  const parts = [
+    `aktywna ${clockText(quiet.activeFrom)}–${clockText(quiet.activeTo)} ${
+      daysText(quiet.days)
+    }`,
+  ];
+  if (quiet.sabbath) {
+    parts.push(
+      `cisza w szabat (od zachodu w piątek do zachodu w sobotę, margines ${quiet.sabbath.marginMinutes} min)`,
+    );
+  }
+  return `${parts.join("; ")} (${quiet.zone})`;
+}

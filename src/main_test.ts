@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { installedEndpoints } from "./install.ts";
 import { main } from "./main.ts";
 import { StateStore } from "./state.ts";
@@ -113,4 +113,97 @@ Deno.test("porzuc: tylko przy zatrzymanym demonie, usuwa wskazane wybudzenie", a
   assertEquals((await store.load(false)).deliveries.length, 2);
   assertEquals(await withEnv(env, () => main(["porzuc", "abc"])), 0);
   assertEquals((await store.load(false)).deliveries.map((d) => d.id), ["def"]);
+});
+
+const NEW_TOML = `
+[[czujka]]
+nazwa = "czat"
+watek = "bot-alfa"
+o = ["pn-pt 07:00", "13:00"]
+strefa = "UTC"
+wiadomosc = "Sprawdź czat."
+
+[czujka.zrodlo]
+typ = "zulip"
+konto = "przyklad.zulip"
+kanal = "kanal-testowy"
+
+[czujka.cisza]
+godziny = "00:00-00:01"
+
+[[czujka]]
+nazwa = "zadania"
+watek = "bot-alfa"
+co = "1h"
+wiadomosc = "Zajmij się zadaniami."
+
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "zadania.md"
+`;
+
+const ZULIP_CONFIG = `#!/bin/sh
+case "$1" in
+  przyklad.zulip.site) echo https://czat.example.com ;;
+  *) echo x ;;
+esac
+`;
+
+async function captured(fn: () => Promise<number>) {
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => lines.push(args.join(" "));
+  try {
+    return { code: await fn(), out: lines.join("\n") };
+  } finally {
+    console.log = log;
+  }
+}
+
+Deno.test("sprawdz i status: zulip, plik, harmonogram i cisza", async () => {
+  const root = await Deno.makeTempDir();
+  const bot = `${root}/boty/alfa`;
+  await Deno.mkdir(bot, { recursive: true });
+  await Deno.mkdir(`${root}/dane`);
+  await Deno.writeTextFile(`${bot}/czujki.toml`, NEW_TOML);
+  await Deno.writeTextFile(`${root}/config.ts`, ZULIP_CONFIG, { mode: 0o755 });
+  const env = {
+    CZUJKA_JEDNOSTKA: `${root}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${root}/config.ts`,
+    CZUJKA_BOTY: `${root}/boty`,
+    CZUJKA_DANE: `${root}/dane`,
+  };
+  const args = ["sprawdz", `${bot}/czujki.toml`, "--bez-t3"];
+  await Deno.writeTextFile(env.CZUJKA_JEDNOSTKA, unit("api.typesafe.ai:443"));
+  let run = await captured(() => withEnv(env, () => main(args)));
+  assertEquals(run.code, 1);
+  assertStringIncludes(run.out, "nie jest w uprawnieniach");
+  await Deno.writeTextFile(
+    env.CZUJKA_JEDNOSTKA,
+    unit("api.typesafe.ai:443,czat.example.com:443"),
+  );
+  run = await captured(() => withEnv(env, () => main(args)));
+  assertEquals(run.code, 0);
+  assertStringIncludes(run.out, "ok    klucz przyklad.zulip.api_key");
+  assertStringIncludes(
+    run.out,
+    "plan: o 07:00 pn,wt,śr,cz,pt; 13:00 codziennie (UTC)",
+  );
+  assertStringIncludes(run.out, "okno: aktywna 00:00–00:01 codziennie (UTC)");
+  assertStringIncludes(run.out, "pliku jeszcze nie ma");
+  // Plik przez dowiązanie poza katalog bota: błąd.
+  await Deno.writeTextFile(`${root}/tajne.md`, "- [ ] x\n");
+  await Deno.symlink(`${root}/tajne.md`, `${bot}/zadania.md`);
+  run = await captured(() => withEnv(env, () => main(args)));
+  assertEquals(run.code, 1);
+  assertStringIncludes(run.out, "poza katalog bota");
+
+  run = await captured(() => withEnv(env, () => main(["status"])));
+  assertEquals(run.code, 0);
+  assertStringIncludes(run.out, "alfa/czat");
+  assertStringIncludes(run.out, "plan: co 3600s");
+  const minute = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
+  if (minute >= 1) {
+    assertStringIncludes(run.out, "W CISZY (poza godzinami) do ");
+  }
 });
