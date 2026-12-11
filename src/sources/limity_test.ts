@@ -2728,6 +2728,39 @@ Deno.test("limity prognoza (cisza, C1-6): odległy reset nie liczy granic okien 
   assert(took < 300, `${Math.round(took)} ms`);
 });
 
+Deno.test("limity konfig (C1-6, runda 2): horyzont najwyżej rok – obliczenia okien do resetu ograniczone", () => {
+  rejects(
+    CONFIG.replace('horyzont = "48h"', 'horyzont = "999999d"'),
+    "horyzont: najwyżej",
+  );
+  rejects(
+    CONFIG.replace('horyzont = "48h"', 'horyzont = "367d"'),
+    "horyzont: najwyżej",
+  );
+  const p = withPauses(
+    [pause(TUE, 6, TUE, 18), pause(5, 18, 6, 20)],
+  );
+  const q = config(CONFIG.replace('horyzont = "48h"', 'horyzont = "366d"'))
+    .params;
+  assertEquals(q.horizonMs, 366 * 24 * HOUR);
+  // Najdalszy reset w dozwolonym horyzoncie: obliczenia krótkie.
+  q.pauses = p.pauses;
+  const now = T0 + 26 * HOUR;
+  const reset = now + 365 * 24 * HOUR;
+  const seg = segment(reset, 26, (h) => 20 + 0.01 * h);
+  const started = performance.now();
+  const f = forecast(
+    seg,
+    [],
+    combine([reading(seg.samples.at(-1)![1], reset, now)], now, q),
+    now,
+    q,
+  );
+  const took = performance.now() - started;
+  assert(f.usefulMs !== undefined, f.reason);
+  assert(took < 300, `${Math.round(took)} ms`);
+});
+
 Deno.test("limity (cisza): w oknie żadnych sygnałów, po oknie sygnał z czasem użytecznym i twardym stopem", async () => {
   const w = world();
   // Poniedziałek 23:00 → wtorek 02:00 oraz wtorek 20:00 → środa 02:00.

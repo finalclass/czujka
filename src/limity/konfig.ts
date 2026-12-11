@@ -134,6 +134,9 @@ export interface LimitsConfig {
   params: Params;
 }
 
+/** Najdłuższy horyzont prognozy (rok przestępny). */
+export const MAX_HORIZON_MS = 366 * 86_400_000;
+
 export const DEFAULTS: Params = {
   freshMs: 20 * 60_000,
   historyMs: 24 * 3_600_000,
@@ -593,6 +596,11 @@ export function parseLimitsConfig(raw: Record<string, unknown>): LimitsConfig {
   if (raw.prog !== undefined) p.threshold = number(raw.prog, "prog", 1, 100);
   if (raw.horyzont !== undefined) {
     p.horizonMs = parseDuration(raw.horyzont, "horyzont");
+    // Do resetu w horyzoncie liczy się granice okien ciszy: dłuższy horyzont
+    // to długie obliczenia blokujące demona.
+    if (p.horizonMs > MAX_HORIZON_MS) {
+      throw new ConfigError(`horyzont: najwyżej "366d"`);
+    }
   }
   if (raw.odstep !== undefined) {
     p.spacingMs = parseDuration(raw.odstep, "odstep");
