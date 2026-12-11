@@ -779,26 +779,40 @@ export class Daemon {
       const id = await deliveryId(watch.id, part);
       const expires = separate ? group[0].item.expires : result.expires;
       const check = separate ? group[0].item.check : undefined;
-      if (!this.state.deliveries.some((d) => d.id === id)) {
+      const text = redact(formatMessage({
+        watchId: watch.id,
+        deliveryId: id,
+        instruction: watch.instruction,
+        origin: result.origin,
+        matches: group,
+        notes,
+        more: result.more,
+        heading: result.heading,
+      }));
+      const waiting = this.state.deliveries.find((d) => d.id === id);
+      if (!waiting) {
         this.state.deliveries.push({
           id,
           watch: watch.id,
-          text: redact(formatMessage({
-            watchId: watch.id,
-            deliveryId: id,
-            instruction: watch.instruction,
-            origin: result.origin,
-            matches: group,
-            notes,
-            more: result.more,
-            heading: result.heading,
-          })),
+          text,
           created: this.now(),
           attempts: 0,
           next: this.now(),
           ...(expires !== undefined ? { expires } : {}),
           ...(check !== undefined ? { check } : {}),
         });
+      } else if (expires !== undefined || check !== undefined) {
+        // Sygnał zależny od stanu (z terminem ważności) zgłoszony ponownie,
+        // gdy poprzedni o tym samym ID jeszcze czeka: nowa treść i nowy termin
+        // ważności zastępują starą (inaczej stara mogłaby wygasnąć, a kursor
+        // już uznał nowy sygnał za zgłoszony). Próba od razu.
+        waiting.text = text;
+        waiting.next = this.now();
+        if (expires !== undefined) waiting.expires = expires;
+        else delete waiting.expires;
+        if (check !== undefined) waiting.check = check;
+        else delete waiting.check;
+        this.log(`${watch.id}: wybudzenie ${id} zastąpione nową treścią`);
       }
       next.lastWake = at;
       this.log(

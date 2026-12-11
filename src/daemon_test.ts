@@ -2194,6 +2194,55 @@ budzet = "tydzien"
   );
 });
 
+Deno.test("demon (L1-10, runda 3): zakresy A → B → A – nowa dostawa o tym samym ID zastępuje starą w kolejce", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const config = (extra = "") =>
+    LIMITS(cache, extra).replace('odstep = "30m"', 'odstep = "10m"');
+  const B = `
+[[czujka.zrodlo.pula]]
+nazwa = "gamma"
+modele = "Model Gamma"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "tydzien"
+`;
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  // A: wysyłka nieudana, następna próba dopiero za godzinę.
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  const old = d.state.deliveries[0];
+  old.next = env.clock.now + 60 * 60_000;
+  const oldExpires = old.expires!;
+  env.wakeFails.value = false;
+  // B: inny zakres, ten sam budżet i reset – osobna dostawa, doręczona.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config(B));
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.4);
+  assertEquals(env.woken.length, 1, env.logs.join("\n"));
+  assertStringIncludes(env.woken[0].text, "zakres gamma");
+  // A znowu: ta sama treść sygnału, więc to samo ID co czekająca dostawa A.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.6);
+  assert(env.clock.now >= oldExpires, "kontrola: stara dostawa już wygasła");
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.62);
+  assertEquals(env.woken.length, 2, env.logs.join("\n"));
+  assertStringIncludes(env.woken[1].text, "zakres alfa");
+  assert(!env.woken[1].text.includes("zakres gamma"));
+  assertStringIncludes(env.woken[1].text, old.id);
+  assertEquals(d.state.deliveries, []);
+  assert(
+    !env.logs.some((l) => l.includes("wygasło przed doręczeniem")),
+    env.logs.join("\n"),
+  );
+});
+
 Deno.test("demon (L1-11): każde okno to osobne wybudzenie z własnym terminem ważności", async () => {
   const env = await setup();
   const cache = `${env.dir}/cache`;
