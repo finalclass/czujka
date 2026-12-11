@@ -66,7 +66,12 @@ function loadFile(path: string): Watch[] {
   const parts = abs.split("/");
   const bot = parts[parts.length - 2] || "bot";
   const secret = flotaSecrets(configScript());
-  return parseBotFile(bot, Deno.readTextFileSync(abs), { secret });
+  return parseBotFile(
+    bot,
+    Deno.readTextFileSync(abs),
+    { secret },
+    abs.slice(0, abs.lastIndexOf("/")) || "/",
+  );
 }
 
 async function check(args: string[]): Promise<number> {

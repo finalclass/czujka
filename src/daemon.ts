@@ -259,7 +259,12 @@ export class Daemon {
     }
     if (this.files.get(bot)?.stamp === stamp) return false;
     try {
-      const watches = parseBotFile(bot, text, this.options.deps);
+      const watches = parseBotFile(
+        bot,
+        text,
+        this.options.deps,
+        `${this.options.botsDir}/${bot}`,
+      );
       this.files.set(bot, { stamp, watches });
       delete this.state.files[bot];
       this.log(`czujka: wczytano ${path} (czujek: ${watches.length})`);
@@ -575,6 +580,7 @@ export class Daemon {
             matches,
             notes: result.notes,
             more: result.more,
+            heading: result.heading,
           })),
           created: this.now(),
           attempts: 0,

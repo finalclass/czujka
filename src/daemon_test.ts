@@ -1156,3 +1156,79 @@ Deno.test("demon: stan sprzed harmonogramów (bez pola plan) wczytany bez utraty
   assertStringIncludes(env.woken[0].text, "UID 2");
   assert(!env.woken[0].text.includes("UID 1\n"));
 });
+
+const TASKS = `
+[[czujka]]
+nazwa = "pytania"
+watek = "bot-alfa"
+strefa = "UTC"
+o = ["pn-pt 07:00", "pn-pt 13:00"]
+wiadomosc = "Sprawdź pytania."
+
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "pytania.md"
+`;
+
+Deno.test("demon: plik o stałych godzinach – czeka do terminu, budzi raz o ten sam zbiór, lawina linii", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T10:00:00Z"); // czwartek
+  const tasks = Array.from({ length: 30 }, (_, i) => `- [ ] pytanie ${i + 1}`);
+  await Deno.writeTextFile(`${env.bots}/alfa/pytania.md`, tasks.join("\n"));
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, TASKS);
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(env.woken, [], "nowa czujka pliku czeka do pierwszego terminu");
+  assertEquals(
+    d.state.watches["alfa/pytania"].next,
+    iso("2026-12-10T13:00:00Z"),
+  );
+  env.clock.now = iso("2026-12-10T13:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  const text = env.woken[0].text;
+  assertStringIncludes(text, "Pasujące linie: 30.");
+  assertStringIncludes(text, "«- [ ] pytanie 1»");
+  assertStringIncludes(text, "bez szczegółów: 10 z 30");
+  assertStringIncludes(text, "linia 30 (nowa)");
+  // Piątek 07:00: ten sam zbiór – bez wybudzenia; po weekendzie poniedziałek.
+  env.clock.now = iso("2026-12-11T07:00:00Z");
+  await d.tick();
+  env.clock.now = iso("2026-12-11T13:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertEquals(
+    d.state.watches["alfa/pytania"].next,
+    iso("2026-12-14T07:00:00Z"),
+  );
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/pytania.md`,
+    "- [ ] pytanie 1\n- [ ] inne\n",
+  );
+  env.clock.now = iso("2026-12-14T07:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[1].text, "linia 2 (nowa)");
+  assert(!env.woken[1].text.includes("linia 1 (nowa)"));
+});
+
+Deno.test("demon: plik poza katalogiem bota – błąd źródła, bez wybudzenia", async () => {
+  const env = await setup();
+  await Deno.writeTextFile(`${env.dir}/obcy.md`, "- [ ] tajne\n");
+  await Deno.symlink(`${env.dir}/obcy.md`, `${env.bots}/alfa/pytania.md`);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TASKS.replace(
+      `strefa = "UTC"\no = ["pn-pt 07:00", "pn-pt 13:00"]`,
+      `co = "1m"`,
+    ),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertStringIncludes(
+    d.state.watches["alfa/pytania"].error ?? "",
+    "poza katalog",
+  );
+  assert(!JSON.stringify(d.state).includes("tajne"));
+});

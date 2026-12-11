@@ -55,7 +55,13 @@ export function parseInterval(value: unknown): number {
   return ms;
 }
 
-export function parseBotFile(bot: string, text: string, deps: Deps): Watch[] {
+/** `botDir`: katalog bota, względem którego źródło `plik` liczy ścieżki. */
+export function parseBotFile(
+  bot: string,
+  text: string,
+  deps: Deps,
+  botDir?: string,
+): Watch[] {
   let doc: Record<string, unknown>;
   try {
     doc = parse(text);
@@ -71,7 +77,7 @@ export function parseBotFile(bot: string, text: string, deps: Deps): Watch[] {
   return list.map((raw, index) => {
     const where = `czujka #${index + 1}`;
     try {
-      return parseWatch(bot, raw, deps, seen);
+      return parseWatch(bot, raw, botDir ? { ...deps, botDir } : deps, seen);
     } catch (error) {
       if (error instanceof ConfigError) {
         throw new ConfigError(`${where}: ${error.message}`);
@@ -182,7 +188,11 @@ export async function scanBots(dir: string, deps: Deps): Promise<BotScan[]> {
       continue;
     }
     try {
-      out.push({ bot, path, watches: parseBotFile(bot, text, deps) });
+      out.push({
+        bot,
+        path,
+        watches: parseBotFile(bot, text, deps, `${dir}/${bot}`),
+      });
     } catch (error) {
       out.push({
         bot,

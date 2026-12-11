@@ -46,6 +46,8 @@ export interface PollResult {
    * go także wtedy, gdy wynik odrzuca: ponowiony przebieg nie przesuwa punktu.
    */
   base?: unknown;
+  /** Nagłówek listy w wybudzeniu (domyślnie „Nowe elementy”). */
+  heading?: string;
 }
 
 export interface Source {

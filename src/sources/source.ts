@@ -1,5 +1,6 @@
 /** Rejestr typów źródeł. Nowy typ = nowa pozycja w SOURCES. */
 import { ConfigError, type SecretReader, type Source } from "../types.ts";
+import { FileSource, parseFileConfig } from "./file.ts";
 import {
   type Connect,
   mailSecretKeys,
@@ -10,6 +11,8 @@ import {
 export interface SourceDeps {
   secret: SecretReader;
   connect?: Connect;
+  /** Katalog bota (źródło `plik` czyta tylko w nim). */
+  botDir?: string;
 }
 
 export interface BuiltSource {
@@ -28,6 +31,13 @@ const SOURCES: Record<
       source: new MailSource(config, deps.secret, deps.connect),
       secretKeys: mailSecretKeys(config),
     };
+  },
+  plik: (raw, deps) => {
+    const config = parseFileConfig(raw);
+    if (!deps.botDir) {
+      throw new ConfigError("zrodlo plik: nieznany katalog bota");
+    }
+    return { source: new FileSource(config, deps.botDir), secretKeys: [] };
   },
 };
 
