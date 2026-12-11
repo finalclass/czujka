@@ -32,6 +32,17 @@ export const ROUNDS = 10;
 export const TICK_MS = 5_000;
 /** Największe łączne wybudzenie z wybudzeń zebranych w oknie ciszy. */
 export const BATCH_CHARS = 3 * WAKE_CHARS;
+/** Separator wybudzeń w porcji po oknie ciszy. */
+const BATCH_SEPARATOR = "\n\n---\n\n";
+
+/** Treść wybudzenia: jedno – bez zmian, porcja – z nagłówkiem i separatorami. */
+function batchText(watchId: string, batch: Delivery[]): string {
+  if (batch.length === 1) return batch[0].text;
+  return [
+    `[czujka] ${watchId}: wybudzenia zebrane w oknie ciszy (${batch.length}), po kolei:`,
+    ...batch.map((d) => d.text),
+  ].join(BATCH_SEPARATOR);
+}
 
 export interface DaemonOptions {
   botsDir: string;
@@ -961,25 +972,38 @@ export class Daemon {
   }
 
   /**
+   * Wpis zebrany w oknie ciszy (kandydat do porcji po oknie): bez terminu
+   * ważności i ponownej oceny, utworzony w oknie. Błąd obliczeń okien: nie.
+   */
+  private collected(watch: Watch | undefined, d: Delivery): boolean {
+    if (!watch?.pauses?.length) return false;
+    if (d.check !== undefined || d.expires !== undefined) return false;
+    try {
+      return pausedAt(watch.pauses, d.created) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Wybudzenia zebrane w oknie ciszy wychodzą po nim razem, jednym
-   * wybudzeniem (do {@link BATCH_CHARS} znaków), a nie serią: należne,
-   * trwale zapisane wersje, bez terminu ważności i ponownej oceny, utworzone
-   * w oknie ciszy.
+   * wybudzeniem (do {@link BATCH_CHARS} znaków razem z nagłówkiem i
+   * separatorami), a nie serią: należne, trwale zapisane wersje, bez terminu
+   * ważności i ponownej oceny, utworzone w oknie ciszy.
    */
   private pauseBatch(watch: Watch, first: Delivery): Delivery[] {
     const plain = (d: Delivery) =>
-      d.watch === first.watch && d.check === undefined &&
-      d.expires === undefined && d.next <= this.now() &&
-      this.durable.has(versionKey(d)) &&
-      pausedAt(watch.pauses, d.created) !== null;
-    if (!watch.pauses?.length || !plain(first)) return [first];
+      d.watch === first.watch && d.next <= this.now() &&
+      this.durable.has(versionKey(d)) && this.collected(watch, d);
+    if (!plain(first)) return [first];
     const batch: Delivery[] = [];
-    let size = 0;
     for (const d of this.state.deliveries) {
       if (!plain(d)) continue;
-      if (batch.length && size + d.text.length > BATCH_CHARS) break;
+      if (
+        batch.length &&
+        batchText(watch.id, [...batch, d]).length > BATCH_CHARS
+      ) break;
       batch.push(d);
-      size += d.text.length;
     }
     return batch.length ? batch : [first];
   }
@@ -991,11 +1015,19 @@ export class Daemon {
    * Wpis wysłany już razem z innymi z okna ciszy nie jest w kolejce.
    */
   private async deliver(): Promise<void> {
+    // Czujki, których wpis zebrany w oknie ciszy czeka (np. na ponowienie po
+    // błędzie porcji): ich późniejsze wpisy czekają za nim, żeby odbiorca nie
+    // dostał nowszych zdarzeń przed zebranymi.
+    const held = new Set<string>();
     for (const delivery of [...this.state.deliveries]) {
+      if (!this.live(delivery)) continue;
+      if (held.has(delivery.watch)) continue;
       if (
-        !this.live(delivery) || delivery.next > this.now() ||
-        !this.durable.has(versionKey(delivery))
+        delivery.next > this.now() || !this.durable.has(versionKey(delivery))
       ) {
+        if (this.collected(this.current(delivery.watch), delivery)) {
+          held.add(delivery.watch);
+        }
         continue;
       }
       // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
@@ -1042,18 +1074,24 @@ export class Daemon {
           await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
           continue;
         }
-        // Okno ciszy mogło zacząć się w trakcie ponownej oceny.
-        if (this.pausedUntil(watch)) continue;
-        batch = this.pauseBatch(watch, delivery);
-        const text = batch.length === 1 ? delivery.text : [
-          `[czujka] ${watch.id}: wybudzenia zebrane w oknie ciszy (${batch.length}), po kolei:`,
-          ...batch.map((d) => d.text),
-        ].join("\n\n---\n\n");
-        await this.options.wake(
-          watch.thread,
-          redact(text),
-          watch.environment,
-        );
+        // Konfiguracja mogła się zmienić w trakcie ponownej oceny (np. okno
+        // ciszy zaczyna się wcześniej): dalej tylko według aktualnej.
+        const target = this.current(delivery.watch);
+        if (!target) continue;
+        batch = this.pauseBatch(target, delivery);
+        let text = redact(batchText(target.id, batch));
+        // Gotowa wiadomość (po ukryciu sekretów) też mieści się w limicie.
+        while (batch.length > 1 && text.length > BATCH_CHARS) {
+          batch = batch.slice(0, -1);
+          text = redact(batchText(target.id, batch));
+        }
+        // Cisza i okno ciszy sprawdzane po przygotowaniu treści, tuż przed
+        // wysyłką: granica mogła minąć w trakcie oceny albo składania porcji.
+        if (this.quietUntil(target) || this.pausedUntil(target)) {
+          batch = [delivery];
+          continue;
+        }
+        await this.options.wake(target.thread, text, target.environment);
         // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
         // wysyłki zastąpiła wysłaną o tym samym ID, też jest już doręczona.
         const ids = new Set(batch.map((d) => d.id));

@@ -508,16 +508,28 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   zakrywające cały tydzień i okna, których długość zależałaby od pory roku tak,
   że koniec byłby niejednoznaczny. Miejsce, gdzie w któryś dzień słońce nie
   zachodzi, to błąd tej czujki; gdyby mimo to zachodu zabrakło w chwili
-  obliczeń, granica przypada na północ (okno obejmuje cały ten dzień). Gdy okien
-  nie da się obliczyć, demon zapisuje błąd w dzienniku i zachowuje się jak w
-  ciszy – nie budzi. Błąd okien pliku dotyczy tylko czujek bez własnej listy.
-- W oknie demon nie wysyła żadnych wybudzeń; okno sprawdza się jeszcze raz tuż
-  przed wysyłką (po ponownej ocenie).
+  obliczeń, okno obejmuje cały ten dzień: początek liczony od północy tej daty,
+  koniec od północy następnej (z przesunięciem `zachod`). Gdy okien nie da się
+  obliczyć, demon zapisuje błąd w dzienniku i zachowuje się jak w ciszy – nie
+  budzi. Błąd okien pliku dotyczy tylko czujek bez własnej listy.
+- Zmiana czasu: godzina powtórzona jesienią to na początku okna jej pierwsze, a
+  na końcu ostatnie wystąpienie (cisza raczej dłuższa). Godzina, której wiosną
+  nie ma, to chwila przestawienia zegara; okno leżące całe w tej luce znika na
+  tę jedną noc (nie wydłuża się do tygodnia).
+- W oknie demon nie wysyła żadnych wybudzeń. Ciszę i okno sprawdza jeszcze raz
+  według aktualnej konfiguracji, po przygotowaniu treści i tuż przed wysyłką
+  (także po ponownej ocenie).
 - Źródła `poczta`, `zulip` i `plik` w oknie **zbierają** zdarzenia normalnie, a
   wybudzenia czekają w kolejce do końca okna. Po oknie wybudzenia zebrane w
   oknie wychodzą jako jedno łączne wybudzenie („wybudzenia zebrane w oknie ciszy
-  (N), po kolei:”), do 24 000 znaków; reszta w kolejnych. Te wybudzenia nie mają
-  terminu ważności, więc cisza niczego nie unieważnia.
+  (N), po kolei:”), do 24 000 znaków razem z nagłówkiem i separatorami; reszta w
+  kolejnych. Te wybudzenia nie mają terminu ważności, więc cisza niczego nie
+  unieważnia. Dopóki zebrane w oknie czekają (np. na ponowienie po błędzie
+  wysyłki), późniejsze wybudzenia tej czujki czekają za nimi.
+- Znane ograniczenie: dostawa jest „co najmniej raz”. Gdy wybudzenie (także
+  łączne) zostanie przyjęte, a zapis stanu się nie uda i demon wystartuje od
+  nowa, wyjdzie jeszcze raz, być może w innym składzie porcji. Każda część ma
+  swoje `Dostawa: …`, więc odbiorca rozpozna powtórzenie po ID.
 - Źródło `limity` w oknie nie tworzy sygnałów (historia zbiera się dalej).
   Sygnał, który czekał w kolejce, po oknie przechodzi zwykłą ponowną ocenę przed
   wysyłką; ma swój zwykły termin ważności (`waznosc`) – gdy minie w ciszy,

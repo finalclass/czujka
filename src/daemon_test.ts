@@ -4,7 +4,14 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { backoff, Daemon, deliveryId, ITEM_LIMIT, ROUNDS } from "./daemon.ts";
+import {
+  backoff,
+  BATCH_CHARS,
+  Daemon,
+  deliveryId,
+  ITEM_LIMIT,
+  ROUNDS,
+} from "./daemon.ts";
 import { REST_CHARS, WAKE_CHARS, WAKE_LIMIT } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
 import { type State, StateStore } from "./state.ts";
@@ -2843,4 +2850,163 @@ Deno.test("demon (runda 4): kolejka sprzed wersjonowania (bez `version`) – ta 
   await again.tick();
   assertEquals(env.woken.length, 1, "brak powtórki");
   assertEquals(again.state.deliveries, []);
+});
+
+// --- Okna ciszy: poprawki po rundzie 1 przeglądu PR #2 ---
+
+/** Okno ciszy w czwartek (1970-01-01, dzień zegara atrapy) w UTC. */
+const THURSDAY_PAUSE = (from: string, to: string) =>
+  `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "cz", godzina = "${from}" }
+do = { dzien = "cz", godzina = "${to}" }
+`;
+
+Deno.test("demon (C1-1): okno ciszy z konfiguracji przeładowanej w trakcie ponownej oceny – wybudzenie czeka", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const file = (from: string) =>
+    THURSDAY_PAUSE(from, "23:00") +
+    LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  // Stara konfiguracja: cisza od 20:00 (zegar atrapy: czwartek ok. 01:00).
+  await Deno.writeTextFile(path, file("20:00"));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  // W trakcie oceny nowa konfiguracja: cisza już trwa (od 00:00).
+  await Deno.writeTextFile(path, file("00:00"));
+  await d.reload();
+  assert(d.pausedUntil(d.current(LIMITS_ID)!), "nowa konfiguracja: cisza");
+  held.release();
+  await run;
+  assertEquals(env.woken, [], "wysyłka według aktualnej konfiguracji");
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+});
+
+Deno.test("demon (C1-1): granica okna mija w trakcie składania wybudzenia – sprawdzenie tuż przed wysyłką", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:50:00Z");
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  env.clock.now = iso("2026-12-11T17:59:59Z");
+  d.state.deliveries[0].next = env.clock.now;
+  // Składanie treści trwa, a w tym czasie zaczyna się okno (18:00).
+  const inner = d as unknown as {
+    pauseBatch: (...args: unknown[]) => unknown;
+  };
+  const original = inner.pauseBatch.bind(d);
+  inner.pauseBatch = (...args: unknown[]) => {
+    const batch = original(...args);
+    env.clock.now = iso("2026-12-11T18:00:00Z");
+    return batch;
+  };
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 1, "czeka do końca okna");
+  inner.pauseBatch = original;
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon (C1-2): po błędzie porcji z okna późniejsze wybudzenie czeka za nią – kolejność zachowana", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  env.clock.now = iso("2026-12-11T19:00:00Z");
+  env.server.add(1, mail({ subject: "Pierwszy" }));
+  await d.tick();
+  env.clock.now = iso("2026-12-11T20:00:00Z");
+  env.server.add(2, mail({ subject: "Drugi" }));
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 2);
+  // Koniec okna: porcja nie wychodzi; ponowienie dopiero za godzinę.
+  env.wakeFails.value = true;
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  for (const x of d.state.deliveries) x.next = env.clock.now + 60 * 60_000;
+  env.wakeFails.value = false;
+  // Nowe zdarzenie po oknie nie wyprzedza zebranych.
+  env.server.add(3, mail({ subject: "Trzeci" }));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken, [], "późniejsze czeka za porcją");
+  assertEquals(d.state.deliveries.length, 3);
+  env.clock.now = iso("2026-12-12T21:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[0].text, "zebrane w oknie ciszy (2)");
+  assertStringIncludes(env.woken[0].text, "Pierwszy");
+  assertStringIncludes(env.woken[0].text, "Drugi");
+  assertStringIncludes(env.woken[1].text, "Trzeci");
+  assertEquals(d.state.deliveries, []);
+});
+
+Deno.test("demon (C1-3): porcja z okna mieści się w limicie razem z nagłówkiem i separatorami", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  for (let i = 1; i <= 4; i++) {
+    env.clock.now = iso(`2026-12-11T19:0${i}:00Z`);
+    env.server.add(i, mail({ subject: `Mail ${i}` }));
+    await d.tick();
+  }
+  assertEquals(d.state.deliveries.length, 4);
+  // Każde wybudzenie na pełny limit pojedynczego: trzy razem z nagłówkiem
+  // i separatorami przekroczyłyby limit porcji.
+  const ids = d.state.deliveries.map((x) => x.id);
+  for (const x of d.state.deliveries) {
+    x.text = `Dostawa: ${x.id}\n`.padEnd(WAKE_CHARS, "x");
+  }
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(d.state.deliveries, []);
+  assertEquals(env.woken.length, 2);
+  for (const w of env.woken) {
+    assert(w.text.length <= BATCH_CHARS, `${w.text.length} > ${BATCH_CHARS}`);
+  }
+  for (const id of ids) {
+    assertEquals(env.woken.filter((w) => w.text.includes(id)).length, 1, id);
+  }
+});
+
+Deno.test("demon (cisza): błąd obliczenia okien w trakcie pracy – wybudzenia czekają, wpis w dzienniku raz", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T10:00:00Z");
+  const watch = d.current("alfa/maile")!;
+  // Strefa, której Intl nie zna (konfiguracja by jej nie przepuściła).
+  watch.pauses = [{
+    zone: "Mars/Olympus",
+    from: { day: 5, minute: 0 },
+    to: { day: 6, minute: 0 },
+  }];
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  later(env);
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+  assertEquals(
+    env.logs.filter((l) => l.includes("nie obliczono okna ciszy")).length,
+    1,
+    env.logs.join("\n"),
+  );
+  // Po naprawie (np. nowa konfiguracja) wybudzenie wychodzi.
+  watch.pauses = undefined;
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
 });
