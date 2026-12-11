@@ -124,13 +124,18 @@ async function checkNet(
   watch: Watch,
   installed: string[] | undefined,
 ): Promise<number> {
-  if (!installed) return 0;
   let endpoints: string[];
   try {
     endpoints = await watch.source.endpoints();
-  } catch {
-    return 0; // brak klucza zgłoszono wyżej
+  } catch (error) {
+    console.log(
+      `  BŁĄD  nie da się wyliczyć adresu serwera: ${
+        redact(error instanceof Error ? error.message : String(error))
+      }`,
+    );
+    return 1;
   }
+  if (!installed) return 0;
   const missing = endpoints.filter((e) => !installed.includes(e));
   if (!missing.length) {
     console.log("  ok    serwer w uprawnieniach usługi");

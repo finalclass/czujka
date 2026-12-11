@@ -71,6 +71,13 @@ Deno.test("sprawdz: ostrzega, gdy serwera konta nie ma w uprawnieniach usługi",
     unit("api.typesafe.ai:443,imap.example.com:993"),
   );
   assertEquals(await withEnv(env, () => main(args)), 0);
+  // Zły port w config.toml: błąd wyliczenia adresu, nie ciche „w porządku”.
+  await Deno.writeTextFile(
+    env.CZUJKA_FLOTA_CONFIG_TS,
+    CONFIG.replace("echo 993", "echo 99999"),
+    { mode: 0o755 },
+  );
+  assertEquals(await withEnv(env, () => main(args)), 1);
 });
 
 Deno.test("porzuc: tylko przy zatrzymanym demonie, usuwa wskazane wybudzenie", async () => {

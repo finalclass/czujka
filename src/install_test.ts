@@ -50,6 +50,18 @@ Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez system
     "systemctl --user daemon-reload",
     "systemctl --user enable --now czujka.service",
   ]);
+  // Zmieniona jednostka (nowy serwer): działający demon musi wstać od nowa.
+  calls.length = 0;
+  await install({
+    ...options,
+    start: true,
+    endpoints: [...options.endpoints, "imap.nowy.example:993"],
+  });
+  assertEquals(calls.slice(1).map((c) => c.join(" ")), [
+    "systemctl --user daemon-reload",
+    "systemctl --user enable czujka.service",
+    "systemctl --user restart czujka.service",
+  ]);
 });
 
 Deno.test("instaluj: cytowanie ścieżek dla systemd", () => {

@@ -112,7 +112,9 @@ export async function install(o: InstallOptions): Promise<string> {
   ]);
   await Deno.mkdir(o.unitDir, { recursive: true });
   const unit = `${o.unitDir}/czujka.service`;
-  await Deno.writeTextFile(unit, unitText(o));
+  const text = unitText(o);
+  const previous = await Deno.readTextFile(unit).catch(() => undefined);
+  await Deno.writeTextFile(unit, text);
   await Deno.mkdir(o.binDir, { recursive: true });
   const link = `${o.binDir}/czujka`;
   try {
@@ -129,7 +131,13 @@ export async function install(o: InstallOptions): Promise<string> {
   await Deno.symlink(`${o.repo}/bin/czujka`, link);
   if (o.start) {
     await exec("systemctl", ["--user", "daemon-reload"]);
-    await exec("systemctl", ["--user", "enable", "--now", "czujka.service"]);
+    if (previous !== undefined && previous !== text) {
+      // Działający demon ma stare uprawnienia: `enable --now` go nie restartuje.
+      await exec("systemctl", ["--user", "enable", "czujka.service"]);
+      await exec("systemctl", ["--user", "restart", "czujka.service"]);
+    } else {
+      await exec("systemctl", ["--user", "enable", "--now", "czujka.service"]);
+    }
   }
   return unit;
 }
