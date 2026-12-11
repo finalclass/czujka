@@ -45,6 +45,12 @@ export function combine(
   p: Params,
 ): MeasureResult {
   if (!readings.length) return { ok: false, reason: "brak odczytu" };
+  if (readings.some((r) => r.conflict)) {
+    return {
+      ok: false,
+      reason: "sprzeczne pomiary (okno powtórzone w jednej migawce)",
+    };
+  }
   const fresh = readings.filter((r) =>
     !r.stale && r.measuredAt <= now + FUTURE_MS &&
     now - r.measuredAt <= p.freshMs
@@ -56,10 +62,12 @@ export function combine(
       reason: `dane nieświeże (najnowszy pomiar ${
         Math.round((now - newest) / 60_000)
       } min temu${
-        readings.some((r) => r.stale) ? ", oznaczony jako nieaktualny" : ""
+        readings.some((r) => r.stale && !r.problem)
+          ? ", oznaczony jako nieaktualny"
+          : ""
       }${
-        [...new Set(readings.flatMap((r) => r.sourceError ?? []))]
-          .map((e) => `, błąd źródła ${e}`).join("")
+        [...new Set(readings.flatMap((r) => r.problem ?? []))]
+          .map((e) => `, ${e}`).join("")
       })`,
     };
   }
@@ -82,13 +90,12 @@ export function combine(
     return { ok: false, reason: "sprzeczne pomiary (różne terminy resetu)" };
   }
   // Ostrożnie: najwyższe zużycie, najwcześniejszy reset, najstarszy czas.
-  const worst = fresh.reduce((a, b) => b.usedPercent > a.usedPercent ? b : a);
   return {
     ok: true,
     measure: {
-      used: worst.usedPercent,
+      used: Math.max(...used),
       reset: known.length ? Math.min(...known) : null,
-      at: worst.measuredAt,
+      at: Math.min(...fresh.map((r) => r.measuredAt)),
       sources: [...new Set(fresh.map((r) => r.ref.split(":")[0]))],
     },
   };
@@ -133,6 +140,17 @@ export function coverage(samples: Segment["samples"], gapMs: number): number {
   return covered / span;
 }
 
+/** Długość końcowego odcinka próbek bez przerw dłuższych niż `gapMs`. */
+export function continuousTail(
+  samples: Segment["samples"],
+  gapMs: number,
+): number {
+  if (!samples.length) return 0;
+  let i = samples.length - 1;
+  while (i > 0 && samples[i][0] - samples[i - 1][0] <= gapMs) i--;
+  return samples[samples.length - 1][0] - samples[i][0];
+}
+
 function rate(from: [number, number], to: [number, number]): number {
   const days = (to[0] - from[0]) / DAY;
   return days > 0 ? Math.max(0, (to[1] - from[1]) / days) : 0;
@@ -164,11 +182,17 @@ export function usageRate(
   return Math.max(...rates) * p.margin;
 }
 
-type Raw = Omit<Forecast, "state">;
+/** `unknown`: pomiar jest, ale nie opisuje bieżącego okna (np. brak resetu). */
+type Raw = Omit<Forecast, "state"> & { unknown?: boolean };
 
-/** Nadaje stan: nieznany (brak pomiaru), wyczerpane, brak nadwyżki, nadwyżka. */
-function withState(f: Raw, measured: boolean, p: Params): Forecast {
-  const state: WindowState = !measured
+/**
+ * Nadaje stan: nieznany (brak wiarygodnego pomiaru), wyczerpane (zużycie
+ * sięga bufora), brak nadwyżki (w tym: za mało zapasu albo historii),
+ * nadwyżka.
+ */
+function withState(raw: Raw, measured: boolean, p: Params): Forecast {
+  const { unknown, ...f } = raw;
+  const state: WindowState = !measured || unknown
     ? "nieznany"
     : f.ok
     ? "nadwyzka"
@@ -200,11 +224,12 @@ function forecastRaw(
   const m = measure.measure;
   const base = { used: m.used };
   if (m.reset === null) {
-    return { ok: false, reason: "brak terminu resetu", ...base };
+    return { ok: false, unknown: true, reason: "brak terminu resetu", ...base };
   }
   if (m.reset <= now) {
     return {
       ok: false,
+      unknown: true,
       reason: "termin resetu minął, czekam na nowy odczyt",
       ...base,
     };
@@ -238,6 +263,29 @@ function forecastRaw(
       ...quality,
     };
   }
+  const tail = continuousTail(s, p.gapMs);
+  if (now - s[s.length - 1][0] > p.gapMs) {
+    return {
+      ok: false,
+      reason: `przerwa w historii (ostatnia próbka ${
+        Math.round((now - s[s.length - 1][0]) / 60_000)
+      } min temu)`,
+      ...withReset,
+      ...quality,
+    };
+  }
+  // Wymóg ciągłości dotyczy tylko odcinka z przerwą: bez przerwy cała
+  // historia jest ciągła, a jej długość sprawdza już `historia`.
+  if (tail < span && tail < p.continuityMs) {
+    return {
+      ok: false,
+      reason: `za krótka ciągła historia po przerwie (${
+        round1(tail / HOUR)
+      } h; potrzeba ${round1(p.continuityMs / HOUR)} h)`,
+      ...withReset,
+      ...quality,
+    };
+  }
   if (cover < p.coverage) {
     return {
       ok: false,
@@ -248,9 +296,12 @@ function forecastRaw(
     };
   }
   const perDay = usageRate(seg, closed, p);
-  // Zużycie liczymy od bieżącego pomiaru, nie od ostatniej próbki historii.
+  // Zużycie liczymy od bieżącego pomiaru, nie od ostatniej próbki historii,
+  // a przyrost – od chwili tego pomiaru (nie od teraz): czas od pomiaru do
+  // teraz też mógł zużywać limit.
   const used = Math.max(m.used, s[s.length - 1][1]);
-  const projected = Math.min(100, used + perDay * (m.reset - now) / DAY);
+  const since = Math.min(m.at, s[s.length - 1][0]);
+  const projected = Math.min(100, used + perDay * (m.reset - since) / DAY);
   const reserve = 100 - p.buffer - projected;
   const numbers = {
     ...withReset,
@@ -280,26 +331,74 @@ function forecastRaw(
   return { ok: true, ...numbers };
 }
 
-/** Okno z rolą `ograniczenie`: tylko nie może być bliskie wyczerpania. */
+/**
+ * Okno-ograniczenie: musi mieć zapas ponad bufor. Wymaga wiarygodnego,
+ * przyszłego terminu resetu i kilku kolejnych próbek z tym samym resetem bez
+ * przerwy – pojedynczy świeży odczyt nie zatwierdza sygnału. Wyczerpane tylko
+ * wtedy, gdy zużycie sięga bufora; mniej zapasu niż próg to brak nadwyżki.
+ */
 export function limit(
+  seg: Segment | undefined,
   measure: MeasureResult,
   now: number,
   p: Params,
 ): Forecast {
-  if (!measure.ok) {
-    return withState({ ok: false, reason: measure.reason }, false, p);
-  }
+  return withState(limitRaw(seg, measure, now, p), measure.ok, p);
+}
+
+function limitRaw(
+  seg: Segment | undefined,
+  measure: MeasureResult,
+  now: number,
+  p: Params,
+): Raw {
+  if (!measure.ok) return { ok: false, reason: measure.reason };
   const m = measure.measure;
-  const available = 100 - p.buffer - m.used;
-  const out: Raw = {
-    ok: available >= p.threshold,
-    used: m.used,
-    reserve: round1(available),
-    ...(m.reset !== null && m.reset > now ? { reset: m.reset } : {}),
-  };
-  if (!out.ok) {
-    out.reason =
-      `ograniczenie wyczerpane (${m.used}% zużyte, zostaje ${out.reserve} pp ponad bufor)`;
+  const available = round1(100 - p.buffer - m.used);
+  const base = { used: m.used, reserve: available };
+  if (m.reset === null) {
+    return { ok: false, unknown: true, reason: "brak terminu resetu", ...base };
   }
-  return { ...out, state: out.ok ? "nadwyzka" : "wyczerpane" };
+  if (m.reset <= now) {
+    return {
+      ok: false,
+      unknown: true,
+      reason: "termin resetu minął, czekam na nowy odczyt",
+      ...base,
+    };
+  }
+  const withReset = { ...base, reset: m.reset };
+  if (m.used >= 100 - p.buffer) {
+    return {
+      ok: false,
+      reason:
+        `ograniczenie wyczerpane (${m.used}% zużyte, bufor ${p.buffer} pp)`,
+      ...withReset,
+    };
+  }
+  const same = seg && Math.abs(seg.reset - m.reset) <= RESET_TOLERANCE_MS
+    ? seg.samples
+    : [];
+  const recent = same.slice(-p.limitSamples);
+  const steady = recent.length >= p.limitSamples &&
+    recent.every((x, i) => i === 0 || x[0] - recent[i - 1][0] <= p.gapMs) &&
+    now - recent[recent.length - 1][0] <= p.gapMs;
+  if (!steady) {
+    return {
+      ok: false,
+      reason: `za mało kolejnych próbek z tym terminem resetu (${
+        Math.min(same.length, p.limitSamples)
+      } z ${p.limitSamples})`,
+      ...withReset,
+    };
+  }
+  if (available < p.threshold) {
+    return {
+      ok: false,
+      reason:
+        `za mało zapasu w ograniczeniu (${available} pp ponad bufor < próg ${p.threshold})`,
+      ...withReset,
+    };
+  }
+  return { ok: true, ...withReset };
 }

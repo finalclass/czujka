@@ -199,6 +199,13 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
   const usesJev = filters.some((f) =>
     (f as Record<string, unknown>)?.typ === "jev"
   );
+  if (usesJev && built.source.noModelFilters) {
+    throw new ConfigError(
+      `zrodlo ${
+        String((r.zrodlo as Record<string, unknown>).typ)
+      }: filtr jev wywołuje model – przy tym źródle niedozwolony (sygnał nie może kosztować wywołań modeli)`,
+    );
+  }
   return {
     id: `${bot}/${r.nazwa}`,
     thread: r.watek,

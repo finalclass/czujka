@@ -754,8 +754,21 @@ export class Daemon {
       next.error = `przerwano w połowie porcji: ${message(result.error)}`;
       this.log(`${watch.id}: ${next.error} (${failures}. z rzędu)`);
     }
-    if (matches.length || notes.length) {
-      const id = await deliveryId(watch.id, { ...result, notes });
+    // Źródło z osobnymi elementami (np. sygnały limitów): każdy element to
+    // osobne wybudzenie z własnym terminem ważności i danymi do ponownej oceny.
+    const separate = watch.source.separate === true && matches.length > 0;
+    const groups = separate
+      ? matches.map((m) => [m])
+      : matches.length || notes.length
+      ? [matches]
+      : [];
+    for (const group of groups) {
+      const part = separate
+        ? { ...result, items: group.map((m) => m.item), notes }
+        : { ...result, notes };
+      const id = await deliveryId(watch.id, part);
+      const expires = separate ? group[0].item.expires : result.expires;
+      const check = separate ? group[0].item.check : undefined;
       if (!this.state.deliveries.some((d) => d.id === id)) {
         this.state.deliveries.push({
           id,
@@ -765,7 +778,7 @@ export class Daemon {
             deliveryId: id,
             instruction: watch.instruction,
             origin: result.origin,
-            matches,
+            matches: group,
             notes,
             more: result.more,
             heading: result.heading,
@@ -773,12 +786,13 @@ export class Daemon {
           created: this.now(),
           attempts: 0,
           next: this.now(),
-          ...(result.expires !== undefined ? { expires: result.expires } : {}),
+          ...(expires !== undefined ? { expires } : {}),
+          ...(check !== undefined ? { check } : {}),
         });
       }
       next.lastWake = at;
       this.log(
-        `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${matches.length})`,
+        `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${group.length})`,
       );
     }
     // Kursor i kolejka w jednym zapisie; wysyłka dopiero po nim.
@@ -815,6 +829,24 @@ export class Daemon {
         if (!(await this.fresh(botOf(delivery.watch)))) continue;
         const watch = this.current(delivery.watch);
         if (!watch || this.quietUntil(watch)) continue;
+        // Sygnał zależny od stanu (np. nadwyżka limitów) sprawdzany ponownie
+        // tuż przed każdą próbą: nieaktualny jest wycofywany, nie wysyłany.
+        if (delivery.check !== undefined) {
+          const reason = watch.source.revalidate
+            ? await watch.source.revalidate(delivery.check)
+            : "źródło czujki nie potwierdza już tego sygnału";
+          if (reason !== null) {
+            this.state.deliveries = this.state.deliveries.filter((d) =>
+              d.id !== delivery.id
+            );
+            this.durable.delete(delivery.id);
+            this.log(
+              `${delivery.watch}: wybudzenie ${delivery.id} wycofane przed doręczeniem: ${reason}`,
+            );
+            await this.persist();
+            continue;
+          }
+        }
         await this.options.wake(
           watch.thread,
           redact(delivery.text),

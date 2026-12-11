@@ -2,8 +2,13 @@
  * Źródło `limity`: co przebieg zbiera bieżące limity subskrypcji z kolektorów,
  * dopisuje próbki do trwałej historii (próbki nie budzą bota) i budzi wątek
  * tylko wtedy, gdy ostrożna prognoza pokazuje realną nadwyżkę przed resetem w
- * puli, która ma przypisane dozwolone typy pracy. To wyłącznie rekomendacja:
- * czujka niczego nie uruchamia.
+ * fizycznym oknie budżetu, z którego korzysta co najmniej jeden zakres modeli
+ * z dozwolonymi typami pracy. To wyłącznie rekomendacja: czujka niczego nie
+ * uruchamia.
+ *
+ * Fizyczne okno jest opisane raz; zakresy (pule) tylko się do niego odwołują.
+ * Jeden sygnał = jedno okno budżetu, budżet podany raz, lista zakresów, które
+ * mogą z niego korzystać (zakres z wyczerpanym własnym ograniczeniem odpada).
  */
 import { digest } from "../hash.ts";
 import {
@@ -11,6 +16,7 @@ import {
   type LimitsConfig,
   parseLimitsConfig,
   type PoolConfig,
+  type WindowConfig,
 } from "../limity/konfig.ts";
 import {
   type CacheDeps,
@@ -45,17 +51,31 @@ export interface LimitsDeps {
   /** Identyfikator czujki (nazwa pliku historii). */
   watchId?: string;
   cache?: CacheDeps;
+  /** Odczyt pliku logowania kolektora usage (w testach atrapa). */
+  readLoginFile?: (path: string) => Promise<string>;
+  /** Rozwiązanie dowiązań katalogu cache (wykrywanie tego samego źródła). */
+  realPath?: (path: string) => Promise<string>;
 }
 
+/** Ostatnia zgłoszona okazja w oknie budżetu. */
 interface Signal {
+  /** Tożsamość okna, dla której zgłoszono. */
+  identity: string;
   at: number;
   reset: number;
+  /** Zgłoszony budżet (pp). */
+  budget: number;
+  /** Zgłoszone zakresy. */
+  scopes: string[];
 }
 
 interface Cursor {
-  /** Ostatni sygnał dla `<pula>/<okno>`. */
+  /** Klucz: nazwa okna budżetu. */
   signals: Record<string, Signal>;
 }
+
+const finite = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v);
 
 function asCursor(value: unknown): Cursor {
   const out: Cursor = { signals: {} };
@@ -65,9 +85,18 @@ function asCursor(value: unknown): Cursor {
   for (const [key, s] of Object.entries(signals)) {
     const sig = s as Record<string, unknown>;
     if (
-      typeof sig?.at === "number" && Number.isFinite(sig.at) &&
-      typeof sig.reset === "number" && Number.isFinite(sig.reset)
-    ) out.signals[key] = { at: sig.at, reset: sig.reset };
+      typeof sig?.identity === "string" && finite(sig.at) &&
+      finite(sig.reset) && finite(sig.budget) && Array.isArray(sig.scopes) &&
+      sig.scopes.every((x) => typeof x === "string")
+    ) {
+      out.signals[key] = {
+        identity: sig.identity,
+        at: sig.at,
+        reset: sig.reset,
+        budget: sig.budget,
+        scopes: sig.scopes as string[],
+      };
+    }
   }
   return out;
 }
@@ -75,17 +104,33 @@ function asCursor(value: unknown): Cursor {
 const iso = (ms: number) => new Date(ms).toISOString().slice(0, 16) + "Z";
 const hours = (ms: number) => Math.round(ms / 360_000) / 10;
 
+export interface WindowAssessment {
+  window: WindowConfig;
+  result: Forecast;
+}
+
 export interface PoolAssessment {
   pool: PoolConfig;
-  windows: { name: string; role: string; result: Forecast }[];
-  /** Pula daje sygnał (przed deduplikacją). */
+  budget?: WindowAssessment;
+  constraints: WindowAssessment[];
+  /** Zakres może korzystać z nadwyżki swojego okna budżetu. */
   surplus: boolean;
   /**
-   * Stan puli. `nieznany` (brak wiarygodnego pomiaru) jest jawnie odróżniony
+   * Stan zakresu. `nieznany` (brak wiarygodnego pomiaru) jest jawnie odróżniony
    * od `wyczerpane` i od `nadwyzka`; w stanie nieznanym nigdy nie ma sugestii.
    */
   state: PoolState;
   reason?: string;
+}
+
+/** Okazja: jedno okno budżetu z nadwyżką i zakresy, które mogą z niej korzystać. */
+export interface Opportunity {
+  window: WindowAssessment;
+  pools: PoolAssessment[];
+  /** Pominięte zakresy tego okna (np. wyczerpane własne ograniczenie). */
+  skipped: PoolAssessment[];
+  /** Budżet (pp) do resetu, wspólny dla wszystkich zakresów. */
+  budget: number;
 }
 
 export type PoolState = WindowState | "bez-sygnalow";
@@ -99,79 +144,163 @@ const STATE_LABEL: Record<PoolState, string> = {
 };
 
 /** Najpierw pewny fakt wyczerpania, potem niewiedza, potem brak nadwyżki. */
-function poolState(windows: { result: Forecast }[]): WindowState {
+function worstState(windows: WindowAssessment[]): WindowState {
   for (const s of ["wyczerpane", "nieznany", "brak"] as const) {
     if (windows.some((w) => w.result.state === s)) return s;
   }
   return "nadwyzka";
 }
 
-export function assessPool(
-  pool: PoolConfig,
+/** Ocena każdego fizycznego okna (raz, niezależnie od liczby zakresów). */
+export function assessWindows(
+  config: LimitsConfig,
   history: History,
   readings: Map<string, Reading[]>,
   now: number,
-  config: LimitsConfig,
-): PoolAssessment {
+): Map<string, WindowAssessment> {
   const p = config.params;
-  const windows = pool.windows.map((w) => {
+  const out = new Map<string, WindowAssessment>();
+  for (const w of config.windows) {
     const list = w.measures.flatMap((m) =>
       readings.get(`${m.collector}:${m.key}`) ?? []
     );
     const measure = combine(list, now, p);
-    const wh = history.windows[`${pool.name}/${w.name}`];
-    const result = w.role === "prognoza"
-      ? forecast(wh?.current, wh?.closed ?? [], measure, now, p)
-      : limit(measure, now, p);
-    return { name: w.name, role: w.role, result };
-  });
-  let reason: string | undefined;
-  let state: PoolState = poolState(windows);
+    const wh = history.windows[w.name];
+    const own = wh?.identity === w.identity ? wh : undefined;
+    const result = w.role === "budzet"
+      ? forecast(own?.current, own?.closed ?? [], measure, now, p)
+      : limit(own?.current, measure, now, p);
+    out.set(w.name, { window: w, result });
+  }
+  return out;
+}
+
+export function assessPool(
+  pool: PoolConfig,
+  windows: Map<string, WindowAssessment>,
+): PoolAssessment {
   if (pool.kind !== "subskrypcja") {
-    state = "bez-sygnalow";
-    reason = pool.kind === "przedplata"
-      ? "środki przedpłacone: bez sygnałów"
-      : "płatne API: bez sygnałów";
-  } else {
-    const bad = windows.find((w) => w.result.state === state && !w.result.ok);
-    if (bad) reason = `${bad.name}: ${bad.result.reason}`;
-    else if (!pool.work.length) {
-      reason = "brak przypisanych typów pracy: bez sugestii i bez sygnału";
-    }
+    return {
+      pool,
+      constraints: [],
+      surplus: false,
+      state: "bez-sygnalow",
+      reason: pool.kind === "przedplata"
+        ? "środki przedpłacone: bez sygnałów"
+        : "płatne API: bez sygnałów",
+    };
+  }
+  const budget = windows.get(pool.budget!)!;
+  const constraints = pool.constraints.map((c) => windows.get(c)!);
+  const all = [budget, ...constraints];
+  const state = worstState(all);
+  let reason: string | undefined;
+  const bad = all.find((w) => w.result.state === state && !w.result.ok);
+  if (bad) reason = `${bad.window.name}: ${bad.result.reason}`;
+  else if (!pool.work.length) {
+    reason = "brak przypisanych typów pracy: bez sugestii i bez sygnału";
   }
   return {
     pool,
-    windows,
+    budget,
+    constraints,
     surplus: !reason && state === "nadwyzka",
     state,
     ...(reason ? { reason } : {}),
   };
 }
 
-function statusLines(a: PoolAssessment, now: number): string[] {
-  const head = `${a.pool.name} (${a.pool.kind}; ${a.pool.hosts.join(", ")}): ${
-    STATE_LABEL[a.state]
-  }${a.reason ? ` – ${a.reason}` : ""}`;
+/** Okazje pogrupowane po oknie budżetu: budżet okna podany raz. */
+export function opportunities(
+  windows: Map<string, WindowAssessment>,
+  pools: PoolAssessment[],
+): Opportunity[] {
+  const out: Opportunity[] = [];
+  for (const w of windows.values()) {
+    if (w.window.role !== "budzet" || !w.result.ok) continue;
+    const users = pools.filter((a) => a.pool.budget === w.window.name);
+    const ok = users.filter((a) => a.surplus);
+    if (!ok.length) continue;
+    out.push({
+      window: w,
+      pools: ok,
+      skipped: users.filter((a) => !a.surplus),
+      budget: Math.floor(w.result.reserve!),
+    });
+  }
+  return out;
+}
+
+function windowLine(w: WindowAssessment, now: number): string {
+  const r = w.result;
+  return `${w.window.name} [${w.window.role}, ${
+    STATE_LABEL[r.state].toLowerCase()
+  }]: ${r.used === undefined ? "—" : `${r.used}%`}, reset ${
+    r.reset ? `${iso(r.reset)} (za ${hours(r.reset - now)} h)` : "—"
+  }${r.ratePerDay !== undefined ? `, tempo ${r.ratePerDay} pp/dobę` : ""}${
+    r.projected !== undefined ? `, prognoza ${r.projected}%` : ""
+  }${r.reserve !== undefined ? `, rezerwa ${r.reserve} pp` : ""}${
+    r.historyHours !== undefined
+      ? `, historia ${r.historyHours} h (pokrycie ${r.coverage})`
+      : ""
+  }${r.ok ? "" : ` – ${r.reason}`}`;
+}
+
+function statusLines(
+  windows: Map<string, WindowAssessment>,
+  pools: PoolAssessment[],
+  now: number,
+): string[] {
   return [
-    head,
-    ...a.windows.map(({ name, role, result: r }) =>
-      `  ${name} [${role}, ${STATE_LABEL[r.state].toLowerCase()}]: ${
-        r.used === undefined ? "—" : `${r.used}%`
-      }, reset ${
-        r.reset ? `${iso(r.reset)} (za ${hours(r.reset - now)} h)` : "—"
-      }${r.ratePerDay !== undefined ? `, tempo ${r.ratePerDay} pp/dobę` : ""}${
-        r.projected !== undefined ? `, prognoza ${r.projected}%` : ""
-      }${r.reserve !== undefined ? `, rezerwa ${r.reserve} pp` : ""}${
-        r.historyHours !== undefined
-          ? `, historia ${r.historyHours} h (pokrycie ${r.coverage})`
+    "okna:",
+    ...[...windows.values()].map((w) => `  ${windowLine(w, now)}`),
+    "zakresy:",
+    ...pools.map((a) =>
+      `  ${a.pool.name} (${a.pool.kind}; ${a.pool.hosts.join(", ")}${
+        a.pool.budget
+          ? `; budżet ${a.pool.budget}${
+            a.pool.constraints.length
+              ? `, ograniczenia ${a.pool.constraints.join(", ")}`
+              : ""
+          }`
           : ""
-      }${r.ok ? "" : ` – ${r.reason}`}`
+      }): ${STATE_LABEL[a.state]}${a.reason ? ` – ${a.reason}` : ""}`
     ),
   ];
 }
 
+/** Dane do ponownej oceny okazji tuż przed wysyłką. */
+interface Check {
+  window: string;
+  identity: string;
+  reset: number;
+  budget: number;
+  scopes: string[];
+}
+
+function parseCheck(text: string): Check | null {
+  try {
+    const c = JSON.parse(text);
+    return typeof c?.window === "string" && typeof c.identity === "string" &&
+        finite(c.reset) && finite(c.budget) && Array.isArray(c.scopes) &&
+        c.scopes.every((x: unknown) => typeof x === "string")
+      ? c
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+interface Assessment {
+  windows: Map<string, WindowAssessment>;
+  pools: PoolAssessment[];
+  found: Opportunity[];
+}
+
 export class LimitsSource implements Source {
   readonly description: string;
+  readonly separate = true;
+  readonly noModelFilters = true;
   private readonly now: () => number;
   private file?: Promise<HistoryFile | undefined>;
   /** Historia w pamięci, gdy nie ma katalogu danych. */
@@ -184,7 +313,9 @@ export class LimitsSource implements Source {
     this.now = deps.now ?? Date.now;
     this.description = `limity: kolektory ${
       config.collectors.map((c) => c.name).join(", ")
-    }; pule ${config.pools.map((p) => p.name).join(", ")}`;
+    }; okna ${config.windows.map((w) => w.name).join(", ")}; zakresy ${
+      config.pools.map((p) => p.name).join(", ")
+    }`;
   }
 
   private store(): Promise<HistoryFile | undefined> {
@@ -196,13 +327,39 @@ export class LimitsSource implements Source {
     return file ? await file.load() : this.memory;
   }
 
-  private async collect(c: Collector): Promise<CollectorResult> {
+  private async collect(c: Collector, now: number): Promise<CollectorResult> {
     return c.type === "cache"
-      ? await collectCache(c, this.deps.cache)
-      : await collectUsage(c, {
+      ? await collectCache(c, now, this.deps.cache)
+      : await collectUsage(c, now, {
         secret: this.deps.secret,
         fetch: this.deps.fetch,
+        readTextFile: this.deps.readLoginFile,
       });
+  }
+
+  /**
+   * Dwa kolektory cache wskazujące (np. przez dowiązanie) ten sam katalog to
+   * jedno źródło: drugi dostaje błąd i nie daje odczytów.
+   */
+  private async sameSources(results: CollectorResult[]): Promise<void> {
+    const real = this.deps.realPath ?? Deno.realPath;
+    const seen = new Map<string, string>();
+    for (const c of this.config.collectors) {
+      if (c.type !== "cache") continue;
+      let path: string;
+      try {
+        path = await real(c.dir);
+      } catch {
+        continue;
+      }
+      const other = seen.get(path);
+      const r = results.find((x) => x.name === c.name)!;
+      if (other) {
+        r.readings = [];
+        r.error =
+          `to samo źródło co kolektor ${other} (jedno źródło czytamy raz)`;
+      } else seen.set(path, c.name);
+    }
   }
 
   /** Zbiera odczyty i dopisuje próbki do `history` (w miejscu). */
@@ -211,11 +368,17 @@ export class LimitsSource implements Source {
     now: number,
   ): Promise<Map<string, Reading[]>> {
     const results = await Promise.all(
-      this.config.collectors.map((c) => this.collect(c)),
+      this.config.collectors.map((c) => this.collect(c, now)),
     );
+    await this.sameSources(results);
     const readings = new Map<string, Reading[]>();
     for (const r of results) {
       const prev = history.collectors[r.name];
+      const reliable = r.readings.filter((x) => !x.stale && x.measuredAt <= now)
+        .map((x) => x.measuredAt);
+      const newest = reliable.length
+        ? Math.max(...reliable, prev?.newest ?? 0)
+        : prev?.newest;
       history.collectors[r.name] = {
         lastTry: now,
         ...(r.error ? {} : { lastOk: now }),
@@ -224,29 +387,36 @@ export class LimitsSource implements Source {
           : {}),
         discovered: r.discovered.slice(0, 40),
         readings: r.readings.length,
+        ...(newest !== undefined ? { newest } : {}),
       };
       for (const reading of r.readings) {
-        readings.set(reading.ref, [reading]);
+        const list = readings.get(reading.ref) ?? [];
+        list.push(reading);
+        readings.set(reading.ref, list);
       }
     }
     const p = this.config.params;
-    for (const pool of this.config.pools) {
-      for (const w of pool.windows) {
-        if (w.role !== "prognoza") continue;
-        const m = combine(
-          w.measures.flatMap((x) =>
-            readings.get(`${x.collector}:${x.key}`) ?? []
-          ),
-          now,
-          p,
-        );
-        if (!m.ok || m.measure.reset === null || m.measure.reset <= now) {
-          continue;
-        }
-        const key = `${pool.name}/${w.name}`;
-        const wh = history.windows[key] ??= { closed: [] };
-        addSample(wh, m.measure.at, m.measure.used, m.measure.reset);
+    const names = new Set(this.config.windows.map((w) => w.name));
+    for (const key of Object.keys(history.windows)) {
+      if (!names.has(key)) delete history.windows[key];
+    }
+    for (const w of this.config.windows) {
+      // Historia należy do tożsamości okna: inne źródło = zimny start.
+      let wh = history.windows[w.name];
+      if (!wh || wh.identity !== w.identity) {
+        wh = history.windows[w.name] = { identity: w.identity, closed: [] };
       }
+      const m = combine(
+        w.measures.flatMap((x) =>
+          readings.get(`${x.collector}:${x.key}`) ?? []
+        ),
+        now,
+        p,
+      );
+      if (!m.ok || m.measure.reset === null || m.measure.reset <= now) {
+        continue;
+      }
+      addSample(wh, m.measure.at, m.measure.used, m.measure.reset);
     }
     return readings;
   }
@@ -255,135 +425,179 @@ export class LimitsSource implements Source {
     history: History,
     readings: Map<string, Reading[]>,
     now: number,
-  ): PoolAssessment[] {
-    return this.config.pools.map((pool) =>
-      assessPool(pool, history, readings, now, this.config)
-    );
+  ): Assessment {
+    const windows = assessWindows(this.config, history, readings, now);
+    const pools = this.config.pools.map((p) => assessPool(p, windows));
+    return { windows, pools, found: opportunities(windows, pools) };
   }
 
-  private item(
-    a: PoolAssessment,
-    now: number,
-  ): { item: Item; expires: number } {
+  private expires(o: Opportunity, now: number): number {
+    const resets = [
+      o.window.result.reset!,
+      ...o.pools.flatMap((a) =>
+        a.constraints.flatMap((c) => c.result.reset ?? [])
+      ),
+    ];
+    return Math.min(now + this.config.params.validityMs, ...resets);
+  }
+
+  private item(o: Opportunity, now: number): Item {
     const p = this.config.params;
-    const forecasts = a.windows.filter((w) => w.role === "prognoza");
-    const limits = a.windows.filter((w) => w.role === "ograniczenie");
-    const resets = a.windows.flatMap((w) => w.result.reset ?? []);
-    const expires = Math.min(now + p.validityMs, ...resets);
-    const tight = forecasts.reduce((x, y) =>
-      (y.result.reserve ?? 0) < (x.result.reserve ?? 0) ? y : x
-    );
+    const w = o.window;
+    const r = w.result;
+    const expires = this.expires(o, now);
     const fields: Record<string, string> = {
-      modele: a.pool.models,
-      hosty: a.pool.hosts.join(", "),
-    };
-    for (const w of forecasts) {
-      const r = w.result;
-      fields[`okno ${w.name}`] = `zużyte ${r.used}%, reset ${
-        iso(r.reset!)
-      } (za ${
+      okno: `${w.window.name}: zużyte ${r.used}%, reset ${iso(r.reset!)} (za ${
         hours(r.reset! - now)
-      } h), tempo ${r.ratePerDay} pp/dobę (z zapasem ×${p.margin}), prognoza przy resecie ${r.projected}%, rezerwa ${r.reserve} pp ponad bufor ${p.buffer} pp`;
+      } h), tempo ${r.ratePerDay} pp/dobę (z zapasem ×${p.margin}), prognoza przy resecie ${r.projected}%, rezerwa ${r.reserve} pp ponad bufor ${p.buffer} pp`,
+      budzet:
+        `najwyżej ${o.budget} pp okna ${w.window.name} do resetu – łącznie dla wszystkich zakresów poniżej (budżetu nie mnoży się przez liczbę zakresów)`,
+    };
+    for (const a of o.pools) {
+      const limits = a.constraints.map((c) =>
+        `${c.window.name} zużyte ${c.result.used}%, najwyżej ${c.result.reserve} pp ponad bufor${
+          c.result.reset ? ` do ${iso(c.result.reset)}` : ""
+        }`
+      );
+      fields[`zakres ${a.pool.name}`] = `${a.pool.models}; hosty: ${
+        a.pool.hosts.join(", ")
+      }; prace: ${a.pool.work.join(" | ")} (tylko te typy pracy)${
+        limits.length ? `; ograniczenia: ${limits.join("; ")}` : ""
+      }`;
     }
-    for (const w of limits) {
-      const r = w.result;
-      fields[`ograniczenie ${w.name}`] = `zużyte ${r.used}%${
-        r.reset ? `, reset ${iso(r.reset)}` : ""
-      }; w tym oknie najwyżej ${r.reserve} pp ponad bufor`;
+    if (o.skipped.length) {
+      fields.pominiete = o.skipped.map((a) =>
+        `${a.pool.name} (${a.reason ?? STATE_LABEL[a.state]})`
+      ).join("; ");
     }
-    fields.budzet = `najwyżej ${
-      Math.floor(tight.result.reserve!)
-    } pp okna ${tight.name} do resetu${
-      limits.length ? "; nie przekraczaj też ograniczeń powyżej" : ""
-    }; okien się nie sumuje`;
-    fields.prace = `${a.pool.work.join(" | ")} (tylko te typy pracy)`;
     fields.wazny_do = iso(expires);
+    const check: Check = {
+      window: w.window.name,
+      identity: w.window.identity,
+      reset: r.reset!,
+      budget: o.budget,
+      scopes: o.pools.map((a) => a.pool.name),
+    };
     return {
-      item: { ref: `pula ${a.pool.name}`, fields, text: "" },
+      ref: `okno ${w.window.name} (reset ${
+        iso(r.reset!)
+      }, budżet ${o.budget} pp)`,
+      fields,
+      text: "",
       expires,
+      check: JSON.stringify(check),
     };
   }
 
-  private result(
-    signals: { item: Item; expires: number }[],
-    cursor: Cursor,
-  ): PollResult {
-    const expires = signals.length
-      ? Math.min(...signals.map((s) => s.expires))
-      : undefined;
-    return {
-      items: signals.map((s) => s.item),
-      cursor,
-      notes: [],
-      more: false,
-      heading: "Nadwyżka limitów przed resetem",
-      ...(expires !== undefined
-        ? {
-          expires,
-          info: [
-            `Sygnał ważny do ${
-              iso(expires)
-            }. Przed rozpoczęciem pracy ponownie sprawdź świeży odczyt limitu tej puli (zużycie i termin resetu). Nie zaczynaj, jeśli termin ważności minął, reset się zmienił albo zużycie przekracza podane wartości. To tylko rekomendacja; czujka niczego nie uruchamia.`,
-          ],
-        }
-        : {}),
-    };
+  /** Czy okazja jest nowa wobec ostatniego zgłoszenia w tym oknie. */
+  private fresh(o: Opportunity, prev: Signal | undefined, now: number) {
+    const p = this.config.params;
+    const reset = o.window.result.reset!;
+    if (
+      !prev || prev.identity !== o.window.window.identity ||
+      Math.abs(prev.reset - reset) > RESET_TOLERANCE_MS
+    ) return true;
+    // Ta sama okazja nie wraca; istotna zmiana (wzrost budżetu o co najmniej
+    // `zmiana` pp albo nowy zakres) – najwcześniej po odstępie.
+    if (now - prev.at < p.spacingMs) return false;
+    return o.budget - prev.budget >= p.change ||
+      o.pools.some((a) => !prev.scopes.includes(a.pool.name));
   }
 
   async poll(cursor: unknown): Promise<PollResult> {
     const now = this.now();
     const history = await this.load();
     const readings = await this.gather(history, now);
-    const assessments = this.assess(history, readings, now);
+    const { windows, pools, found } = this.assess(history, readings, now);
     const prev = asCursor(cursor);
     const next: Cursor = { signals: {} };
-    // Zapamiętane sygnały tylko do ich resetu.
+    // Zapamiętane zgłoszenia tylko do resetu i tylko dla bieżącej tożsamości.
     for (const [key, s] of Object.entries(prev.signals)) {
-      if (s.reset > now) next.signals[key] = s;
+      const w = this.config.windows.find((x) => x.name === key);
+      if (s.reset > now && w?.identity === s.identity) next.signals[key] = s;
     }
-    const signals: { item: Item; expires: number }[] = [];
-    const spacing = this.config.params.spacingMs;
-    for (const a of assessments) {
-      if (!a.surplus) continue;
-      const windows = a.windows.filter((w) => w.role === "prognoza");
-      const repeated = windows.every((w) => {
-        const s = prev.signals[`${a.pool.name}/${w.name}`];
-        return s && now - s.at < spacing &&
-          Math.abs(s.reset - w.result.reset!) <= RESET_TOLERANCE_MS;
-      });
-      if (repeated) continue;
-      signals.push(this.item(a, now));
-      for (const w of windows) {
-        next.signals[`${a.pool.name}/${w.name}`] = {
-          at: now,
-          reset: w.result.reset!,
-        };
-      }
+    const items: Item[] = [];
+    for (const o of found) {
+      const key = o.window.window.name;
+      if (!this.fresh(o, next.signals[key], now)) continue;
+      items.push(this.item(o, now));
+      next.signals[key] = {
+        identity: o.window.window.identity,
+        at: now,
+        reset: o.window.result.reset!,
+        budget: o.budget,
+        scopes: o.pools.map((a) => a.pool.name),
+      };
     }
-    history.assessments = Object.fromEntries(
-      assessments.map((a) => [a.pool.name, statusLines(a, now)]),
-    );
+    history.assessments = { status: statusLines(windows, pools, now) };
     history.assessedAt = now;
     await (await this.store())?.save(history);
-    return this.result(signals, next);
+    return {
+      items,
+      cursor: next,
+      notes: [],
+      more: false,
+      heading: "Nadwyżka limitów przed resetem",
+      ...(items.length
+        ? {
+          info: [
+            "Każdy sygnał ma termin ważności (wazny_do). Przed rozpoczęciem pracy ponownie sprawdź świeży odczyt limitu tego okna (zużycie i termin resetu). Nie zaczynaj, jeśli termin ważności minął, reset się zmienił albo zużycie przekracza podane wartości. Budżet okna jest jeden dla wszystkich wymienionych zakresów. To tylko rekomendacja; czujka niczego nie uruchamia.",
+          ],
+        }
+        : {}),
+    };
+  }
+
+  /**
+   * Tuż przed wysyłką (także przy ponowieniu po awarii): świeży odczyt i ocena
+   * na kopii historii (bez zapisu). Powód wycofania albo `null`.
+   */
+  async revalidate(text: string): Promise<string | null> {
+    const check = parseCheck(text);
+    if (!check) return "nieczytelne dane sygnału";
+    const now = this.now();
+    const history = structuredClone(await this.load());
+    const readings = await this.gather(history, now);
+    const { windows, found } = this.assess(history, readings, now);
+    const w = windows.get(check.window);
+    if (!w || w.window.identity !== check.identity) {
+      return `zmieniło się źródło okna ${check.window}`;
+    }
+    const o = found.find((x) => x.window.window.name === check.window);
+    if (!o) {
+      return `okno ${check.window} nie ma już nadwyżki (${
+        w.result.ok ? "żaden zakres nie ma zapasu" : w.result.reason
+      })`;
+    }
+    if (Math.abs(o.window.result.reset! - check.reset) > RESET_TOLERANCE_MS) {
+      return `zmienił się termin resetu okna ${check.window}`;
+    }
+    // Drobny spadek (poniżej progu `zmiana`) to szum tempa, nie powód do
+    // wycofania: bot i tak sprawdza świeży odczyt przed pracą.
+    if (check.budget - o.budget >= this.config.params.change) {
+      return `budżet okna ${check.window} spadł z ${check.budget} do ${o.budget} pp`;
+    }
+    const lost = check.scopes.filter((s) =>
+      !o.pools.some((a) => a.pool.name === s)
+    );
+    if (lost.length) return `zakres ${lost.join(", ")} stracił zapas`;
+    return null;
   }
 
   /**
    * Próba na sucho (`czujka-botow test`): bieżące odczyty i zapisana historia,
-   * bez zapisu i bez deduplikacji. Zwraca pule, które dałyby sygnał teraz.
+   * bez zapisu i bez deduplikacji. Zwraca okazje, które dałyby sygnał teraz.
    */
   async dryRun(): Promise<{ items: Item[]; lines: string[] }> {
     const now = this.now();
     const history = structuredClone(await this.load());
     const readings = await this.gather(history, now);
-    const assessments = this.assess(history, readings, now);
+    const { windows, pools, found } = this.assess(history, readings, now);
     return {
-      items: assessments.filter((a) => a.surplus).map((a) =>
-        this.item(a, now).item
-      ),
+      items: found.map((o) => this.item(o, now)),
       lines: [
         ...this.collectorLines(history, now),
-        ...assessments.flatMap((a) => statusLines(a, now)),
+        ...statusLines(windows, pools, now),
       ],
     };
   }
@@ -400,14 +614,14 @@ export class LimitsSource implements Source {
     );
   }
 
-  /** Katalogi czytane poza katalogiem botów (do uprawnień usługi). */
+  /** Ścieżki czytane poza katalogiem botów (do uprawnień usługi). */
   readPaths(): string[] {
     return this.config.collectors.flatMap((c) =>
-      c.type === "cache" ? [c.dir] : []
+      c.type === "cache" ? [c.dir] : c.auth.type === "plik" ? [c.auth.path] : []
     );
   }
 
-  /** Zdrowie kolektorów i ostatnia ocena pul z zapisanej historii (bez sieci). */
+  /** Zdrowie kolektorów i ostatnia ocena z zapisanej historii (bez sieci). */
   async report(): Promise<string[]> {
     const now = this.now();
     let history: History;
@@ -422,16 +636,18 @@ export class LimitsSource implements Source {
     }
     const lines = this.collectorLines(history, now);
     if (history.assessedAt) {
-      lines.push(`ocena pul z ${iso(history.assessedAt)}:`);
-      for (const pool of this.config.pools) {
-        for (const line of history.assessments[pool.name] ?? []) {
-          lines.push(`  ${line}`);
-        }
+      lines.push(`ocena z ${iso(history.assessedAt)}:`);
+      for (const line of history.assessments.status ?? []) {
+        lines.push(`  ${line}`);
       }
-    } else lines.push("pule: jeszcze nie oceniane");
+    } else lines.push("okna i zakresy: jeszcze nie oceniane");
     return lines;
   }
 
+  /**
+   * Osobno stan odczytu (czy plik/odpowiedź dało się przeczytać) i wiek
+   * najnowszego wiarygodnego pomiaru: udany odczyt starych danych to PROBLEM.
+   */
   private collectorLines(history: History, now: number): string[] {
     const fresh = this.config.params.freshMs;
     const lines: string[] = [];
@@ -441,13 +657,22 @@ export class LimitsSource implements Source {
         lines.push(`kolektor ${c.name} (${c.type}): jeszcze nie uruchomiony`);
         continue;
       }
-      const ok = h.lastOk !== undefined && now - h.lastOk <= fresh && !h.error;
+      const read = !h.error && h.lastOk !== undefined && h.lastOk === h.lastTry;
+      const measured = h.newest !== undefined && now - h.newest <= fresh;
       lines.push(
         `kolektor ${c.name} (${c.type}): ${
-          ok ? "zdrowy" : "PROBLEM"
-        }; ostatnia próba ${iso(h.lastTry)}, ostatni sukces ${
+          read && measured ? "zdrowy" : "PROBLEM"
+        }; odczyt ${read ? "udany" : "nieudany"} (ostatnia próba ${
+          iso(h.lastTry)
+        }, ostatni sukces ${
           h.lastOk ? iso(h.lastOk) : "—"
-        }, odczytów okien ${h.readings}${h.error ? `; błąd: ${h.error}` : ""}`,
+        }); najnowszy wiarygodny pomiar ${
+          h.newest === undefined
+            ? "— (brak)"
+            : `${iso(h.newest)} (${
+              Math.round((now - h.newest) / 60_000)
+            } min temu${measured ? "" : ", nieświeży"})`
+        }; odczytów okien ${h.readings}${h.error ? `; błąd: ${h.error}` : ""}`,
       );
       for (const d of h.discovered) lines.push(`  ${d}`);
     }
@@ -468,6 +693,8 @@ export function parseLimits(raw: Record<string, unknown>): LimitsConfig {
 
 export function limitsSecretKeys(config: LimitsConfig): string[] {
   return config.collectors.flatMap((c) =>
-    c.type === "usage" ? [c.loginKey, c.passwordKey] : []
+    c.type === "usage" && c.auth.type === "flota"
+      ? [c.auth.loginKey, c.auth.passwordKey]
+      : []
   );
 }

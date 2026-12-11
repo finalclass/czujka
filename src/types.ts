@@ -12,6 +12,16 @@ export interface Item {
   incomplete?: boolean;
   /** Elementu nie udało się odczytać; idzie do bota bez oceny filtrów. */
   problem?: string;
+  /**
+   * Termin ważności tego elementu (ms od epoki), gdy źródło ma
+   * {@link Source.separate}: niedoręczone do tej chwili jest porzucane.
+   */
+  expires?: number;
+  /**
+   * Dane do {@link Source.revalidate} tuż przed wysyłką (zapisywane w kolejce;
+   * bez sekretów).
+   */
+  check?: string;
 }
 
 /** Pochodzenie elementów: osobne wartości, każda z własnym limitem długości. */
@@ -90,6 +100,21 @@ export interface Source {
   report?(): Promise<string[]>;
   /** Próba na sucho do `czujka-botow test`: elementy i linie oceny. */
   dryRun?(): Promise<{ items: Item[]; lines: string[] }>;
+  /**
+   * Każdy pasujący element to osobne wybudzenie z własnym terminem ważności
+   * (`Item.expires`) i danymi do ponownej oceny (`Item.check`).
+   */
+  readonly separate?: boolean;
+  /**
+   * Ponowna ocena tuż przed wysyłką (także przy każdym ponowieniu): zwraca
+   * powód wycofania, gdy treść przestała być prawdziwa, albo `null`.
+   */
+  revalidate?(check: string): Promise<string | null>;
+  /**
+   * Źródło nie dopuszcza filtrów wywołujących model (np. `jev`): jego sygnały
+   * nie mogą kosztować wywołań modeli.
+   */
+  readonly noModelFilters?: boolean;
 }
 
 export interface Verdict {

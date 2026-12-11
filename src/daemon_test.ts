@@ -1876,7 +1876,7 @@ Deno.test("demon: plik o stałej godzinie w ciszy – punkt w ciszy, pełny prze
 });
 
 /** Czujka limitów na krótkich, zmyślonych parametrach (cache na dysku). */
-const LIMITS = (cache: string) => `
+const LIMITS = (cache: string, extra = "") => `
 [[czujka]]
 nazwa = "limity"
 watek = "bot-limity"
@@ -1895,20 +1895,51 @@ odstep = "30m"
 nazwa = "host-a"
 typ = "cache"
 katalog = "${cache}"
+[[czujka.zrodlo.okno]]
+nazwa = "tydzien"
+pomiary = ["host-a:dostawca/weekly"]
 [[czujka.zrodlo.pula]]
 nazwa = "alfa"
 modele = "Model Alfa"
 hosty = ["host-a"]
 prace = ["weryfikacja"]
-[[czujka.zrodlo.pula.okno]]
-nazwa = "tydzien"
-pomiary = ["host-a:dostawca/weekly"]
+budzet = "tydzien"
+${extra}`;
+
+/** Drugie okno z krótkim ograniczeniem (osobny sygnał, inny termin ważności). */
+const LIMITS_BETA = `
+[[czujka.zrodlo.okno]]
+nazwa = "drugie"
+pomiary = ["host-a:dostawca/drugie"]
+[[czujka.zrodlo.okno]]
+nazwa = "krotkie"
+pomiary = ["host-a:dostawca/krotkie"]
+[[czujka.zrodlo.pula]]
+nazwa = "beta"
+modele = "Model Beta"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "drugie"
+ograniczenia = ["krotkie"]
 `;
 
 /** Termin resetu okna w atrapie (stały, jak u prawdziwego dostawcy). */
 const LIMITS_RESET = 1_000_000 + 30 * 3_600_000;
+/** Reset krótkiego okna: 10 min po pierwszym możliwym sygnale (60 min). */
+const SHORT_RESET = 1_000_000 + 70 * 60_000;
 
-async function limitsTick(env: Env, d: Daemon, cache: string, used: number) {
+async function limitsTick(
+  env: Env,
+  d: Daemon,
+  cache: string,
+  used: number,
+  beta = false,
+) {
+  const window = (id: string, usedPercent: number, reset: number) => ({
+    id,
+    usedPercent,
+    resetsAt: new Date(reset).toISOString(),
+  });
   await Deno.writeTextFile(
     `${cache}/dostawca.json`,
     JSON.stringify({
@@ -1916,15 +1947,28 @@ async function limitsTick(env: Env, d: Daemon, cache: string, used: number) {
       enabled: true,
       usageLimits: {
         checkedAt: new Date(env.clock.now).toISOString(),
-        windows: [{
-          id: "weekly",
-          usedPercent: used,
-          resetsAt: new Date(LIMITS_RESET).toISOString(),
-        }],
+        windows: [
+          window("weekly", used, LIMITS_RESET),
+          ...(beta
+            ? [
+              window("drugie", used, LIMITS_RESET),
+              window("krotkie", 20, SHORT_RESET),
+            ]
+            : []),
+        ],
       },
     }),
   );
   await d.tick();
+}
+
+/** Godzina próbek bez wybudzenia (zimny start), potem przebieg z sygnałem. */
+async function limitsWarmUp(env: Env, d: Daemon, cache: string, beta = false) {
+  for (let i = 0; i < 12; i++) {
+    await limitsTick(env, d, cache, 10 + i * 0.1, beta);
+    assertEquals(env.woken, [], `przebieg ${i}`);
+    later(env, 5 * 60_000);
+  }
 }
 
 Deno.test("demon: sygnał limitów z terminem ważności do wątku w połączonym środowisku; wygasły porzucony", async () => {
@@ -1933,31 +1977,32 @@ Deno.test("demon: sygnał limitów z terminem ważności do wątku w połączony
   await Deno.mkdir(cache);
   await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
   const d = await env.daemon();
-  // Próbki nie budzą: ponad godzina przebiegów bez wybudzenia (zimny start).
-  for (let i = 0; i < 12; i++) {
-    await limitsTick(env, d, cache, 10 + i * 0.1);
-    assertEquals(env.woken, [], `przebieg ${i}`);
-    later(env, 5 * 60_000);
-  }
+  await limitsWarmUp(env, d, cache);
   await limitsTick(env, d, cache, 11.2);
   assertEquals(env.woken.length, 1);
   assertEquals(env.woken[0].thread, "bot-limity");
   assertEquals(env.woken[0].environment, "srodowisko-zdalne-1");
-  assertStringIncludes(env.woken[0].text, "pula alfa");
+  assertStringIncludes(env.woken[0].text, "okno tydzien");
+  assertStringIncludes(env.woken[0].text, "zakres alfa");
   assertStringIncludes(env.woken[0].text, "weryfikacja (tylko te typy pracy)");
-  assertStringIncludes(env.woken[0].text, "Sygnał ważny do");
+  assertStringIncludes(env.woken[0].text, "wazny_do: «");
   assertStringIncludes(env.woken[0].text, "ponownie sprawdź świeży odczyt");
+});
 
-  // Następny sygnał (po odstępie) nie dochodzi, bo T3 leży aż do wygaśnięcia.
+Deno.test("demon: sygnał limitów niedoręczony do wygaśnięcia jest porzucony", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  // T3 leży od chwili sygnału aż do jego wygaśnięcia.
   env.wakeFails.value = true;
-  let used = 11.2;
-  for (let i = 0; i < 6; i++) {
-    later(env, 5 * 60_000);
-    await limitsTick(env, d, cache, used += 0.1);
-  }
+  await limitsTick(env, d, cache, 11.2);
   assertEquals(d.state.deliveries.length, 1);
   const expires = d.state.deliveries[0].expires!;
   assertEquals(expires, env.clock.now + 15 * 60_000);
+  let used = 11.2;
   for (let i = 0; i < 3; i++) {
     later(env, 5 * 60_000);
     await limitsTick(env, d, cache, used += 0.1);
@@ -1966,7 +2011,56 @@ Deno.test("demon: sygnał limitów z terminem ważności do wątku w połączony
   env.wakeFails.value = false;
   later(env, 60_000);
   await limitsTick(env, d, cache, used);
-  assertEquals(env.woken.length, 1, "wygasły sygnał nie budzi");
+  assertEquals(env.woken.length, 0, "wygasły sygnał nie budzi");
   assertEquals(d.state.deliveries.length, 0);
   assert(env.logs.some((l) => l.includes("wygasło przed doręczeniem")));
+});
+
+Deno.test("demon (L1-1): ponowienie wysyłki ponownie ocenia limity i wycofuje sygnał", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, LIMITS(cache));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1, "pierwsza wysyłka nieudana");
+  // Przed ponowieniem okno się wyczerpało: sygnał nie może już wyjść.
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 100);
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 0);
+  assert(
+    env.logs.some((l) =>
+      l.includes("wycofane przed doręczeniem: okno tydzien nie ma już nadwyżki")
+    ),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (L1-11): każde okno to osobne wybudzenie z własnym terminem ważności", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  const expires = d.state.deliveries.map((x) => x.expires).sort();
+  assertEquals(expires, [SHORT_RESET, env.clock.now + 15 * 60_000]);
+  env.wakeFails.value = false;
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.3, true);
+  assertEquals(env.woken.length, 2);
+  const beta = env.woken.find((w) => w.text.includes("okno drugie"))!.text;
+  const alfa = env.woken.find((w) => w.text.includes("okno tydzien"))!.text;
+  assertStringIncludes(beta, "zakres beta");
+  assert(!beta.includes("zakres alfa"));
+  assert(!alfa.includes("zakres beta"));
 });

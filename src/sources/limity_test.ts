@@ -1,28 +1,41 @@
 import {
   assert,
   assertEquals,
+  assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
 import { parse } from "@std/toml";
 import { ConfigError, type Item } from "../types.ts";
-import { parseLimitsConfig } from "../limity/konfig.ts";
+import { type LimitsConfig, parseLimitsConfig } from "../limity/konfig.ts";
 import {
+  collectCache,
   collectUsage,
+  MAX_BYTES,
+  MAX_FILES,
   parseCacheFile,
   parseUsageSnapshot,
+  readBounded,
+  type Reading,
 } from "../limity/kolektory.ts";
-import { addSample, type WindowHistory } from "../limity/historia.ts";
-import { combine, forecast } from "../limity/prognoza.ts";
+import {
+  addSample,
+  type History,
+  type Sample,
+  type WindowHistory,
+  writeAll,
+} from "../limity/historia.ts";
+import { combine, forecast, limit } from "../limity/prognoza.ts";
 import { LimitsSource } from "./limity.ts";
 import { buildSource } from "./source.ts";
 
 const HOUR = 3_600_000;
+const MIN = 60_000;
 const T0 = Date.parse("2026-01-05T00:00:00Z");
 const RESET = T0 + 60 * HOUR;
+const iso = (ms: number) => new Date(ms).toISOString().slice(0, 16) + "Z";
 
-/** Zmyślona konfiguracja: dwie maszyny, wspólne konto, krótkie i długie okno. */
-const CONFIG = `
+const PARAMS = `
 typ = "limity"
 historia = "24h"
 min_probek = 12
@@ -33,7 +46,14 @@ prog = 15
 odstep = "6h"
 waznosc = "2h"
 swiezosc = "20m"
+ciaglosc = "2h"
+`;
 
+/**
+ * Zmyślona konfiguracja: dwie maszyny, wspólne konto, krótkie i długie okno.
+ * Każde fizyczne okno opisane raz; pule tylko się do nich odwołują.
+ */
+const CONFIG = `${PARAMS}
 [[kolektor]]
 nazwa = "host-a"
 typ = "cache"
@@ -46,35 +66,42 @@ adres = "https://usage.example.test/v1/usage"
 login = "przyklad.usage.login"
 haslo = "przyklad.usage.haslo"
 
+[[okno]]
+nazwa = "alfa-tydzien"
+pomiary = ["host-a:dostawca-alfa/weekly", "uslugi:alfa/weekly"]
+
+[[okno]]
+nazwa = "beta-tydzien"
+pomiary = ["host-a:dostawca-beta/weekly"]
+
+[[okno]]
+nazwa = "beta-5h"
+pomiary = ["host-a:dostawca-beta/5h"]
+
+[[okno]]
+nazwa = "gamma-tydzien"
+pomiary = ["host-a:dostawca-gamma/weekly"]
+
 [[pula]]
 nazwa = "alfa"
 modele = "Model Alfa (wszystkie warianty)"
 hosty = ["host-a", "host-b"]
 prace = ["weryfikacja", "testy"]
-[[pula.okno]]
-nazwa = "tydzien"
-pomiary = ["host-a:dostawca-alfa/weekly", "uslugi:alfa/weekly"]
+budzet = "alfa-tydzien"
 
 [[pula]]
 nazwa = "beta"
 modele = "Model Beta"
 hosty = ["host-a"]
 prace = ["implementacja", "testy"]
-[[pula.okno]]
-nazwa = "tydzien"
-pomiary = ["host-a:dostawca-beta/weekly"]
-[[pula.okno]]
-nazwa = "piec-godzin"
-rola = "ograniczenie"
-pomiary = ["host-a:dostawca-beta/5h"]
+budzet = "beta-tydzien"
+ograniczenia = ["beta-5h"]
 
 [[pula]]
 nazwa = "gamma"
 modele = "Model Gamma"
 hosty = ["host-a"]
-[[pula.okno]]
-nazwa = "tydzien"
-pomiary = ["host-a:dostawca-gamma/weekly"]
+budzet = "gamma-tydzien"
 
 [[pula]]
 nazwa = "saldo"
@@ -83,8 +110,11 @@ modele = "Kredyty API"
 hosty = ["host-a"]
 `;
 
-const config = () =>
-  parseLimitsConfig(parse(CONFIG) as Record<string, unknown>);
+const config = (text = CONFIG): LimitsConfig =>
+  parseLimitsConfig(parse(text) as Record<string, unknown>);
+
+const rejects = (text: string, message: string) =>
+  assertThrows(() => config(text), ConfigError, message);
 
 interface World {
   now: number;
@@ -95,6 +125,10 @@ interface World {
   usageAt: () => number;
   usageDown: boolean;
   usageStale: boolean;
+  /** Własna odpowiedź usługi (zamiast migawki z `usage`). */
+  respond?: () => Response;
+  /** Ostatni nagłówek Authorization wysłany do usługi. */
+  auth?: string | null;
 }
 
 function world(): World {
@@ -110,18 +144,38 @@ function world(): World {
   return w;
 }
 
-function source(w: World, dataDir?: string) {
-  return new LimitsSource(config(), {
+const windowsOf = (
+  windows: Record<string, [number, number | null]>,
+  key: "id" | "label",
+) =>
+  Object.entries(windows).map(([name, [used, reset]]) => ({
+    [key]: name,
+    usedPercent: used,
+    resetsAt: reset === null ? null : new Date(reset).toISOString(),
+  }));
+
+interface SourceOptions {
+  dataDir?: string;
+  config?: string;
+  realPath?: (path: string) => Promise<string>;
+  readLoginFile?: (path: string) => Promise<string>;
+}
+
+function source(w: World, o: SourceOptions = {}) {
+  return new LimitsSource(config(o.config), {
     secret: (key) => Promise.resolve(`wartosc-${key}`),
     now: () => w.now,
-    dataDir,
+    dataDir: o.dataDir,
     watchId: "bot/limity",
+    realPath: o.realPath ?? ((path) => Promise.resolve(path)),
+    readLoginFile: o.readLoginFile,
     fetch: (_input, init) => {
-      const auth = new Headers(init?.headers).get("authorization");
-      assertEquals(auth?.startsWith("Basic "), true);
+      w.auth = new Headers(init?.headers).get("authorization");
+      assertEquals(w.auth?.startsWith("Basic "), true);
       if (w.usageDown) {
         return Promise.reject(new TypeError("connection refused"));
       }
+      if (w.respond) return Promise.resolve(w.respond());
       return Promise.resolve(Response.json({
         version: 1,
         meters: Object.entries(w.usage).map(([id, windows]) => ({
@@ -129,11 +183,7 @@ function source(w: World, dataDir?: string) {
           updatedAt: new Date(w.usageAt()).toISOString(),
           stale: w.usageStale,
           error: w.usageStale ? "credentials_missing" : null,
-          windows: Object.entries(windows).map(([label, [used, reset]]) => ({
-            label,
-            usedPercent: used,
-            resetsAt: reset === null ? null : new Date(reset).toISOString(),
-          })),
+          windows: windowsOf(windows, "label"),
         })),
       }));
     },
@@ -152,18 +202,13 @@ function source(w: World, dataDir?: string) {
             auth: { email: "nie-czytac@example.com" },
           }));
         }
-        const windows = w.cache[name];
         return Promise.resolve(JSON.stringify({
           status: "ready",
           enabled: true,
           auth: { email: "nie-czytac@example.com", workspaceId: "x" },
           usageLimits: {
             checkedAt: new Date(w.cacheAt()).toISOString(),
-            windows: Object.entries(windows).map(([id, [used, reset]]) => ({
-              id,
-              usedPercent: used,
-              resetsAt: reset === null ? null : new Date(reset).toISOString(),
-            })),
+            windows: windowsOf(w.cache[name] ?? {}, "id"),
           },
         }));
       },
@@ -171,29 +216,25 @@ function source(w: World, dataDir?: string) {
   });
 }
 
-/** Przebiegi co `stepH` godzin; zużycie rośnie liniowo wg `used(h)`. */
+/** Przebiegi od godziny `from` do `to` (od T0) co `stepH` godzin. */
 async function run(
   w: World,
   src: LimitsSource,
-  hours: number,
+  from: number,
+  to: number,
   set: (h: number) => void,
   cursor: unknown = null,
   stepH = 0.5,
-): Promise<
-  { items: Item[][]; cursor: unknown; expires: (number | undefined)[] }
-> {
+): Promise<{ items: Item[][]; cursor: unknown }> {
   const items: Item[][] = [];
-  const expires: (number | undefined)[] = [];
-  const start = w.now;
-  for (let h = 0; h <= hours + 1e-9; h += stepH) {
-    w.now = start + h * HOUR;
+  for (let h = from; h <= to + 1e-9; h += stepH) {
+    w.now = T0 + h * HOUR;
     set(h);
     const r = await src.poll(cursor);
     cursor = r.cursor;
     items.push(r.items);
-    expires.push(r.expires);
   }
-  return { items, cursor, expires };
+  return { items, cursor };
 }
 
 const linear = (w: World, h: number, base = 20) => {
@@ -201,48 +242,81 @@ const linear = (w: World, h: number, base = 20) => {
   w.usage.alfa = { weekly: [base + 0.5 * h, RESET] };
 };
 
-Deno.test("limity konfig: przykład poprawny, pomiar liczony tylko raz", () => {
+/** Nazwa okna z `ref` sygnału: `okno <nazwa> (…)`. */
+const win = (i: Item) => i.ref.split(" ")[1];
+
+const report = async (src: LimitsSource) => (await src.report()).join("\n");
+
+async function savedHistory(dir: string): Promise<History> {
+  const [file] = [...Deno.readDirSync(`${dir}/limity`)];
+  return JSON.parse(await Deno.readTextFile(`${dir}/limity/${file.name}`));
+}
+
+// ---------------------------------------------------------------- konfiguracja
+
+Deno.test("limity konfig: przykład poprawny, okna opisane raz, pule się odwołują", () => {
   const c = config();
   assertEquals(c.pools.map((p) => p.name), ["alfa", "beta", "gamma", "saldo"]);
   assertEquals(c.pools[1].work, ["implementacja", "testy"]);
+  assertEquals(c.pools[1].budget, "beta-tydzien");
+  assertEquals(c.pools[1].constraints, ["beta-5h"]);
+  assertEquals(
+    c.windows.map((w) => [w.name, w.role]),
+    [
+      ["alfa-tydzien", "budzet"],
+      ["beta-tydzien", "budzet"],
+      ["beta-5h", "ograniczenie"],
+      ["gamma-tydzien", "budzet"],
+    ],
+  );
   // Ten sam typ pracy w wielu pulach jest dozwolony.
   assert(
     c.pools[0].work.includes("testy") && c.pools[1].work.includes("testy"),
   );
-  const doubled = CONFIG.replace(
-    `pomiary = ["host-a:dostawca-gamma/weekly"]`,
-    `pomiary = ["host-a:dostawca-alfa/weekly"]`,
+  rejects(
+    CONFIG.replace(
+      `pomiary = ["host-a:dostawca-gamma/weekly"]`,
+      `pomiary = ["host-a:dostawca-alfa/weekly"]`,
+    ),
+    "jedno okno liczone raz",
   );
-  assertThrows(
-    () => parseLimitsConfig(parse(doubled) as Record<string, unknown>),
-    ConfigError,
-    "jedna pula liczona raz",
-  );
-  assertThrows(
-    () =>
-      parseLimitsConfig(
-        parse(
-          CONFIG.replace('adres = "https://', 'adres = "http://'),
-        ) as Record<
-          string,
-          unknown
-        >,
-      ),
-    ConfigError,
-    "https",
-  );
-  assertThrows(
-    () =>
-      parseLimitsConfig(
-        parse(
-          CONFIG.replace(
-            'prace = ["weryfikacja", "testy"]',
-            'prace = ["a", "a"]',
-          ),
-        ) as Record<string, unknown>,
-      ),
-    ConfigError,
+  rejects(CONFIG.replace('adres = "https://', 'adres = "http://'), "https");
+  rejects(
+    CONFIG.replace('prace = ["weryfikacja", "testy"]', 'prace = ["a", "a"]'),
     "powtórzony typ pracy",
+  );
+  // Stara składnia (okno w puli) – czytelny błąd z podpowiedzią.
+  rejects(
+    CONFIG.replace(
+      'budzet = "alfa-tydzien"',
+      '[[pula.okno]]\nnazwa = "x"\npomiary = ["host-a:x/weekly"]',
+    ),
+    "budzet i ograniczenia",
+  );
+  rejects(
+    CONFIG.replace('ograniczenia = ["beta-5h"]', 'ograniczenia = ["nie-ma"]'),
+    "nazwa okna z zrodlo.okno",
+  );
+  // To samo okno jako budżet jednej puli i ograniczenie innej.
+  rejects(
+    CONFIG.replace('budzet = "gamma-tydzien"', 'budzet = "beta-5h"'),
+    "albo budżetem, albo ograniczeniem",
+  );
+  rejects(
+    CONFIG.replace('budzet = "gamma-tydzien"', 'budzet = "alfa-tydzien"'),
+    "gamma-tydzien: żadna pula go nie używa",
+  );
+  rejects(
+    CONFIG.replace(
+      'rodzaj = "przedplata"',
+      'rodzaj = "przedplata"\nbudzet = "gamma-tydzien"',
+    ),
+    "bez budżetu",
+  );
+  rejects(CONFIG.replace('ciaglosc = "2h"', 'ciaglosc = "2"'), "ciaglosc");
+  rejects(
+    CONFIG.replace('ciaglosc = "2h"', "min_probek_ograniczenia = 1"),
+    "min_probek_ograniczenia",
   );
   const built = buildSource(parse(CONFIG), {
     secret: () => Promise.reject(new Error("x")),
@@ -252,6 +326,94 @@ Deno.test("limity konfig: przykład poprawny, pomiar liczony tylko raz", () => {
     "przyklad.usage.haslo",
   ]);
 });
+
+Deno.test("limity konfig (L1-3): to samo źródło dwa razy wymaga jawnie innego konta", () => {
+  // Ten sam katalog w dwóch kolektorach (także zapisany inaczej).
+  rejects(
+    CONFIG.replace(
+      '[[kolektor]]\nnazwa = "uslugi"',
+      '[[kolektor]]\nnazwa = "host-b"\ntyp = "cache"\nkatalog = "/atrapa//cache/"\n\n[[kolektor]]\nnazwa = "uslugi"',
+    ),
+    "to samo źródło co host-a",
+  );
+  const two = `${PARAMS}
+[[kolektor]]
+nazwa = "a"
+typ = "cache"
+katalog = "/atrapa/a"
+[[kolektor]]
+nazwa = "b"
+typ = "cache"
+katalog = "/atrapa/b"
+[[okno]]
+nazwa = "pierwsze"
+pomiary = ["a:dost/weekly"]
+KONTO_A
+[[okno]]
+nazwa = "drugie"
+pomiary = ["b:dost/weekly"]
+KONTO_B
+[[pula]]
+nazwa = "p1"
+modele = "M"
+hosty = ["a"]
+budzet = "pierwsze"
+[[pula]]
+nazwa = "p2"
+modele = "M"
+hosty = ["b"]
+budzet = "drugie"
+`;
+  const variant = (a: string, b: string) =>
+    two.replace("KONTO_A", a).replace("KONTO_B", b);
+  // Bez etykiet konta: to prawie na pewno jedno konto policzone dwa razy.
+  rejects(variant("", ""), "różnymi etykietami konto");
+  rejects(variant('konto = "k1"', ""), "różnymi etykietami konto");
+  rejects(variant('konto = "k1"', 'konto = "k1"'), "różnymi etykietami konto");
+  // Jawnie różne konta: dwa budżety są zamierzone.
+  assertEquals(
+    config(variant('konto = "k1"', 'konto = "k2"')).windows.length,
+    2,
+  );
+  // Ten sam pomiar dwa razy w jednym oknie.
+  rejects(
+    variant('konto = "k1"', 'konto = "k2"').replace(
+      '["a:dost/weekly"]',
+      '["a:dost/weekly", "a:dost/weekly"]',
+    ),
+    "powtórzony pomiar",
+  );
+});
+
+Deno.test("limity konfig: plik logowania zamiast kluczy Floty", () => {
+  const withFile = CONFIG.replace(
+    'login = "przyklad.usage.login"\nhaslo = "przyklad.usage.haslo"',
+    'plik_logowania = "/atrapa/logowanie.json"',
+  );
+  const c = config(withFile);
+  const usage = c.collectors[1];
+  assert(usage.type === "usage");
+  assertEquals(usage.auth, { type: "plik", path: "/atrapa/logowanie.json" });
+  const built = buildSource(parse(withFile), {
+    secret: () => Promise.reject(new Error("x")),
+  });
+  assertEquals(built.secretKeys, []);
+  const src = new LimitsSource(c, { secret: () => Promise.reject() });
+  assertEquals(src.readPaths(), ["/atrapa/cache", "/atrapa/logowanie.json"]);
+  rejects(
+    CONFIG.replace(
+      'login = "przyklad.usage.login"',
+      'login = "przyklad.usage.login"\nplik_logowania = "/atrapa/l.json"',
+    ),
+    "plik_logowania albo login i haslo",
+  );
+  rejects(
+    withFile.replace('"/atrapa/logowanie.json"', '"logowanie.json"'),
+    "ścieżka bezwzględna",
+  );
+});
+
+// ----------------------------------------------------------------- kolektory
 
 Deno.test("limity kolektory: cache bez tożsamości konta, migawka usługi", () => {
   const parsed = parseCacheFile(
@@ -265,6 +427,7 @@ Deno.test("limity kolektory: cache bez tożsamości konta, migawka usługi", () 
         windows: [{ id: "weekly", usedPercent: 12, resetsAt: null }],
       },
     }),
+    T0,
   );
   assertEquals(parsed.readings.length, 1);
   assertEquals(parsed.readings[0].resetsAt, null);
@@ -277,12 +440,23 @@ Deno.test("limity kolektory: cache bez tożsamości konta, migawka usługi", () 
         status: "ready",
         usageLimits: { unavailable: { reason: "probeFailed" } },
       }),
+      T0,
     ).line,
-    "x: ready, limity niedostępne (probeFailed)",
+    "x: ready, limity niedostępne (?)",
   );
   assertEquals(
-    parseCacheFile("k", "x", JSON.stringify({ status: "ready" })).line,
+    parseCacheFile("k", "x", JSON.stringify({ status: "ready" }), T0).line,
     "x: ready, brak danych o limitach",
+  );
+  // Status i powód z pliku przechodzą tylko jako krótki token.
+  assertEquals(
+    parseCacheFile(
+      "k",
+      "x",
+      JSON.stringify({ status: "Bearer tajne-haslo-123" }),
+      T0,
+    ).line,
+    "x: ?, brak danych o limitach",
   );
   const snap = parseUsageSnapshot("u", {
     version: 1,
@@ -296,35 +470,233 @@ Deno.test("limity kolektory: cache bez tożsamości konta, migawka usługi", () 
       },
       { id: "kredyty", windows: [], balance: { amount: 3, currency: "USD" } },
     ],
-  });
+  }, T0 + 30 * MIN);
   assertEquals(snap.readings[0].stale, true);
+  assertEquals(snap.readings[0].measuredAt, T0);
   assertEquals(snap.discovered, [
-    "alfa: okna: weekly, nieaktualne, błąd source_offline",
-    "kredyty: saldo (środki przedpłacone)",
+    "alfa: okna: weekly, pomiar 30 min temu; źródło nie dosyła danych",
+    "kredyty: saldo (środki przedpłacone), bez czasu pomiaru",
   ]);
-  assertThrows(() => parseUsageSnapshot("u", { version: 2, meters: [] }));
+  assertThrows(() => parseUsageSnapshot("u", { version: 2, meters: [] }, T0));
 });
 
-Deno.test("limity kolektory: usługa niedostępna i błąd HTTP bez sekretów", async () => {
+Deno.test("limity kolektory (L1-2): tekst błędu źródła nigdy nie przechodzi", () => {
+  const secret = "Bearer tajne-haslo-123";
+  const snap = parseUsageSnapshot("u", {
+    version: 1,
+    meters: [{
+      id: "alfa",
+      updatedAt: "2026-01-05T00:00:00Z",
+      error: secret,
+      windows: [{ label: "weekly", usedPercent: 30, resetsAt: null }],
+    }, {
+      id: "beta",
+      updatedAt: "2026-01-05T00:00:00Z",
+      error: "auth_expired",
+      windows: [{ label: "weekly", usedPercent: 30, resetsAt: null }],
+    }],
+  }, T0);
+  assert(!JSON.stringify(snap).includes("tajne"));
+  assertEquals(snap.readings[0].problem, "błąd źródła (nieznany kod)");
+  assertEquals(
+    snap.readings[1].problem,
+    "logowanie źródła do dostawcy wygasło",
+  );
+});
+
+Deno.test("limity kolektory (L1-6): okno powtórzone w jednej migawce to sprzeczność", () => {
+  const p = config().params;
+  const file = (a: number, b: number) =>
+    JSON.stringify({
+      status: "ready",
+      usageLimits: {
+        checkedAt: new Date(T0).toISOString(),
+        windows: [
+          { id: "weekly", usedPercent: a, resetsAt: "2026-01-07T12:00:00Z" },
+          { id: "weekly", usedPercent: b, resetsAt: "2026-01-07T12:00:00Z" },
+        ],
+      },
+    });
+  const conflict = parseCacheFile("k", "d", file(95, 10), T0).readings;
+  assertEquals(conflict.length, 1);
+  assertEquals(conflict[0].conflict, true);
+  const measure = combine(conflict, T0, p);
+  assert(!measure.ok);
+  assertStringIncludes(measure.reason, "okno powtórzone w jednej migawce");
+  assertEquals(forecast(undefined, [], measure, T0, p).state, "nieznany");
+  // Identyczne powtórzenie to jeden zwykły odczyt.
+  const same = parseCacheFile("k", "d", file(20, 20), T0).readings;
+  assertEquals(same.length, 1);
+  assert(!same[0].conflict && combine(same, T0, p).ok);
+  // To samo w migawce usługi.
+  const snap = parseUsageSnapshot("u", {
+    version: 1,
+    meters: [{
+      id: "alfa",
+      updatedAt: new Date(T0).toISOString(),
+      windows: [
+        { label: "weekly", usedPercent: 95, resetsAt: null },
+        { label: "weekly", usedPercent: 10, resetsAt: null },
+      ],
+    }],
+  }, T0);
+  assertEquals(snap.readings.length, 1);
+  assertEquals(snap.readings[0].conflict, true);
+});
+
+Deno.test("limity kolektory: usługa niedostępna i błędy HTTP/dekodowania bez sekretów", async () => {
   const c = config().collectors[1];
   if (c.type !== "usage") throw new Error("zły kolektor");
-  const down = await collectUsage(c, {
-    secret: () => Promise.resolve("sekret-123"),
-    fetch: () => Promise.resolve(new Response("sekret-123", { status: 401 })),
+  const call = (respond: () => Promise<Response>, secretFails = false) =>
+    collectUsage(c, T0, {
+      secret: () =>
+        secretFails
+          ? Promise.reject(new Error("sekret-123"))
+          : Promise.resolve("sekret-123"),
+      fetch: respond,
+    });
+  const status = await call(() =>
+    Promise.resolve(new Response("sekret-123", { status: 401 }))
+  );
+  assertEquals(status.error, "HTTP 401");
+  assertEquals(status.readings, []);
+  assertEquals(
+    (await call(() => Promise.resolve(new Response("{sekret-123")))).error,
+    "nieczytelna odpowiedź usługi",
+  );
+  assertEquals(
+    (await call(() => Promise.resolve(Response.json({ version: 9 })))).error,
+    "nieznany format migawki (oczekiwano version 1)",
+  );
+  assertEquals(
+    (await call(() => Promise.reject(new TypeError("sekret-123 refused"))))
+      .error,
+    "brak połączenia z usługą",
+  );
+  assertEquals(
+    (await call(() => Promise.reject(new Error("sekret-123")))).error,
+    "błąd odczytu usługi",
+  );
+  assertEquals(
+    (await call(() => Promise.resolve(Response.json({})), true)).error,
+    "brak danych logowania w config.toml Floty",
+  );
+});
+
+Deno.test("limity kolektory (L1-13): limity bajtów, plików i czasu", async () => {
+  const c = config().collectors[1];
+  if (c.type !== "usage") throw new Error("zły kolektor");
+  const usage = (respond: typeof fetch, timeoutMs?: number) =>
+    collectUsage(c, T0, {
+      secret: () => Promise.resolve("x"),
+      fetch: respond,
+      timeoutMs,
+    });
+  // Odpowiedź zapowiadająca za dużo bajtów.
+  assertStringIncludes(
+    (await usage(() =>
+      Promise.resolve(
+        new Response("{}", {
+          headers: { "content-length": String(MAX_BYTES + 1) },
+        }),
+      )
+    )).error!,
+    "za duża odpowiedź",
+  );
+  // Nieskończony strumień: czytanie przerwane po limicie.
+  let sent = 0;
+  const endless = new ReadableStream<Uint8Array>({
+    pull(ctrl) {
+      sent += 64 * 1024;
+      ctrl.enqueue(new Uint8Array(64 * 1024).fill(32));
+    },
   });
-  assertEquals(down.error, "HTTP 401");
-  assertEquals(down.readings, []);
+  assertStringIncludes(
+    (await usage(() => Promise.resolve(new Response(endless)))).error!,
+    `za duże dane (ponad ${MAX_BYTES} B)`,
+  );
+  assert(sent <= MAX_BYTES + 3 * 64 * 1024, `wczytano ${sent} B`);
+  // Usługa, która nie odpowiada: limit czasu.
+  const hanging: typeof fetch = (_i, init) =>
+    new Promise((_, reject) =>
+      init!.signal!.addEventListener(
+        "abort",
+        () => reject(init!.signal!.reason),
+      )
+    );
+  assertEquals(
+    (await usage(hanging, 20)).error,
+    "przekroczony czas odpowiedzi usługi",
+  );
+
+  const cache = { name: "k", type: "cache" as const, dir: "/atrapa" };
+  const okFile = JSON.stringify({
+    status: "ready",
+    usageLimits: { checkedAt: new Date(T0).toISOString(), windows: [] },
+  });
+  const dir = (n: number) =>
+    async function* () {
+      for (let i = 0; i < n; i++) {
+        yield { name: `d${String(i).padStart(3, "0")}.json`, isFile: true };
+      }
+    };
+  // Plik ponad limit bajtów.
+  const big = await collectCache(cache, T0, {
+    readDir: dir(1),
+    readTextFile: () => Promise.resolve(" ".repeat(MAX_BYTES + 1)),
+  });
+  assertEquals(big.discovered, ["d000: plik za duży"]);
+  // Za dużo plików: czytamy tylko pierwsze.
+  let reads = 0;
+  const many = await collectCache(cache, T0, {
+    readDir: dir(150),
+    readTextFile: () => {
+      reads++;
+      return Promise.resolve(okFile);
+    },
+  });
+  assertStringIncludes(many.error!, "za dużo plików w katalogu cache (150)");
+  assertEquals(reads, MAX_FILES);
+  // Przekroczony czas pracy kolektora (zegar atrapy: 4 s na plik).
+  let clock = 0;
+  reads = 0;
+  const slow = await collectCache(cache, T0, {
+    readDir: dir(10),
+    clock: () => clock,
+    readTextFile: () => {
+      reads++;
+      clock += 4_000;
+      return Promise.resolve(okFile);
+    },
+  });
+  assertStringIncludes(slow.error!, "przekroczony czas pracy kolektora");
+  assertEquals(reads, 3);
+  // Domyślny odczyt pliku przerywa po limicie bajtów.
+  const tmp = await Deno.makeTempFile();
+  await Deno.writeTextFile(tmp, " ".repeat(2048));
+  await assertRejects(() => readBounded(tmp, 1024), Error, "za duże dane");
+  assertEquals((await readBounded(tmp, 4096)).length, 2048);
+  await Deno.remove(tmp);
+});
+
+// ------------------------------------------------------------------ prognoza
+
+const reading = (
+  used: number,
+  reset: number | null,
+  at = T0,
+  stale = false,
+): Reading => ({
+  ref: "k:a/b",
+  usedPercent: used,
+  resetsAt: reset,
+  measuredAt: at,
+  stale,
 });
 
 Deno.test("limity prognoza: sprzeczne, nieświeże i bez resetu nie dają sygnału", () => {
   const p = config().params;
-  const r = (used: number, reset: number | null, at = T0, stale = false) => ({
-    ref: "k:a/b",
-    usedPercent: used,
-    resetsAt: reset,
-    measuredAt: at,
-    stale,
-  });
+  const r = reading;
   assertEquals(combine([], T0, p).ok, false);
   const conflict = combine([r(20, RESET), r(30, RESET)], T0, p);
   assert(!conflict.ok && conflict.reason.includes("sprzeczne"));
@@ -336,9 +708,18 @@ Deno.test("limity prognoza: sprzeczne, nieświeże i bez resetu nie dają sygna�
   assert(!stale.ok);
   const ok = combine([r(20, RESET), r(21, RESET, T0 - HOUR)], T0, p);
   assert(ok.ok && ok.measure.used === 20, "nieświeży odczyt pominięty");
+  // Bez terminu resetu albo z minionym resetem limit jest nieznany.
   const noReset = forecast(undefined, [], combine([r(20, null)], T0, p), T0, p);
   assertEquals(noReset.reason, "brak terminu resetu");
-  assertEquals(noReset.state, "brak");
+  assertEquals(noReset.state, "nieznany");
+  const past = forecast(
+    undefined,
+    [],
+    combine([r(20, T0 - HOUR)], T0, p),
+    T0,
+    p,
+  );
+  assertEquals(past.state, "nieznany");
   assertEquals(forecast(undefined, [], conflict, T0, p).state, "nieznany");
   assertEquals(
     forecast(undefined, [], combine([r(95, RESET)], T0, p), T0, p).state,
@@ -347,6 +728,123 @@ Deno.test("limity prognoza: sprzeczne, nieświeże i bez resetu nie dają sygna�
   const cold = forecast(undefined, [], combine([r(20, RESET)], T0, p), T0, p);
   assertStringIncludes(cold.reason!, "zimny start");
 });
+
+Deno.test("limity prognoza (L1-5): ograniczenie bez historii lub resetu nie zatwierdza", () => {
+  const p = config().params;
+  const now = T0 + 3 * HOUR;
+  const short = now + 2 * HOUR;
+  const m = (used: number, reset: number | null) =>
+    combine([reading(used, reset, now)], now, p);
+  const seg = (used: number, reset = short, step = 30 * MIN) => ({
+    reset,
+    samples: [0, 1, 2].map((i): Sample => [now - (2 - i) * step, used]),
+  });
+  // Pojedynczy świeży odczyt bez historii: brak zatwierdzenia.
+  const single = limit(undefined, m(10, short), now, p);
+  assert(!single.ok);
+  assertEquals(single.state, "brak");
+  assertStringIncludes(single.reason!, "za mało kolejnych próbek");
+  // Bez resetu albo z resetem w przeszłości: nieznany (nawet z historią).
+  assertEquals(limit(seg(10), m(10, null), now, p).state, "nieznany");
+  const past = limit(seg(10, now - HOUR), m(10, now - HOUR), now, p);
+  assert(!past.ok);
+  assertEquals(past.state, "nieznany");
+  // Próbki z przerwą większą niż luka się nie liczą.
+  assert(!limit(seg(10, short, 2 * HOUR), m(10, short), now, p).ok);
+  // Historia z innym resetem nie zatwierdza.
+  assert(!limit(seg(10, short + HOUR), m(10, short), now, p).ok);
+  // Kilka kolejnych próbek z tym samym resetem: zapas jest.
+  const ok = limit(seg(10), m(10, short), now, p);
+  assert(ok.ok);
+  assertEquals(ok.reserve, 80);
+  // 85% przy buforze 10: brak (za mało zapasu), nie wyczerpane.
+  const thin = limit(seg(85), m(85, short), now, p);
+  assertEquals(thin.state, "brak");
+  assertStringIncludes(thin.reason!, "za mało zapasu w ograniczeniu");
+  // 90% przy buforze 10: wyczerpane.
+  assertEquals(limit(seg(90), m(90, short), now, p).state, "wyczerpane");
+});
+
+/** Odcinek z próbkami co pół godziny: zużycie 20 + 0,5 pp/h od T0 do `toH`. */
+const history = (toH: number) => ({
+  reset: RESET,
+  samples: Array.from(
+    { length: toH * 2 + 1 },
+    (_, i): Sample => [T0 + i * HOUR / 2, 20 + 0.25 * i],
+  ),
+});
+
+Deno.test("limity prognoza (L1-7): po przerwie potrzebny ciągły odcinek; przyrost od czasu pomiaru", () => {
+  const p = config().params;
+  // Doba historii, dwie godziny ciszy, jeden nowy odczyt: brak sygnału.
+  const seg = history(24);
+  const now = T0 + 26 * HOUR;
+  const gap = forecast(
+    seg,
+    [],
+    combine([reading(33, RESET, now)], now, p),
+    now,
+    p,
+  );
+  assert(!gap.ok);
+  assertStringIncludes(
+    gap.reason!,
+    "przerwa w historii (ostatnia próbka 120 min",
+  );
+  seg.samples.push([now, 33]);
+  const after = forecast(
+    seg,
+    [],
+    combine([reading(33, RESET, now)], now, p),
+    now,
+    p,
+  );
+  assert(!after.ok);
+  assertStringIncludes(after.reason!, "za krótka ciągła historia po przerwie");
+  // Ciągłe próbki po przerwie przez `ciaglosc` przywracają sygnał.
+  for (let i = 1; i <= 4; i++) seg.samples.push([now + i * HOUR / 2, 33]);
+  const back = forecast(
+    seg,
+    [],
+    combine([reading(33, RESET, now + 2 * HOUR)], now + 2 * HOUR, p),
+    now + 2 * HOUR,
+    p,
+  );
+  assert(back.ok, back.reason);
+
+  // Bez przerwy cała historia jest ciągła: wymóg `ciaglosc` (2 h) nie
+  // dotyczy krótszej, ale wystarczającej historii (tu 1 h).
+  const short = { ...p, historyMs: HOUR, minSamples: 3, horizonMs: 72 * HOUR };
+  const oneHour = history(1);
+  const shortAt = T0 + HOUR;
+  const whole = forecast(
+    oneHour,
+    [],
+    combine([reading(20.5, RESET, shortAt)], shortAt, short),
+    shortAt,
+    short,
+  );
+  assert(whole.ok, whole.reason);
+
+  // Pomiar sprzed 19 min (jeszcze świeży): przyrost liczony od chwili pomiaru,
+  // nie od teraz. Tempo 12 pp/dobę × 1,25 = 15 pp/dobę, do resetu 36 h od
+  // pomiaru: 32 + 15 × 1,5 = 54,5 (od teraz wyszłoby 54,3).
+  const measuredAt = T0 + 24 * HOUR;
+  const later = measuredAt + 19 * MIN;
+  const f = forecast(
+    history(24),
+    [],
+    combine([reading(32, RESET, measuredAt)], later, p),
+    later,
+    p,
+  );
+  assert(f.ok, f.reason);
+  assertEquals(f.ratePerDay, 15);
+  assertEquals(f.projected, 54.5);
+  assertEquals(f.reserve, 35.5);
+});
+
+// ------------------------------------------------------------------- historia
 
 Deno.test("limity historia: reset i spadek zamykają odcinek, nie nadpisują historii", () => {
   const w: WindowHistory = { closed: [] };
@@ -360,55 +858,117 @@ Deno.test("limity historia: reset i spadek zamykają odcinek, nie nadpisują his
   assertEquals(addSample(w, T0 + 3 * HOUR, 1, RESET + 168 * HOUR), false);
 });
 
+Deno.test("limity historia (L1-14): zapis do skutku przy krótkich zapisach", async () => {
+  const data = new TextEncoder().encode("0123456789".repeat(10));
+  const got: number[] = [];
+  let calls = 0;
+  await writeAll({
+    write: (chunk) => {
+      calls++;
+      const n = Math.min(7, chunk.length);
+      got.push(...chunk.subarray(0, n));
+      return Promise.resolve(n);
+    },
+  }, data);
+  assertEquals(new Uint8Array(got), data);
+  assertEquals(calls, Math.ceil(data.length / 7));
+  // Zapis bez postępu to błąd, nie pętla bez końca.
+  await assertRejects(
+    () => writeAll({ write: () => Promise.resolve(0) }, data),
+    Error,
+    "nie robi postępu",
+  );
+});
+
+// ---------------------------------------------------------- źródło: przebiegi
+
 Deno.test("limity: zimny start nie budzi; po dobie online sygnał z rezerwą, budżetem i pracami", async () => {
   const w = world();
   const src = source(w);
-  const { items, expires } = await run(w, src, 26, (h) => linear(w, h));
+  const { items, cursor } = await run(w, src, 0, 34, (h) => linear(w, h));
   const first = items.findIndex((list) => list.length > 0);
-  assert(
-    first >= 48,
-    `sygnał dopiero po dobie historii (był w przebiegu ${first})`,
-  );
-  const alfa = items[first].find((i) => i.ref === "pula alfa")!;
-  assertEquals(alfa.fields.prace, "weryfikacja | testy (tylko te typy pracy)");
-  assertEquals(alfa.fields.hosty, "host-a, host-b");
-  assertStringIncludes(alfa.fields["okno tydzien"], "rezerwa");
-  assertStringIncludes(alfa.fields.budzet, "pp okna tydzien");
-  assertEquals(
-    alfa.fields.wazny_do,
-    new Date(w.now - (items.length - 1 - first) * HOUR / 2 + 2 * HOUR)
-      .toISOString().slice(0, 16) + "Z",
-  );
-  assertEquals(expires[first], T0 + first * HOUR / 2 + 2 * HOUR);
-  // Deduplikacja: w odstępie 6 h ten sam odcinek nie budzi drugi raz.
-  const repeats = items.slice(first + 1).filter((l) =>
-    l.some((i) => i.ref === "pula alfa")
-  );
-  assertEquals(repeats.length, 0);
-  // Pula bez przypisanych prac i środki przedpłacone nigdy nie dają sygnału.
-  assert(items.flat().every((i) => i.ref === "pula alfa"));
-  const report = (await src.report()).join("\n");
-  assertStringIncludes(report, "kolektor host-a (cache): zdrowy");
-  assertStringIncludes(report, "wylaczony: wyłączony");
-  assertStringIncludes(report, "alfa (subskrypcja; host-a, host-b): NADWYŻKA");
+  assertEquals(first, 48, "sygnał dopiero po dobie historii");
+  assertEquals(items[first].length, 1);
+  const alfa = items[first][0];
+  assertEquals(win(alfa), "alfa-tydzien");
+  assertStringIncludes(alfa.fields.okno, "rezerwa");
+  assertStringIncludes(alfa.fields.budzet, "najwyżej 35 pp okna alfa-tydzien");
   assertStringIncludes(
-    report,
+    alfa.fields["zakres alfa"],
+    "hosty: host-a, host-b; prace: weryfikacja | testy (tylko te typy pracy)",
+  );
+  const at = T0 + 24 * HOUR;
+  assertEquals(alfa.fields.wazny_do, iso(at + 2 * HOUR));
+  assertEquals(alfa.expires, at + 2 * HOUR);
+  assertEquals(JSON.parse(alfa.check!).window, "alfa-tydzien");
+  // Deduplikacja (L1-10): ta sama okazja nie wraca – ani w odstępie, ani po
+  // nim (do 34 h budżet rośnie o mniej niż `zmiana`).
+  assertEquals(items.slice(first + 1).flat(), []);
+  // Pula bez przypisanych prac i środki przedpłacone nigdy nie dają sygnału.
+  const text = await report(src);
+  assertStringIncludes(text, "kolektor host-a (cache): zdrowy");
+  assertStringIncludes(text, "wylaczony: wyłączony");
+  assertStringIncludes(
+    text,
+    "alfa (subskrypcja; host-a, host-b; budżet alfa-tydzien): NADWYŻKA",
+  );
+  assertStringIncludes(
+    text,
     "saldo (przedplata; host-a): BEZ SYGNAŁÓW – środki przedpłacone",
   );
-  assert(!report.includes("nie-czytac"));
+  assertStringIncludes(
+    text,
+    "gamma (subskrypcja; host-a; budżet gamma-tydzien): LIMIT NIEZNANY – gamma-tydzien: brak odczytu",
+  );
+  assert(!text.includes("nie-czytac"));
+
+  // L1-10: istotny wzrost budżetu po odstępie wraca; przed odstępem – nie.
+  const signal = (cursor as {
+    signals: Record<string, { at: number; budget: number; identity: string }>;
+  }).signals["alfa-tydzien"];
+  const variant = (change: Partial<typeof signal>) => ({
+    signals: { "alfa-tydzien": { ...signal, ...change } },
+  });
+  w.now += HOUR / 2;
+  linear(w, 34.5);
+  assertEquals(
+    (await src.poll(
+      variant({ budget: signal.budget - 1, at: w.now - 7 * HOUR }),
+    )).items,
+    [],
+    "wzrost mniejszy niż zmiana",
+  );
+  assertEquals(
+    (await src.poll(variant({ budget: signal.budget - 10, at: w.now - HOUR })))
+      .items,
+    [],
+    "w odstępie nawet duży wzrost nie wraca",
+  );
+  assertEquals(
+    (await src.poll(
+      variant({ budget: signal.budget - 10, at: w.now - 7 * HOUR }),
+    )).items.map(win),
+    ["alfa-tydzien"],
+  );
+  assertEquals(
+    (await src.poll(variant({ identity: "inne", at: w.now - HOUR }))).items
+      .map(win),
+    ["alfa-tydzien"],
+    "inna tożsamość okna = nowa okazja",
+  );
 });
 
 Deno.test("limity: szybkie zużycie nie daje sygnału (brak nadwyżki)", async () => {
   const w = world();
   const src = source(w);
-  const { items } = await run(w, src, 26, (h) => {
+  const { items } = await run(w, src, 0, 26, (h) => {
     w.cache["dostawca-alfa"] = { weekly: [20 + 1.5 * h, RESET] };
     w.usage.alfa = { weekly: [20 + 1.5 * h, RESET] };
   });
   assertEquals(items.flat(), []);
   assertStringIncludes(
-    (await src.report()).join("\n"),
-    "alfa (subskrypcja; host-a, host-b): BRAK NADWYŻKI – tydzien: brak nadwyżki",
+    await report(src),
+    "alfa (subskrypcja; host-a, host-b; budżet alfa-tydzien): BRAK NADWYŻKI – alfa-tydzien: brak nadwyżki",
   );
 });
 
@@ -418,7 +978,7 @@ Deno.test("limity: offline i nieświeże dane nie budzą; status pokazuje proble
   // Doba historii, potem obie maszyny milkną: cache zamarza, usługa nie odpowiada.
   let frozen = 0;
   w.cacheAt = () => frozen || w.now;
-  const { items } = await run(w, src, 26, (h) => {
+  const { items } = await run(w, src, 0, 26, (h) => {
     linear(w, h);
     if (h >= 23.5) {
       frozen ||= w.now;
@@ -426,137 +986,519 @@ Deno.test("limity: offline i nieświeże dane nie budzą; status pokazuje proble
     }
   });
   assertEquals(items.flat(), []);
-  const report = (await src.report()).join("\n");
-  assertStringIncludes(report, "kolektor uslugi (usage): PROBLEM");
-  assertStringIncludes(report, "LIMIT NIEZNANY – tydzien: dane nieświeże");
+  const text = await report(src);
+  assertStringIncludes(
+    text,
+    "kolektor uslugi (usage): PROBLEM; odczyt nieudany",
+  );
+  assertStringIncludes(text, "błąd: brak połączenia z usługą");
+  assertStringIncludes(text, "LIMIT NIEZNANY – alfa-tydzien: dane nieświeże");
 });
 
-Deno.test("limity: wspólne konto na dwóch maszynach – jedna pula, sprzeczne pomiary blokują", async () => {
+Deno.test("limity (L1-12): udany odczyt starego pomiaru to PROBLEM, wiek pomiaru osobno", async () => {
   const w = world();
   const src = source(w);
-  const { items } = await run(w, src, 26, (h) => {
+  w.cacheAt = () => T0;
+  await run(w, src, 0, 1, (h) => linear(w, h));
+  const text = await report(src);
+  assertStringIncludes(
+    text,
+    "kolektor host-a (cache): PROBLEM; odczyt udany",
+  );
+  assertStringIncludes(
+    text,
+    `najnowszy wiarygodny pomiar ${iso(T0)} (60 min temu, nieświeży)`,
+  );
+  assertStringIncludes(text, "kolektor uslugi (usage): zdrowy; odczyt udany");
+});
+
+Deno.test("limity: wspólne konto na dwóch maszynach – jedno okno, sprzeczne pomiary blokują", async () => {
+  const w = world();
+  const src = source(w);
+  const { items } = await run(w, src, 0, 26, (h) => {
     linear(w, h);
     // Druga maszyna (usługa) widzi to samo konto inaczej: sprzeczność.
     if (h >= 20) w.usage.alfa = { weekly: [60, RESET] };
   });
   assertEquals(items.flat(), []);
   assertStringIncludes(
-    (await src.report()).join("\n"),
-    "LIMIT NIEZNANY – tydzien: sprzeczne pomiary",
+    await report(src),
+    "LIMIT NIEZNANY – alfa-tydzien: sprzeczne pomiary",
   );
-  // Gdy jedna maszyna jest offline, druga wystarcza (to ta sama pula).
+  // Gdy jedna maszyna jest offline, druga wystarcza (to to samo okno).
   const w2 = world();
-  const src2 = source(w2);
-  const r2 = await run(w2, src2, 26, (h) => {
+  const r2 = await run(w2, source(w2), 0, 26, (h) => {
     linear(w2, h);
     w2.usageDown = h >= 20;
   });
-  assert(r2.items.flat().some((i) => i.ref === "pula alfa"));
-  assertEquals(r2.items.flat().filter((i) => i.ref === "pula alfa").length, 1);
+  assertEquals(r2.items.flat().map(win), ["alfa-tydzien"]);
 });
 
-Deno.test("limity: przecięcie krótkiego i długiego okna", async () => {
+Deno.test("limity (L1-3): dowiązanie do tego samego katalogu nie daje drugiego budżetu", async () => {
+  const text = `${PARAMS}
+[[kolektor]]
+nazwa = "a"
+typ = "cache"
+katalog = "/atrapa/a"
+[[kolektor]]
+nazwa = "b"
+typ = "cache"
+katalog = "/atrapa/b"
+[[okno]]
+nazwa = "pierwsze"
+konto = "k1"
+pomiary = ["a:dostawca-alfa/weekly"]
+[[okno]]
+nazwa = "drugie"
+konto = "k2"
+pomiary = ["b:dostawca-alfa/weekly"]
+[[pula]]
+nazwa = "p1"
+modele = "M"
+hosty = ["a"]
+prace = ["x"]
+budzet = "pierwsze"
+[[pula]]
+nazwa = "p2"
+modele = "M"
+hosty = ["b"]
+prace = ["x"]
+budzet = "drugie"
+`;
+  const w = world();
+  const src = source(w, {
+    config: text,
+    realPath: () => Promise.resolve("/atrapa/prawdziwy"),
+  });
+  const { items } = await run(w, src, 0, 26, (h) => linear(w, h));
+  assertEquals(items.flat().map(win), ["pierwsze"]);
+  const out = await report(src);
+  assertStringIncludes(out, "kolektor b (cache): PROBLEM; odczyt nieudany");
+  assertStringIncludes(out, "to samo źródło co kolektor a");
+  assertStringIncludes(out, "drugie: brak odczytu");
+});
+
+/** Wspólne okno dwóch zakresów i dodatkowe okno tylko jednego z nich. */
+const SHARED = `${PARAMS}
+[[kolektor]]
+nazwa = "host-a"
+typ = "cache"
+katalog = "/atrapa/cache"
+[[okno]]
+nazwa = "wspolne"
+pomiary = ["host-a:konto/weekly"]
+[[okno]]
+nazwa = "tylko-a"
+pomiary = ["host-a:konto/model-a"]
+[[pula]]
+nazwa = "a"
+modele = "Model A"
+hosty = ["host-a"]
+prace = ["przeglad"]
+budzet = "wspolne"
+ograniczenia = ["tylko-a"]
+[[pula]]
+nazwa = "b"
+modele = "Model B"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "wspolne"
+`;
+
+Deno.test("limity (L1-4): wspólne okno opisane raz; wyczerpane okno A nie blokuje B", async () => {
+  const w = world();
+  const src = source(w, { config: SHARED });
+  let modelA = 95;
+  const set = (h: number) => {
+    w.cache.konto = {
+      weekly: [20 + 0.5 * h, RESET],
+      "model-a": [modelA, RESET],
+    };
+  };
+  const { items, cursor } = await run(w, src, 0, 26, set);
+  // Jeden sygnał na okno, budżet podany raz, A pominięte z powodem.
+  assertEquals(items.flat().length, 1);
+  const item = items.flat()[0];
+  assertEquals(win(item), "wspolne");
+  assertStringIncludes(item.fields.budzet, "najwyżej 35 pp okna wspolne");
+  assertStringIncludes(item.fields.budzet, "łącznie dla wszystkich zakresów");
+  assertEquals(
+    Object.keys(item.fields).filter((k) => k.startsWith("zakres")),
+    ["zakres b"],
+  );
+  assertStringIncludes(
+    item.fields.pominiete,
+    "a (tylko-a: ograniczenie wyczerpane",
+  );
+  assertEquals(JSON.parse(item.check!).scopes, ["b"]);
+  const text = await report(src);
+  assertStringIncludes(
+    text,
+    "a (subskrypcja; host-a; budżet wspolne, ograniczenia tylko-a): WYCZERPANE",
+  );
+  assertStringIncludes(
+    text,
+    "b (subskrypcja; host-a; budżet wspolne): NADWYŻKA",
+  );
+
+  // Okno A z zapasem: ten sam budżet, oba zakresy; nowy zakres to istotna
+  // zmiana, ale dopiero po odstępie.
+  modelA = 30;
+  const next = await run(w, src, 26.5, 32.5, set, cursor);
+  const again = next.items.flat();
+  assertEquals(again.length, 1);
+  assertEquals(
+    next.items.findIndex((l) => l.length > 0),
+    7,
+    "po odstępie 6 h od pierwszego sygnału (24 h)",
+  );
+  assertEquals(
+    Object.keys(again[0].fields).filter((k) => k.startsWith("zakres")),
+    ["zakres a", "zakres b"],
+  );
+  assertStringIncludes(
+    again[0].fields["zakres a"],
+    "ograniczenia: tylko-a zużyte 30%, najwyżej 60 pp ponad bufor",
+  );
+  // Budżet nie jest podawany osobno dla każdego zakresu.
+  assertEquals(
+    Object.values(again[0].fields).filter((v) => v.includes("pp okna")).length,
+    1,
+  );
+});
+
+Deno.test("limity (L1-11): przecięcie krótkiego i długiego okna, ważność do najbliższego resetu", async () => {
   const w = world();
   const src = source(w);
-  let short = 95;
   const set = (h: number) => {
     linear(w, h);
     w.cache["dostawca-beta"] = {
       weekly: [10 + 0.4 * h, RESET],
-      "5h": [short, w.now + 3 * HOUR],
+      // Krótkie okno: do 26 h wyczerpane, potem nowe okno z zapasem.
+      "5h": h < 26 ? [95, T0 + 26 * HOUR] : [30, T0 + 28.5 * HOUR],
     };
   };
-  const first = await run(w, src, 26, set);
+  const first = await run(w, src, 0, 25.5, set);
   assert(
-    first.items.flat().every((i) => i.ref !== "pula beta"),
+    first.items.flat().every((i) => win(i) !== "beta-tydzien"),
     "krótkie okno wyczerpane",
   );
   assertStringIncludes(
-    (await src.report()).join("\n"),
-    "beta (subskrypcja; host-a): WYCZERPANE – piec-godzin: ograniczenie wyczerpane",
+    await report(src),
+    "beta (subskrypcja; host-a; budżet beta-tydzien, ograniczenia beta-5h): WYCZERPANE – beta-5h: ograniczenie wyczerpane",
   );
-  short = 30;
-  w.now += HOUR / 2;
-  set(26.5);
-  const next = await src.poll(first.cursor);
-  const beta = next.items.find((i) => i.ref === "pula beta")!;
+  const next = await run(w, src, 26, 27, set, first.cursor);
+  // Nowe krótkie okno potrzebuje kilku kolejnych próbek (26; 26,5; 27).
+  assertEquals(next.items[0], []);
+  assertEquals(next.items[1], []);
+  const beta = next.items[2].find((i) => win(i) === "beta-tydzien")!;
   assertStringIncludes(
-    beta.fields["ograniczenie piec-godzin"],
-    "najwyżej 60 pp",
+    beta.fields["zakres beta"],
+    "ograniczenia: beta-5h zużyte 30%, najwyżej 60 pp ponad bufor",
   );
-  assertStringIncludes(beta.fields.budzet, "nie przekraczaj też ograniczeń");
-  assertEquals(
-    beta.fields.prace,
-    "implementacja | testy (tylko te typy pracy)",
+  assertStringIncludes(
+    beta.fields["zakres beta"],
+    "prace: implementacja | testy (tylko te typy pracy)",
   );
-  // Ważność nie dłuższa niż najbliższy reset (krótkiego okna, ale ono jest
-  // tylko ograniczeniem – i tak min z resetów okien puli).
-  assertEquals(next.expires, Math.min(w.now + 2 * HOUR, w.now + 3 * HOUR));
+  // Każde okno ma własny termin ważności: beta do resetu krótkiego okna,
+  // alfa (osobny sygnał) do własnej ważności.
+  assertEquals(beta.expires, T0 + 28.5 * HOUR);
+  const alfa = first.items.flat().find((i) => win(i) === "alfa-tydzien")!;
+  assertEquals(alfa.expires, T0 + 26 * HOUR);
+});
+
+Deno.test("limity (L1-9): zmiana źródła okna = zimny start historii i deduplikacji", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const a = source(w, { dataDir: dir });
+  const before = await run(w, a, 0, 26, (h) => linear(w, h));
+  assertEquals(before.items.flat().map(win), ["alfa-tydzien"]);
+  // Inne konto (etykieta) albo inny zestaw pomiarów: historia nie przechodzi.
+  for (
+    const changed of [
+      CONFIG.replace(
+        'nazwa = "alfa-tydzien"',
+        'nazwa = "alfa-tydzien"\nkonto = "inne"',
+      ),
+      CONFIG.replace(
+        '["host-a:dostawca-alfa/weekly", "uslugi:alfa/weekly"]',
+        '["host-a:dostawca-alfa/weekly"]',
+      ),
+    ]
+  ) {
+    const b = source(w, { dataDir: dir, config: changed });
+    w.now += HOUR / 2;
+    linear(w, (w.now - T0) / HOUR);
+    const r = await b.poll(before.cursor);
+    assertEquals(r.items, []);
+    // Jedyna próbka to bieżący odczyt: stara doba historii nie przeszła.
+    assertStringIncludes(
+      await report(b),
+      "alfa-tydzien: za krótka historia (0 h, 1 próbek",
+    );
+    assertEquals(
+      (r.cursor as { signals: Record<string, unknown> }).signals,
+      {},
+      "zgłoszenie dla starej tożsamości zapomniane",
+    );
+  }
 });
 
 Deno.test("limity: restart demona – historia i deduplikacja przetrwają", async () => {
   const dir = await Deno.makeTempDir();
   const w = world();
-  const a = source(w, dir);
-  const before = await run(w, a, 26, (h) => linear(w, h));
-  assertEquals(
-    before.items.flat().filter((i) => i.ref === "pula alfa").length,
-    1,
-  );
+  const a = source(w, { dataDir: dir });
+  const before = await run(w, a, 0, 26, (h) => linear(w, h));
+  assertEquals(before.items.flat().map(win), ["alfa-tydzien"]);
   // Nowa instancja (nowy proces) z tym samym katalogiem danych i kursorem.
-  const b = source(w, dir);
-  w.now += HOUR / 2;
-  linear(w, 26.5);
-  const again = await b.poll(before.cursor);
+  const b = source(w, { dataDir: dir });
+  const again = await run(w, b, 26.5, 33, (h) => linear(w, h), before.cursor);
   assertEquals(
-    again.items,
+    again.items.flat(),
     [],
     "ta sama nadwyżka nie budzi ponownie po restarcie",
   );
-  assertStringIncludes((await b.report()).join("\n"), "NADWYŻKA");
-  // Po odstępie sygnał wraca; po zmianie resetu historia zaczyna nowy odcinek.
-  w.now += 6 * HOUR;
-  linear(w, 33);
-  const later = await b.poll(again.cursor);
-  assertEquals(later.items.map((i) => i.ref), ["pula alfa"]);
+  assertStringIncludes(await report(b), "NADWYŻKA");
+  // Po zmianie resetu historia zaczyna nowy odcinek.
   w.now += HOUR / 2;
   w.cache["dostawca-alfa"] = { weekly: [1, RESET + 168 * HOUR] };
   w.usage.alfa = { weekly: [1, RESET + 168 * HOUR] };
-  const reset = await b.poll(later.cursor);
+  const reset = await b.poll(again.cursor);
   assertEquals(reset.items, [], "po resecie zimny start");
-  assertStringIncludes((await b.report()).join("\n"), "za krótka historia");
+  assertStringIncludes(await report(b), "za krótka historia");
+});
+
+Deno.test("limity (L1-1): ponowna ocena tuż przed wysyłką wycofuje nieaktualny sygnał", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir });
+  const { items } = await run(w, src, 0, 24, (h) => linear(w, h));
+  const check = items.flat()[0].check!;
+  assertEquals(await src.revalidate(check), null, "nic się nie zmieniło");
+  const saved = await savedHistory(dir);
+  // Zużycie skoczyło: brak nadwyżki, sygnał wycofany.
+  w.now += 10 * MIN;
+  w.cache["dostawca-alfa"] = { weekly: [100, RESET] };
+  w.usage.alfa = { weekly: [100, RESET] };
+  assertStringIncludes(
+    (await src.revalidate(check))!,
+    "okno alfa-tydzien nie ma już nadwyżki",
+  );
+  // Usługa i cache milkną: limit nieznany – też wycofanie.
+  w.now += 30 * MIN;
+  w.usageDown = true;
+  w.cacheAt = () => w.now - HOUR;
+  assertStringIncludes((await src.revalidate(check))!, "dane nieświeże");
+  // Ponowna ocena nie zapisuje historii.
+  assertEquals(await savedHistory(dir), saved);
+  // Budżet niższy niż zgłoszony albo inny reset.
+  const parsed = JSON.parse(check);
+  w.usageDown = false;
+  w.cacheAt = () => w.now;
+  linear(w, 24.5);
+  assertStringIncludes(
+    (await src.revalidate(JSON.stringify({ ...parsed, budget: 90 })))!,
+    "spadł z 90",
+  );
+  // Spadek mniejszy niż `zmiana` (5 pp) nie wycofuje.
+  assertEquals(
+    await src.revalidate(
+      JSON.stringify({ ...parsed, budget: parsed.budget + 4 }),
+    ),
+    null,
+  );
+  assertStringIncludes(
+    (await src.revalidate(
+      JSON.stringify({ ...parsed, reset: parsed.reset + HOUR }),
+    ))!,
+    "zmienił się termin resetu",
+  );
+  assertStringIncludes(
+    (await src.revalidate(JSON.stringify({ ...parsed, identity: "x" })))!,
+    "zmieniło się źródło okna",
+  );
+  assertEquals(await src.revalidate("{"), "nieczytelne dane sygnału");
 });
 
 Deno.test("limity: próba na sucho nie zapisuje historii", async () => {
   const dir = await Deno.makeTempDir();
   const w = world();
   linear(w, 0);
-  const dry = await source(w, dir).dryRun();
+  const dry = await source(w, { dataDir: dir }).dryRun();
   assertEquals(dry.items, []);
-  assert(dry.lines.some((l) => l.includes("za krótka historia")));
+  assert(
+    dry.lines.some((l) => l.includes("za krótka historia (0 h, 1 próbek")),
+  );
   assertEquals([...Deno.readDirSync(dir)].length, 0);
 });
 
 Deno.test("limity: pula z błędem źródła ma limit NIEZNANY, nie wyczerpany i bez sugestii", async () => {
   const w = world();
   const src = source(w);
-  const { items } = await run(w, src, 26, (h) => {
+  const { items } = await run(w, src, 0, 26, (h) => {
     linear(w, h);
     // Źródło pchające przestało się logować: stare dane z flagą i błędem.
     w.usageStale = true;
     w.cacheAt = () => T0;
   });
   assertEquals(items.flat(), []);
-  const report = (await src.report()).join("\n");
+  const text = await report(src);
   assertStringIncludes(
-    report,
-    "alfa (subskrypcja; host-a, host-b): LIMIT NIEZNANY",
+    text,
+    "alfa (subskrypcja; host-a, host-b; budżet alfa-tydzien): LIMIT NIEZNANY",
   );
-  assertStringIncludes(report, "błąd źródła credentials_missing");
-  assert(!report.includes("alfa (subskrypcja; host-a, host-b): WYCZERPANE"));
-  // Także pomiar, którego nikt nie dostarcza, to „nieznany”, nie „wyczerpany”.
+  assertStringIncludes(text, "źródło nie ma danych logowania do dostawcy");
+  assert(!text.includes("budżet alfa-tydzien): WYCZERPANE"));
+});
+
+/** U-1: tylko usługa zużycia, okno tygodniowe i krótkie jednego miernika. */
+const USAGE_ONLY = `${PARAMS}
+[[kolektor]]
+nazwa = "uslugi"
+typ = "usage"
+adres = "https://usage.example.test/v1/usage"
+login = "przyklad.usage.login"
+haslo = "przyklad.usage.haslo"
+[[okno]]
+nazwa = "tydzien"
+pomiary = ["uslugi:alfa/weekly"]
+[[okno]]
+nazwa = "krotkie"
+pomiary = ["uslugi:alfa/5h"]
+[[pula]]
+nazwa = "alfa"
+modele = "Model Alfa"
+hosty = ["host-a"]
+prace = ["testy"]
+budzet = "tydzien"
+ograniczenia = ["krotkie"]
+`;
+
+Deno.test("limity (U-1): nieaktualny miernik z błędem i minionym resetem – LIMIT NIEZNANY, bez próbek", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir, config: USAGE_ONLY });
+  let stale = true;
+  w.respond = () =>
+    Response.json({
+      version: 1,
+      meters: [{
+        id: "alfa",
+        stale,
+        error: stale ? "credentials_missing" : null,
+        updatedAt: new Date(stale ? w.now - 24 * HOUR : w.now).toISOString(),
+        windows: [
+          {
+            label: "weekly",
+            usedPercent: 20,
+            resetsAt: new Date(T0 + 3 * 24 * HOUR).toISOString(),
+          },
+          {
+            label: "5h",
+            usedPercent: 10,
+            resetsAt: new Date(w.now - HOUR).toISOString(),
+          },
+        ],
+      }],
+    });
+  const { items } = await run(w, src, 0, 3, () => {});
+  assertEquals(items.flat(), []);
+  const text = await report(src);
   assertStringIncludes(
-    report,
-    "gamma (subskrypcja; host-a): LIMIT NIEZNANY – tydzien: brak odczytu",
+    text,
+    "alfa (subskrypcja; host-a; budżet tydzien, ograniczenia krotkie): LIMIT NIEZNANY",
   );
+  assertStringIncludes(text, "źródło nie ma danych logowania do dostawcy");
+  assertStringIncludes(text, "tydzien [budzet, limit nieznany]");
+  assertStringIncludes(text, "krotkie [ograniczenie, limit nieznany]");
+  assertStringIncludes(text, "kolektor uslugi (usage): PROBLEM; odczyt udany");
+  assertStringIncludes(text, "najnowszy wiarygodny pomiar — (brak)");
+  assertStringIncludes(text, "pomiar 1440 min temu");
+  let saved = await savedHistory(dir);
+  assertEquals(saved.windows.tydzien.current, undefined);
+  assertEquals(saved.windows.krotkie.current, undefined);
+
+  // Świeży miernik, ale krótkie okno z resetem w przeszłości: to okno nadal
+  // nieznane i bez próbek, tygodniowe zbiera historię.
+  stale = false;
+  await run(w, src, 3.5, 4, () => {});
+  const fresh = await report(src);
+  assertStringIncludes(fresh, "krotkie [ograniczenie, limit nieznany]");
+  assertStringIncludes(fresh, "termin resetu w przeszłości");
+  saved = await savedHistory(dir);
+  assertEquals(saved.windows.tydzien.current?.samples.length, 2);
+  assertEquals(saved.windows.krotkie.current, undefined);
+});
+
+Deno.test("limity (L1-2): błąd źródła i odpowiedź usługi nie trafiają do historii ani statusu", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir, config: USAGE_ONLY });
+  const secret = "haslo-Z-odpowiedzi-123";
+  w.respond = () =>
+    Response.json({
+      version: 1,
+      meters: [{
+        id: "alfa",
+        stale: true,
+        error: `login failed for ${secret}`,
+        updatedAt: new Date(w.now).toISOString(),
+        windows: [{ label: "weekly", usedPercent: 20, resetsAt: null }],
+      }],
+    });
+  await src.poll(null);
+  const first = JSON.stringify(await savedHistory(dir));
+  assertStringIncludes(first, "błąd źródła (nieznany kod)");
+  w.now += HOUR;
+  w.respond = () => new Response(`{"error": "${secret}"`, { status: 200 });
+  await src.poll(null);
+  w.now += HOUR;
+  w.respond = () => new Response(secret, { status: 500 });
+  await src.poll(null);
+  const text = await report(src);
+  assertStringIncludes(text, "błąd: HTTP 500");
+  const file = JSON.stringify(await savedHistory(dir));
+  assert(
+    ![text, first, file].some((t) => t.includes(secret)),
+    "sekret z odpowiedzi w statusie albo historii",
+  );
+});
+
+Deno.test("limity: dane logowania z pliku, który już leży na maszynie", async () => {
+  const withFile = CONFIG.replace(
+    'login = "przyklad.usage.login"\nhaslo = "przyklad.usage.haslo"',
+    'plik_logowania = "/atrapa/logowanie.json"',
+  );
+  const w = world();
+  let login = JSON.stringify({
+    url: "https://usage.example.test",
+    username: "uzytkownik",
+    password: "haslo-z-pliku",
+  });
+  const paths: string[] = [];
+  const src = source(w, {
+    config: withFile,
+    readLoginFile: (path) => {
+      paths.push(path);
+      return Promise.resolve(login);
+    },
+  });
+  linear(w, 0);
+  await src.poll(null);
+  assertEquals(paths, ["/atrapa/logowanie.json"]);
+  assertEquals(w.auth, `Basic ${btoa("uzytkownik:haslo-z-pliku")}`);
+  assertStringIncludes(await report(src), "kolektor uslugi (usage): zdrowy");
+  login = JSON.stringify({ username: "uzytkownik" });
+  w.now += HOUR;
+  await src.poll(null);
+  assertStringIncludes(
+    await report(src),
+    "błąd: plik logowania bez pól username i password",
+  );
+  login = "{haslo-z-pliku";
+  w.now += HOUR;
+  await src.poll(null);
+  const text = await report(src);
+  assertStringIncludes(text, "błąd: plik logowania nieczytelny");
+  assert(!text.includes("haslo-z-pliku"));
 });

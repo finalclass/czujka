@@ -4,6 +4,10 @@
  * `GET /v1/usage` usługi zbierającej zużycie. Żaden kolektor nie odpytuje
  * dostawców modeli ani nie uruchamia modelu. Z plików cache czytamy wyłącznie
  * pola stanu i limitów; pól tożsamości konta nie odczytujemy.
+ *
+ * Tekst pochodzący ze źródła nigdy nie trafia do historii ani do statusu:
+ * znane kody błędów zamieniamy na własne komunikaty, pozostałe na komunikat
+ * ogólny. Każdy odczyt ma limit bajtów, rekordów i czasu.
  */
 import type { SecretReader } from "../types.ts";
 import type { CacheCollector, UsageCollector } from "./konfig.ts";
@@ -16,24 +20,62 @@ export interface Reading {
   resetsAt: number | null;
   /** Kiedy dostawca został zmierzony (nie: kiedy czytaliśmy plik). */
   measuredAt: number;
-  /** Źródło samo oznaczyło odczyt jako nieaktualny. */
+  /** Odczyt niewiarygodny (źródło oznaczyło go jako nieaktualny, błąd, reset w przeszłości). */
   stale: boolean;
-  /** Błąd zgłoszony przez źródło przy tym pomiarze (oczyszczony). */
-  sourceError?: string;
+  /** Dlaczego niewiarygodny – zawsze własny komunikat, nie tekst źródła. */
+  problem?: string;
+  /** To samo okno podane w jednej migawce kilka razy z różnymi wartościami. */
+  conflict?: boolean;
 }
 
 export interface CollectorResult {
   name: string;
   readings: Reading[];
-  /** Błąd całego kolektora (bez sekretów). */
+  /** Błąd całego kolektora (własny komunikat, bez sekretów i treści źródła). */
   error?: string;
   /** Odkryte instancje i ich stan, np. `dostawca: gotowy, okna: a, b`. */
   discovered: string[];
 }
 
-const SAFE = /[^A-Za-z0-9 _.,:/()%+-]/g;
-const safe = (value: unknown, limit = 60) =>
-  String(value ?? "").replace(SAFE, "?").slice(0, limit);
+/** Największy plik cache i ciało odpowiedzi (bajty). */
+export const MAX_BYTES = 1024 * 1024;
+/** Największy plik logowania (bajty). */
+const MAX_LOGIN_BYTES = 64 * 1024;
+/** Najwięcej plików `<dostawca>.json` w katalogu cache. */
+export const MAX_FILES = 100;
+/** Najwięcej okien jednego dostawcy albo miernika. */
+export const MAX_WINDOWS = 50;
+/** Najwięcej mierników w migawce usługi. */
+export const MAX_METERS = 100;
+/** Najdłuższa praca kolektora cache. */
+export const CACHE_TIME_MS = 10_000;
+
+/** Komunikaty dla znanych kodów błędów usługi zużycia. */
+const USAGE_ERRORS: Record<string, string> = {
+  credentials_missing: "źródło nie ma danych logowania do dostawcy",
+  login_required: "źródło wymaga ponownego zalogowania do dostawcy",
+  auth_expired: "logowanie źródła do dostawcy wygasło",
+  auth_refresh_failed: "źródło nie odnowiło logowania do dostawcy",
+  credentials_write_failed: "źródło nie zapisało danych logowania",
+  provider_unavailable: "dostawca niedostępny dla źródła",
+  temporarily_unavailable: "dostawca chwilowo niedostępny",
+  source_offline: "źródło nie dosyła danych",
+  invalid_response: "dostawca zwrócił nieczytelne dane",
+  invalid_configuration: "źródło ma błędną konfigurację",
+  push_failed: "źródło nie przesłało danych",
+  unknown_provider: "nieznany dostawca w źródle",
+};
+
+/** Własny komunikat dla kodu błędu źródła; tekst źródła nigdy nie przechodzi. */
+export function sourceProblem(code: unknown): string {
+  return typeof code === "string" && Object.hasOwn(USAGE_ERRORS, code)
+    ? USAGE_ERRORS[code]
+    : "błąd źródła (nieznany kod)";
+}
+
+/** Krótki token stanu z pliku cache (np. `ready`); inaczej `?`. */
+const token = (value: unknown) =>
+  typeof value === "string" && /^[a-z][a-z_-]{0,23}$/.test(value) ? value : "?";
 
 const time = (value: unknown): number | null => {
   if (typeof value !== "string") return null;
@@ -50,9 +92,83 @@ const percent = (value: unknown): number | null =>
 const isObject = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === "object" && !Array.isArray(v);
 
+/** Błąd z komunikatem przygotowanym przez kolektor (bezpiecznym do pokazania). */
+class CollectorError extends Error {}
+
+/** Czyta plik, przerywając po `max` bajtach (reszty nie wczytuje). */
+export async function readBounded(path: string, max: number): Promise<string> {
+  const file = await Deno.open(path, { read: true });
+  return await readStream(file.readable, max);
+}
+
+async function readStream(
+  stream: ReadableStream<Uint8Array>,
+  max: number,
+): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      throw new CollectorError(`za duże dane (ponad ${max} B)`);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(out);
+}
+
+/**
+ * Jedno okno podane kilka razy w tej samej migawce: identyczne wpisy łączymy,
+ * sprzeczne zamieniamy na jeden odczyt oznaczony jako sprzeczny (nigdy nie
+ * wybieramy „ostatniego”).
+ */
+export function mergeDuplicates(readings: Reading[]): Reading[] {
+  const byRef = new Map<string, Reading>();
+  for (const r of readings) {
+    const prev = byRef.get(r.ref);
+    if (!prev) {
+      byRef.set(r.ref, r);
+      continue;
+    }
+    if (
+      prev.conflict || prev.usedPercent !== r.usedPercent ||
+      prev.resetsAt !== r.resetsAt || prev.measuredAt !== r.measuredAt ||
+      prev.stale !== r.stale
+    ) {
+      byRef.set(r.ref, {
+        ...prev,
+        stale: true,
+        conflict: true,
+        problem: "okno powtórzone w migawce ze sprzecznymi wartościami",
+      });
+    }
+  }
+  return [...byRef.values()];
+}
+
+/** Okno z terminem resetu w przeszłości to stary odczyt, nie bieżący stan. */
+function pastReset(r: Reading, now: number): Reading {
+  return r.resetsAt !== null && r.resetsAt <= now
+    ? { ...r, stale: true, problem: r.problem ?? "termin resetu w przeszłości" }
+    : r;
+}
+
 export interface CacheDeps {
+  /** Odczyt pliku; domyślnie z limitem {@link MAX_BYTES}. */
   readTextFile?: (path: string) => Promise<string>;
   readDir?: (path: string) => AsyncIterable<{ name: string; isFile: boolean }>;
+  /** Zegar limitu czasu pracy kolektora. */
+  clock?: () => number;
 }
 
 const PROVIDER = /^[A-Za-z0-9_-]{1,40}$/;
@@ -62,6 +178,7 @@ export function parseCacheFile(
   collector: string,
   provider: string,
   text: string,
+  now: number,
 ): { readings: Reading[]; line: string } {
   let doc: unknown;
   try {
@@ -75,7 +192,7 @@ export function parseCacheFile(
   if (doc.enabled === false) {
     return { readings: [], line: `${provider}: wyłączony` };
   }
-  const status = safe(doc.status ?? "?", 20);
+  const status = token(doc.status);
   const limits = doc.usageLimits;
   if (!isObject(limits)) {
     return {
@@ -87,7 +204,7 @@ export function parseCacheFile(
     return {
       readings: [],
       line: `${provider}: ${status}, limity niedostępne (${
-        safe(limits.unavailable.reason, 30)
+        token(limits.unavailable.reason)
       })`,
     };
   }
@@ -95,43 +212,53 @@ export function parseCacheFile(
   const windows = Array.isArray(limits.windows) ? limits.windows : [];
   const readings: Reading[] = [];
   const names: string[] = [];
-  for (const w of windows) {
+  for (const w of windows.slice(0, MAX_WINDOWS)) {
     if (!isObject(w) || typeof w.id !== "string" || !PROVIDER.test(w.id)) {
       continue;
     }
     names.push(w.id);
     const used = percent(w.usedPercent);
     if (used === null || measuredAt === null) continue;
-    readings.push({
+    readings.push(pastReset({
       ref: `${collector}:${provider}/${w.id}`,
       usedPercent: used,
       resetsAt: time(w.resetsAt),
       measuredAt,
       stale: false,
-    });
+    }, now));
   }
+  const more = windows.length > MAX_WINDOWS
+    ? `, pominięto okien ponad ${MAX_WINDOWS}`
+    : "";
   return {
-    readings,
+    readings: mergeDuplicates(readings),
     line: names.length
-      ? `${provider}: ${status}, okna: ${names.join(", ")}`
+      ? `${provider}: ${status}, okna: ${[...new Set(names)].join(", ")}${more}`
       : `${provider}: ${status}, brak okien limitów`,
   };
 }
 
 export async function collectCache(
   c: CacheCollector,
+  now: number,
   deps: CacheDeps = {},
 ): Promise<CollectorResult> {
-  const readText = deps.readTextFile ?? Deno.readTextFile;
+  const readText = deps.readTextFile ??
+    ((path: string) => readBounded(path, MAX_BYTES));
   const readDir = deps.readDir ?? Deno.readDir;
+  const clock = deps.clock ?? Date.now;
+  const deadline = clock() + CACHE_TIME_MS;
   const result: CollectorResult = {
     name: c.name,
     readings: [],
     discovered: [],
   };
   const providers: string[] = [];
+  let entries = 0;
   try {
     for await (const entry of readDir(c.dir)) {
+      // Limit wpisów katalogu (także nie-plików), żeby nie przeglądać bez końca.
+      if (++entries > MAX_FILES * 10) break;
       const match = /^(.+)\.json$/.exec(entry.name);
       if (entry.isFile && match && PROVIDER.test(match[1])) {
         providers.push(match[1]);
@@ -139,19 +266,36 @@ export async function collectCache(
     }
   } catch (error) {
     result.error = `nie można odczytać katalogu cache (${
-      error instanceof Error ? error.name : "błąd"
+      error instanceof Error ? token(error.name.toLowerCase()) : "błąd"
     })`;
     return result;
   }
-  for (const provider of providers.sort()) {
+  providers.sort();
+  if (providers.length > MAX_FILES) {
+    result.error =
+      `za dużo plików w katalogu cache (${providers.length}); czytam pierwsze ${MAX_FILES}`;
+    providers.length = MAX_FILES;
+  }
+  for (const provider of providers) {
+    if (clock() > deadline) {
+      result.error = `przekroczony czas pracy kolektora (${
+        CACHE_TIME_MS / 1000
+      } s); pominięto część plików`;
+      break;
+    }
     let text: string;
     try {
       text = await readText(`${c.dir}/${provider}.json`);
-    } catch {
-      result.discovered.push(`${provider}: plik nieczytelny`);
+      if (text.length > MAX_BYTES) throw new CollectorError("za duży plik");
+    } catch (error) {
+      result.discovered.push(
+        `${provider}: ${
+          error instanceof CollectorError ? "plik za duży" : "plik nieczytelny"
+        }`,
+      );
       continue;
     }
-    const parsed = parseCacheFile(c.name, provider, text);
+    const parsed = parseCacheFile(c.name, provider, text, now);
     result.readings.push(...parsed.readings);
     result.discovered.push(parsed.line);
   }
@@ -162,6 +306,8 @@ export async function collectCache(
 export interface UsageDeps {
   fetch?: typeof fetch;
   secret: SecretReader;
+  /** Odczyt pliku logowania; domyślnie z limitem bajtów. */
+  readTextFile?: (path: string) => Promise<string>;
   timeoutMs?: number;
 }
 
@@ -169,52 +315,105 @@ export interface UsageDeps {
 export function parseUsageSnapshot(
   collector: string,
   doc: unknown,
+  now: number,
 ): { readings: Reading[]; discovered: string[] } {
   if (!isObject(doc) || doc.version !== 1 || !Array.isArray(doc.meters)) {
-    throw new Error("nieznany format migawki (oczekiwano version 1)");
+    throw new CollectorError("nieznany format migawki (oczekiwano version 1)");
   }
   const readings: Reading[] = [];
   const discovered: string[] = [];
-  for (const m of doc.meters) {
+  if (doc.meters.length > MAX_METERS) {
+    discovered.push(`pominięto mierników ponad ${MAX_METERS}`);
+  }
+  for (const m of doc.meters.slice(0, MAX_METERS)) {
     if (!isObject(m) || typeof m.id !== "string" || !PROVIDER.test(m.id)) {
       continue;
     }
-    const stale = m.stale === true;
-    const sourceError = m.error ? safe(m.error, 40) : undefined;
-    const error = sourceError ? `, błąd ${sourceError}` : "";
+    const problem = m.error
+      ? sourceProblem(m.error)
+      : m.stale === true
+      ? "źródło oznaczyło dane jako nieaktualne"
+      : undefined;
+    // Czas pomiaru to `updatedAt` miernika, nie chwila odpowiedzi HTTP.
     const measuredAt = time(m.updatedAt);
     const windows = Array.isArray(m.windows) ? m.windows : [];
     const names: string[] = [];
-    for (const w of windows) {
+    for (const w of windows.slice(0, MAX_WINDOWS)) {
       if (
         !isObject(w) || typeof w.label !== "string" || !PROVIDER.test(w.label)
       ) continue;
       names.push(w.label);
       const used = percent(w.usedPercent);
       if (used === null || measuredAt === null) continue;
-      readings.push({
+      readings.push(pastReset({
         ref: `${collector}:${m.id}/${w.label}`,
         usedPercent: used,
         resetsAt: time(w.resetsAt),
         measuredAt,
-        stale: stale || sourceError !== undefined,
-        ...(sourceError ? { sourceError } : {}),
-      });
+        stale: problem !== undefined,
+        ...(problem ? { problem } : {}),
+      }, now));
     }
     const kind = names.length
-      ? `okna: ${names.join(", ")}`
+      ? `okna: ${[...new Set(names)].join(", ")}`
       : isObject(m.balance)
       ? "saldo (środki przedpłacone)"
       : "brak danych";
-    discovered.push(
-      `${m.id}: ${kind}${stale ? ", nieaktualne" : ""}${error}`,
-    );
+    const age = measuredAt === null
+      ? ", bez czasu pomiaru"
+      : `, pomiar ${Math.round((now - measuredAt) / 60_000)} min temu`;
+    discovered.push(`${m.id}: ${kind}${age}${problem ? `; ${problem}` : ""}`);
   }
-  return { readings, discovered };
+  return { readings: mergeDuplicates(readings), discovered };
+}
+
+/** Komunikat błędu kolektora usage: nigdy tekst odpowiedzi ani wyjątku. */
+function usageError(error: unknown): string {
+  if (error instanceof CollectorError) return error.message;
+  if (error instanceof DOMException) {
+    return error.name === "TimeoutError" || error.name === "AbortError"
+      ? "przekroczony czas odpowiedzi usługi"
+      : "błąd odczytu usługi";
+  }
+  if (error instanceof SyntaxError) return "nieczytelna odpowiedź usługi";
+  if (error instanceof TypeError) return "brak połączenia z usługą";
+  return "błąd odczytu usługi";
+}
+
+async function credentials(
+  c: UsageCollector,
+  deps: UsageDeps,
+): Promise<[string, string]> {
+  if (c.auth.type === "flota") {
+    try {
+      return [
+        await deps.secret(c.auth.loginKey),
+        await deps.secret(c.auth.passwordKey),
+      ];
+    } catch {
+      throw new CollectorError("brak danych logowania w config.toml Floty");
+    }
+  }
+  let doc: unknown;
+  try {
+    const read = deps.readTextFile ??
+      ((path: string) => readBounded(path, MAX_LOGIN_BYTES));
+    doc = JSON.parse(await read(c.auth.path));
+  } catch {
+    throw new CollectorError("plik logowania nieczytelny");
+  }
+  if (
+    !isObject(doc) || typeof doc.username !== "string" ||
+    typeof doc.password !== "string" || !doc.username || !doc.password
+  ) {
+    throw new CollectorError("plik logowania bez pól username i password");
+  }
+  return [doc.username, doc.password];
 }
 
 export async function collectUsage(
   c: UsageCollector,
+  now: number,
   deps: UsageDeps,
 ): Promise<CollectorResult> {
   const result: CollectorResult = {
@@ -223,8 +422,7 @@ export async function collectUsage(
     discovered: [],
   };
   try {
-    const login = await deps.secret(c.loginKey);
-    const password = await deps.secret(c.passwordKey);
+    const [login, password] = await credentials(c, deps);
     const basic = btoa(
       String.fromCharCode(...new TextEncoder().encode(`${login}:${password}`)),
     );
@@ -235,16 +433,21 @@ export async function collectUsage(
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(`HTTP ${response.status}`);
+      throw new CollectorError(`HTTP ${response.status}`);
     }
-    const parsed = parseUsageSnapshot(c.name, await response.json());
+    const length = Number(response.headers.get("content-length"));
+    if (Number.isFinite(length) && length > MAX_BYTES) {
+      await response.body?.cancel();
+      throw new CollectorError(`za duża odpowiedź (ponad ${MAX_BYTES} B)`);
+    }
+    const text = response.body
+      ? await readStream(response.body, MAX_BYTES)
+      : "";
+    const parsed = parseUsageSnapshot(c.name, JSON.parse(text), now);
     result.readings = parsed.readings;
     result.discovered = parsed.discovered;
   } catch (error) {
-    // Komunikat bez treści odpowiedzi i bez danych logowania.
-    result.error = error instanceof Error
-      ? safe(error.message, 120)
-      : "błąd odczytu";
+    result.error = usageError(error);
   }
   return result;
 }

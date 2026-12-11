@@ -47,6 +47,8 @@ export interface Delivery {
   error?: string;
   /** Po tej chwili (ms od epoki) niedoręczone wybudzenie jest porzucane. */
   expires?: number;
+  /** Dane do ponownej oceny przez źródło tuż przed każdą próbą wysyłki. */
+  check?: string;
 }
 
 export interface State {
@@ -79,7 +81,7 @@ function validDelivery(v: unknown): boolean {
   return isObject(v) && typeof v.id === "string" &&
     typeof v.watch === "string" && typeof v.text === "string" &&
     isNumber(v.created) && Number.isSafeInteger(v.attempts) &&
-    isNumber(v.next) && optString(v.error) &&
+    isNumber(v.next) && optString(v.error) && optString(v.check) &&
     (v.expires === undefined || isNumber(v.expires));
 }
 

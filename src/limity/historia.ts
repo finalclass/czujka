@@ -26,6 +26,11 @@ export interface ClosedSegment {
 }
 
 export interface WindowHistory {
+  /**
+   * Tożsamość okna z konfiguracji (konto, pomiary, źródła). Inna niż bieżąca =
+   * historia innego źródła: zimny start.
+   */
+  identity?: string;
   current?: Segment;
   closed: ClosedSegment[];
 }
@@ -37,6 +42,8 @@ export interface CollectorHealth {
   discovered: string[];
   /** Ile odczytów okien dał ostatni udany przebieg. */
   readings: number;
+  /** Czas najnowszego wiarygodnego (nie nieaktualnego) pomiaru z tego kolektora. */
+  newest?: number;
 }
 
 export interface History {
@@ -89,7 +96,9 @@ export function validateHistory(value: unknown): History {
   }
   for (const w of Object.values(value.windows)) {
     if (
-      !isObject(w) || !Array.isArray(w.closed) || !w.closed.every(validClosed)
+      !isObject(w) || !Array.isArray(w.closed) ||
+      !w.closed.every(validClosed) ||
+      (w.identity !== undefined && typeof w.identity !== "string")
     ) {
       throw new Error("uszkodzona historia okna");
     }
@@ -102,7 +111,7 @@ export function validateHistory(value: unknown): History {
   for (const c of Object.values(value.collectors)) {
     if (
       !isObject(c) || !finite(c.lastTry) || !Array.isArray(c.discovered) ||
-      !finite(c.readings)
+      !finite(c.readings) || (c.newest !== undefined && !finite(c.newest))
     ) throw new Error("uszkodzony stan kolektora");
   }
   if (!isObject(value.assessments)) value.assessments = {};
@@ -165,6 +174,26 @@ export function addSample(
   return true;
 }
 
+/** Część plików, do której da się pisać (w testach – atrapa krótkich zapisów). */
+export interface Writer {
+  write(data: Uint8Array): Promise<number>;
+}
+
+/**
+ * Zapisuje wszystkie bajty: pojedyncze `write()` może zapisać tylko część.
+ * Zapis bez postępu to błąd (nie pętla bez końca).
+ */
+export async function writeAll(file: Writer, data: Uint8Array): Promise<void> {
+  let at = 0;
+  while (at < data.length) {
+    const n = await file.write(data.subarray(at));
+    if (!Number.isInteger(n) || n <= 0) {
+      throw new Error("zapis historii limitów nie robi postępu");
+    }
+    at += n;
+  }
+}
+
 export class HistoryFile {
   constructor(readonly path: string) {}
 
@@ -204,11 +233,12 @@ export class HistoryFile {
       mode: 0o600,
     });
     try {
-      await file.write(new TextEncoder().encode(JSON.stringify(history)));
+      await writeAll(file, new TextEncoder().encode(JSON.stringify(history)));
       await file.sync();
     } finally {
       file.close();
     }
+    // Podmiana dopiero po zapisaniu i zsynchronizowaniu wszystkich bajtów.
     await Deno.rename(tmp, this.path);
   }
 }
