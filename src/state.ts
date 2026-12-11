@@ -27,6 +27,12 @@ export interface WatchState {
    * stanie sprzed harmonogramów: demon uzupełnia go przy wczytaniu czujki.
    */
   plan?: string;
+  /**
+   * Początek przebiegu, od którego trwa seria porcji (czujka z harmonogramem):
+   * po ostatniej porcji kolejny termin liczy się od tej chwili, więc termin,
+   * który minął w trakcie serii, wykona się raz, zaraz po niej.
+   */
+  seriesStart?: number;
 }
 
 export interface Delivery {
@@ -63,7 +69,8 @@ const optString = (v: unknown) => v === undefined || typeof v === "string";
 function validWatch(v: unknown): boolean {
   return isObject(v) && v.cursor !== undefined && isNumber(v.next) &&
     Number.isSafeInteger(v.failures) && optString(v.lastRun) &&
-    optString(v.lastWake) && optString(v.error) && optString(v.plan);
+    optString(v.lastWake) && optString(v.error) && optString(v.plan) &&
+    (v.seriesStart === undefined || isNumber(v.seriesStart));
 }
 
 function validDelivery(v: unknown): boolean {

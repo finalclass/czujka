@@ -1658,6 +1658,84 @@ Deno.test("demon: nieudane pierwsze połączenie w ciszy ponawiane w ciszy – n
   }
 });
 
+Deno.test("demon: termin, który minął w trakcie serii porcji, wykonuje się raz po jej zakończeniu (R1-3)", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T08:50:00Z");
+  const tasks = Array.from({ length: 620 }, (_, i) => `- [ ] pytanie ${i + 1}`);
+  const path = `${env.bots}/alfa/pytania.md`;
+  await Deno.writeTextFile(path, tasks.join("\n"));
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TASKS.replace(
+      'o = ["pn-pt 07:00", "pn-pt 13:00"]',
+      'o = ["09:00", "09:05"]',
+    ),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  const ws = () => d.state.watches["alfa/pytania"];
+  assertEquals(ws().next, iso("2026-12-10T09:00:00Z"));
+  env.clock.now = iso("2026-12-10T09:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1, "pierwsza porcja");
+  assertEquals(ws().seriesStart, iso("2026-12-10T09:00:00Z"));
+  // Kolejna porcja dopiero po 09:05 (np. długie filtry albo przestój).
+  env.clock.now = iso("2026-12-10T09:15:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 2, "druga, ostatnia porcja");
+  assertEquals(ws().seriesStart, undefined);
+  assertEquals(ws().next, iso("2026-12-10T09:05:00Z"), "zaległy termin");
+  // Zaległy przebieg 09:05 wykonuje się raz (nowa seria) i widzi nową linię.
+  await Deno.writeTextFile(path, ["- [ ] pilne", ...tasks].join("\n"));
+  later(env, 10_000);
+  await d.tick();
+  assertEquals(env.woken.length, 3);
+  assertStringIncludes(env.woken[2].text, "pilne");
+  later(env, 10_000);
+  await d.tick();
+  assertEquals(env.woken.length, 4, "druga porcja nowej serii");
+  assertEquals(ws().next, iso("2026-12-11T09:00:00Z"));
+  const lastRun = ws().lastRun;
+  for (let i = 0; i < 5; i++) {
+    later(env, 60_000);
+    await d.tick();
+  }
+  assertEquals(ws().lastRun, lastRun, "tylko raz");
+  assertEquals(env.woken.length, 4);
+});
+
+Deno.test("demon: błąd źródła w trakcie serii porcji nie gubi zaległego terminu (R1-3)", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T08:59:00Z");
+  const tasks = Array.from({ length: 620 }, (_, i) => `- [ ] pytanie ${i + 1}`);
+  const path = `${env.bots}/alfa/pytania.md`;
+  await Deno.writeTextFile(path, tasks.join("\n"));
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TASKS.replace(
+      'o = ["pn-pt 07:00", "pn-pt 13:00"]',
+      'o = ["09:00", "09:05"]',
+    ),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  const ws = () => d.state.watches["alfa/pytania"];
+  env.clock.now = iso("2026-12-10T09:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  // Druga porcja: plik chwilowo nieczytelny, ponowienia aż do 09:20.
+  await Deno.chmod(path, 0o000);
+  later(env, 10_000);
+  await d.tick();
+  assertEquals(ws().failures, 1);
+  assertEquals(ws().seriesStart, iso("2026-12-10T09:00:00Z"));
+  await Deno.chmod(path, 0o644);
+  env.clock.now = iso("2026-12-10T09:20:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 2, "seria dokończona");
+  assertEquals(ws().next, iso("2026-12-10T09:05:00Z"), "zaległy termin");
+});
+
 Deno.test("demon: plik ponad jeden przebieg – reszta linii oceniona filtrami w kolejnym wybudzeniu (R1-2)", async () => {
   const env = await setup();
   env.clock.now = iso("2026-12-10T10:00:00Z");

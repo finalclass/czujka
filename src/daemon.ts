@@ -639,9 +639,10 @@ export class Daemon {
   private async runWatch(watch: Watch): Promise<void> {
     const ws: WatchState = this.state.watches[watch.id] ??
       { cursor: null, next: 0, failures: 0 };
-    // Termin wg harmonogramu liczony od chwili odczytu źródła: termin, który
-    // minął w trakcie długiego przebiegu, wykona się raz, zaraz po nim.
-    const started = this.now();
+    // Termin wg harmonogramu liczony od chwili odczytu źródła – przy serii
+    // porcji od początku pierwszej z nich: termin, który minął w trakcie
+    // długiego przebiegu albo serii, wykona się raz, zaraz po niej.
+    const started = ws.seriesStart ?? this.now();
     let result: PollResult;
     const matches: Match[] = [];
     try {
@@ -689,6 +690,10 @@ export class Daemon {
         : this.nextRun(watch, watch.schedule ? started : this.now()),
       failures,
       plan: watch.plan,
+      // Seria trwa (kolejna porcja albo ponowienie po błędzie w jej trakcie).
+      ...(watch.schedule && (result.more || result.error)
+        ? { seriesStart: started }
+        : {}),
     };
     if (result.error) {
       next.error = `przerwano w połowie porcji: ${message(result.error)}`;
