@@ -45,10 +45,13 @@ Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez system
   );
   assertEquals(calls.map((c) => c[1]), ["cache"]);
 
+  // Ta sama jednostka zapisana już przez --bez-uruchamiania: działający demon
+  // i tak musi wstać od nowa.
   await install({ ...options, start: true });
   assertEquals(calls.slice(2).map((c) => c.join(" ")), [
     "systemctl --user daemon-reload",
-    "systemctl --user enable --now czujka.service",
+    "systemctl --user enable czujka.service",
+    "systemctl --user restart czujka.service",
   ]);
   // Zmieniona jednostka (nowy serwer): działający demon musi wstać od nowa.
   calls.length = 0;
