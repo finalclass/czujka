@@ -527,9 +527,13 @@ function zonedTimes(
   zone: string,
 ): number[] {
   const guess = Date.UTC(date.year, date.month - 1, date.day, 0, minuteOfDay);
+  // Szukana chwila leży w [guess − 14 h, guess + 12 h] (skrajne przesunięcia
+  // stref). Przesunięcia sprawdzane co 3 h w szerszym przedziale ±18 h, więc
+  // zmiana czasu w pobliżu daje przesunięcia z obu jej stron, także w
+  // strefach o dużym (UTC+13) czy ujemnym przesunięciu.
   const candidates = new Set<number>();
-  for (const probe of [guess - DAY_MS / 2, guess, guess + DAY_MS / 2]) {
-    candidates.add(guess - offsetMs(probe, zone));
+  for (let h = -18; h <= 18; h += 3) {
+    candidates.add(guess - offsetMs(guess + h * 3_600_000, zone));
   }
   const exact = [...candidates].filter((t) => t + offsetMs(t, zone) === guess);
   return exact.length ? exact.sort((a, b) => a - b) : [Math.max(...candidates)];

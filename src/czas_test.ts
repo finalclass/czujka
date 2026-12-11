@@ -258,3 +258,61 @@ Deno.test("czas: zapis lokalny do statusu", () => {
     "2026-07-01 07:00 (Europe/Warsaw)",
   );
 });
+
+Deno.test("czas: zmiana czasu w strefach o dużym i ujemnym przesunięciu – oba wystąpienia godziny, luka pomija tydzień (R3-1)", () => {
+  const cases: {
+    zone: string;
+    back: { hours: string; from: string; first: string; second: string };
+    gap: { hours: string; from: string; next: string };
+  }[] = [
+    {
+      // 2026-04-04 14:00 UTC: 03:00 NZDT (UTC+13) → 02:00 NZST (UTC+12);
+      // 2026-09-26 14:00 UTC: 02:00 NZST → 03:00 NZDT.
+      zone: "Pacific/Auckland",
+      back: {
+        hours: "02:15-02:30",
+        from: "2026-04-04T13:05:00Z",
+        first: "2026-04-04T13:15:00Z",
+        second: "2026-04-04T14:15:00Z",
+      },
+      gap: {
+        hours: "02:15-02:45",
+        from: "2026-09-26T12:00:00Z",
+        next: "2026-10-03T13:15:00Z",
+      },
+    },
+    {
+      // 2026-11-01 06:00 UTC: 02:00 EDT (UTC−4) → 01:00 EST (UTC−5);
+      // 2026-03-08 07:00 UTC: 02:00 EST → 03:00 EDT.
+      zone: "America/New_York",
+      back: {
+        hours: "01:15-01:30",
+        from: "2026-11-01T05:05:00Z",
+        first: "2026-11-01T05:15:00Z",
+        second: "2026-11-01T06:15:00Z",
+      },
+      gap: {
+        hours: "02:15-02:45",
+        from: "2026-03-08T05:00:00Z",
+        next: "2026-03-15T06:15:00Z",
+      },
+    },
+  ];
+  for (const { zone, back, gap } of cases) {
+    const q = parseQuiet({ godziny: back.hours, dni: "nd" }, zone);
+    assertEquals(quietState(q, at(back.from))?.until, at(back.first), zone);
+    // Po pierwszym oknie: drugie wystąpienie tej samej godziny.
+    const after = at(back.first) + 20 * 60_000;
+    assertEquals(quietState(q, after)?.until, at(back.second), zone);
+    // Termin `o` o tej godzinie: pierwsze wystąpienie, raz.
+    const s = parseSchedule([`nd ${back.hours.slice(0, 5)}`], zone);
+    assertEquals(nextSlot(s, at(back.from)), at(back.first), zone);
+    // Wiosenna luka: tylko ten tydzień pominięty, bez błędu.
+    const g = parseQuiet({ godziny: gap.hours, dni: "nd" }, zone);
+    assertEquals(quietProblem(g, 2026), null, zone);
+    assertEquals(quietState(g, at(gap.from)), {
+      until: at(gap.next),
+      reason: "poza godzinami",
+    }, zone);
+  }
+});
