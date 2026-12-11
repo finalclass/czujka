@@ -147,7 +147,7 @@ Deno.test("demon: punkt startowy bez budzenia, potem jedno wybudzenie na przebie
   assert(/^\[czujka\] alfa\/maile\nDostawa: [0-9a-f]{16}\n/.test(text), text);
   assertStringIncludes(
     text,
-    "Źródło: poczta: konto przyklad.mail, folder INBOX, UIDVALIDITY 100",
+    "Źródło: poczta: konto przyklad.mail, UIDVALIDITY 100, folder INBOX",
   );
   assertStringIncludes(text, "1. UID 2");
   assertStringIncludes(text, "2. UID 3");

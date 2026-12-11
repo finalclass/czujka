@@ -20,7 +20,7 @@ export interface MailConfig {
 
 /** Kursor w stanie demona; nie zawiera adresów ani nazw serwerów, tylko skróty. */
 export interface MailCursor {
-  /** Skrót z hosta, użytkownika i folderu: tożsamość skrzynki. */
+  /** Skrót z hosta, portu, użytkownika i folderu: tożsamość skrzynki. */
   mailbox: string;
   uidvalidity: string;
   uid: number;
@@ -28,6 +28,8 @@ export interface MailCursor {
   checked: string;
   /** Skróty Message-ID ostatnio przetworzonych maili (nadrabianie bez powtórek). */
   seen: string[];
+  /** Nadrabianie po przerwie trwa do tego UID; tylko w nim Message-ID wyklucza powtórkę. */
+  dedupUntil?: number;
 }
 
 export type Connect = (host: string, port: number) => Promise<ByteConn>;
@@ -111,13 +113,18 @@ export class MailSource implements Source {
   poll(cursor: unknown, limit: number): Promise<PollResult> {
     return this.session(async (imap, mailbox, step) => {
       const validity = await step(imap.examine(this.config.folder));
-      const origin = `${this.description}, UIDVALIDITY ${validity}`;
+      // UIDVALIDITY przed folderem: długa nazwa folderu go nie wytnie.
+      const origin =
+        `poczta: konto ${this.config.konto}, UIDVALIDITY ${validity}, folder ${this.config.folder}`;
       const saved = asCursor(cursor);
+      const same = saved?.mailbox === mailbox &&
+        saved.uidvalidity === validity;
       const notes: string[] = [];
       let start: number | undefined;
       let seen = saved?.seen ?? [];
-      const checked = saved?.checked ?? partialChecked(cursor);
-      if (saved?.mailbox === mailbox && saved.uidvalidity === validity) {
+      // Do tego UID (włącznie) trwa nadrabianie: tylko tam Message-ID decyduje o powtórce.
+      let dedupUntil = same ? saved.dedupUntil : undefined;
+      if (same) {
         start = saved.uid;
       } else if (saved && saved.mailbox !== mailbox) {
         notes.push(
@@ -125,13 +132,17 @@ export class MailSource implements Source {
             "Nowy punkt startowy: wcześniejsze maile w tej skrzynce nie budzą; jeśli trzeba, sprawdź je ręcznie.",
         );
         seen = [];
-      } else if (cursor !== undefined) {
-        // Ta sama skrzynka z nowym UIDVALIDITY albo kursor nieczytelny lub utracony.
+      } else if (cursor !== null && cursor !== undefined) {
+        // Ta sama skrzynka z nowym UIDVALIDITY, kursor nieczytelny albo stan odtworzony.
+        const restored = restoredSince(cursor);
         const since = new Date(
-          (Date.parse(checked ?? "") || this.now()) - DAY_MS,
+          restored ??
+            (Date.parse(saved?.checked ?? "") || this.now()) - DAY_MS,
         );
         const reason = saved
           ? `folder ${this.config.folder} ma nowe UIDVALIDITY`
+          : restored !== undefined
+          ? "stan czujki był uszkodzony i został odtworzony od nowa"
           : "brak poprawnego zapisanego punktu";
         notes.push(
           `Ciągłość przerwana: ${reason}. Czujka nadrabia maile od ${
@@ -139,11 +150,16 @@ export class MailSource implements Source {
           }; ${
             seen.length
               ? "już zgłoszone pomija po Message-ID, ale mail bez Message-ID może przyjść drugi raz."
-              : "część z nich mogła już być zgłoszona wcześniej."
+              : "mogą się trafić maile zgłoszone już wcześniej – sprawdź w pamięci, zanim zrobisz coś drugi raz."
           }`,
         );
-        const uids = await step(imap.uidsSince(since));
-        start = uids.length ? uids[0] - 1 : await step(imap.lastUid());
+        // Granica przed wyszukiwaniem: wszystko powyżej obsłuży zwykły przebieg.
+        const boundary = await step(imap.lastUid());
+        const found = (await step(imap.uidsSince(since))).filter((u) =>
+          u <= boundary
+        );
+        start = found.length ? found[0] - 1 : boundary;
+        dedupUntil = boundary > start ? boundary : undefined;
       } else {
         const first = this.config.start_uid;
         const matches = this.config.start_uidvalidity === undefined ||
@@ -185,20 +201,25 @@ export class MailSource implements Source {
         const id = item.fields.message_id
           ? await digest(item.fields.message_id.trim().toLowerCase())
           : undefined;
-        if (id && seen.includes(id)) continue;
-        if (id) seen = [...seen, id].slice(-SEEN_LIMIT);
+        const catchingUp = dedupUntil !== undefined && uid <= dedupUntil;
+        if (id && catchingUp && seen.includes(id)) continue;
+        if (id && !seen.includes(id)) seen = [...seen, id].slice(-SEEN_LIMIT);
         items.push(item);
       }
       if (error && last === start) throw new Error(error);
+      const next: MailCursor = {
+        mailbox,
+        uidvalidity: validity,
+        uid: last,
+        checked: error && saved?.checked ? saved.checked : at,
+        seen,
+      };
+      if (dedupUntil !== undefined && last < dedupUntil) {
+        next.dedupUntil = dedupUntil;
+      }
       return {
         items,
-        cursor: {
-          mailbox,
-          uidvalidity: validity,
-          uid: last,
-          checked: error && checked ? checked : at,
-          seen,
-        },
+        cursor: next,
         notes,
         more: error ? true : uids.length > limit,
         origin,
@@ -243,7 +264,9 @@ export class MailSource implements Source {
     const { host, port } = await this.server();
     const user = await this.secret(`${this.config.konto}.user`);
     const password = await this.secret(`${this.config.konto}.app_password`);
-    const mailbox = await digest(`${host}\n${user}\n${this.config.folder}`);
+    const mailbox = await digest(
+      `${host}\n${port}\n${user}\n${this.config.folder}`,
+    );
     const conn = await connectWithin(
       this.connect(host, port),
       this.timeouts.connect,
@@ -339,15 +362,17 @@ function asCursor(value: unknown): MailCursor | undefined {
   return c && typeof c === "object" && typeof c.mailbox === "string" &&
       typeof c.uidvalidity === "string" && Number.isSafeInteger(c.uid) &&
       typeof c.checked === "string" && Array.isArray(c.seen) &&
-      c.seen.every((s) => typeof s === "string")
+      c.seen.every((s) => typeof s === "string") &&
+      (c.dedupUntil === undefined || Number.isSafeInteger(c.dedupUntil))
     ? c
     : undefined;
 }
 
-/** Kursor odtworzony po utracie stanu: zna tylko czas ostatniego sprawdzenia. */
-function partialChecked(value: unknown): string | undefined {
-  const checked = (value as { checked?: unknown } | undefined)?.checked;
-  return typeof checked === "string" ? checked : undefined;
+/** Kursor odtworzony po utracie stanu (`{ since }`): od kiedy nadrabiać (ms). */
+function restoredSince(value: unknown): number | undefined {
+  const since = (value as { since?: unknown } | undefined)?.since;
+  const ms = typeof since === "string" ? Date.parse(since) : NaN;
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 function safeClose(conn: ByteConn): void {

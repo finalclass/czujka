@@ -13,6 +13,7 @@ import {
 } from "./mail.ts";
 import { ConfigError } from "../types.ts";
 import { FakeImap, mail } from "../testing/fakes.ts";
+import { formatMessage } from "../message.ts";
 
 const values: Record<string, string> = {
   "przyklad.mail.user": "user@example.com",
@@ -82,7 +83,7 @@ Deno.test("poczta: pierwszy przebieg ustawia punkt startowy, potem tylko nowe ma
   assertEquals(it.incomplete, undefined);
   assertEquals(
     second.origin,
-    "poczta: konto przyklad.mail, folder INBOX, UIDVALIDITY 100",
+    "poczta: konto przyklad.mail, UIDVALIDITY 100, folder INBOX",
   );
   assertEquals(cursorOf(second).uid, 11);
   assertEquals(cursorOf(second).seen.length, 1);
@@ -146,12 +147,25 @@ Deno.test("poczta: utracony albo nieczytelny kursor – uwaga i nadrabianie, nig
   const server = new FakeImap();
   server.add(4, mail({ subject: "W przerwie" }));
   const { src } = source(server);
-  for (const cursor of [{ checked: "2026-12-08T10:00:00Z" }, { uid: "zły" }]) {
+  const cases: [unknown, string, string][] = [
+    [
+      { since: "2026-12-03T12:00:00Z" },
+      "stan czujki był uszkodzony",
+      "UID SEARCH SINCE 3-Dec-2026",
+    ],
+    [
+      { uid: "zły" },
+      "brak poprawnego zapisanego punktu",
+      "UID SEARCH SINCE 9-Dec-2026",
+    ],
+  ];
+  for (const [cursor, reason, search] of cases) {
     const result = await src.poll(cursor, 50);
     assertEquals(result.items.map((i) => i.fields.temat), ["W przerwie"]);
-    assertStringIncludes(result.notes[0], "brak poprawnego zapisanego punktu");
+    assertStringIncludes(result.notes[0], reason);
+    assertStringIncludes(result.notes[0], "zgłoszone już wcześniej");
+    assert(server.commands.includes(search), search);
   }
-  assert(server.commands.includes("UID SEARCH SINCE 7-Dec-2026"));
 });
 
 Deno.test("poczta: zła encja HTML nie blokuje skrzynki", async () => {
@@ -253,5 +267,83 @@ Deno.test("poczta: walidacja konfiguracji", () => {
   assertEquals(
     parseMailConfig({ typ: "poczta", konto: "a.b" }).folder,
     "INBOX",
+  );
+});
+
+Deno.test("poczta: dwa różne maile z tym samym Message-ID w zwykłym przebiegu – oba zgłoszone", async () => {
+  const server = new FakeImap();
+  const { src } = source(server);
+  const start = await src.poll(undefined, 50);
+  server.add(1, mail({ subject: "Pierwszy", id: "to-samo" }));
+  const one = await src.poll(start.cursor, 50);
+  server.add(2, mail({ subject: "Drugi", id: "to-samo" }));
+  server.add(3, mail({ subject: "Trzeci", id: "to-samo" }));
+  const two = await src.poll(one.cursor, 50);
+  assertEquals(one.items.map((i) => i.fields.temat), ["Pierwszy"]);
+  assertEquals(two.items.map((i) => i.fields.temat), ["Drugi", "Trzeci"]);
+});
+
+Deno.test("poczta: nadrabianie – granica ustalona przed SEARCH SINCE, mail z tej chwili nie ginie", async () => {
+  const server = new FakeImap();
+  const { src } = source(server);
+  server.add(1, mail({ subject: "A", id: "a" }));
+  const start = await src.poll(undefined, 50);
+  server.uidvalidity = "200";
+  server.since = [];
+  server.afterSince = () => server.add(2, mail({ subject: "W trakcie" }));
+  const result = await src.poll(start.cursor, 50);
+  assertEquals(result.items.map((i) => i.fields.temat), ["W trakcie"]);
+  assertEquals(cursorOf(result).uid, 2);
+});
+
+Deno.test("poczta: nadrabianie pomija po Message-ID tylko do granicy, potem liczy się UID", async () => {
+  const server = new FakeImap();
+  const { src } = source(server);
+  const start = await src.poll(undefined, 50);
+  server.add(1, mail({ subject: "A", id: "a" }));
+  const seen = await src.poll(start.cursor, 50);
+  server.messages.clear();
+  server.uidvalidity = "200";
+  server.add(10, mail({ subject: "A", id: "a" }));
+  server.add(11, mail({ subject: "B" }));
+  const page = await src.poll(seen.cursor, 1);
+  assertEquals(page.items, [], "A już zgłoszony");
+  assertEquals(cursorOf(page).dedupUntil, 11);
+  const rest = await src.poll(page.cursor, 50);
+  assertEquals(rest.items.map((i) => i.fields.temat), ["B"]);
+  assertEquals(cursorOf(rest).dedupUntil, undefined);
+  server.add(12, mail({ subject: "A znowu", id: "a" }));
+  const after = await src.poll(rest.cursor, 50);
+  assertEquals(after.items.map((i) => i.fields.temat), ["A znowu"]);
+});
+
+Deno.test("poczta: zmiana portu to inna skrzynka", async () => {
+  const server = new FakeImap();
+  const { src } = source(server);
+  const start = await src.poll(undefined, 50);
+  values["przyklad.mail.imap_port"] = "1993";
+  try {
+    const result = await src.poll(start.cursor, 50);
+    assertStringIncludes(result.notes[0], "inną skrzynkę lub folder");
+  } finally {
+    values["przyklad.mail.imap_port"] = "993";
+  }
+});
+
+Deno.test("poczta: długa nazwa folderu nie wycina UIDVALIDITY z wybudzenia", async () => {
+  const server = new FakeImap();
+  const { src } = source(server, { folder: "F".repeat(300) });
+  const result = await src.poll(undefined, 50);
+  const text = formatMessage({
+    watchId: "a/b",
+    deliveryId: "x",
+    instruction: "",
+    origin: result.origin,
+    matches: [],
+    notes: [],
+  });
+  assertStringIncludes(
+    text,
+    "konto przyklad.mail, UIDVALIDITY 100, folder FFF",
   );
 });

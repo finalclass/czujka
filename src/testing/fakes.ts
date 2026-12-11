@@ -36,6 +36,10 @@ export class FakeImap {
   chunk = 7;
   /** UID-y, przy których pobraniu serwer milknie (test limitów czasu). */
   hang = new Set<number>();
+  /** Wynik UID SEARCH SINCE (domyślnie wszystkie UID-y). */
+  since?: number[];
+  /** Wywoływane po odpowiedzi na UID SEARCH SINCE (np. mail w trakcie). */
+  afterSince?: () => void;
 
   add(uid: number, raw: string): void {
     this.messages.set(uid, raw);
@@ -76,7 +80,10 @@ export class FakeImap {
       } else if (cmd === "UID SEARCH UID *") {
         reply(`* SEARCH ${uids.slice(-1).join(" ")}\r\n${tag} OK done\r\n`);
       } else if (cmd.startsWith("UID SEARCH SINCE")) {
-        reply(`* SEARCH ${uids.join(" ")}\r\n${tag} OK done\r\n`);
+        reply(
+          `* SEARCH ${(this.since ?? uids).join(" ")}\r\n${tag} OK done\r\n`,
+        );
+        this.afterSince?.();
       } else if (
         (m = /^UID FETCH (\d+) \(UID BODY\.PEEK\[\]<0\.(\d+)>\)$/.exec(cmd))
       ) {
