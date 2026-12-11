@@ -60,6 +60,15 @@ function isRestore(cursor: unknown): boolean {
     Object.keys(cursor).join() === "since";
 }
 
+/**
+ * Kursor w trakcie nadrabiania (pole `catchUp`): zakres sprzed granicy nie jest
+ * jeszcze wyczerpany.
+ */
+function catchingUp(cursor: unknown): boolean {
+  return !!cursor && typeof cursor === "object" &&
+    (cursor as Record<string, unknown>).catchUp !== undefined;
+}
+
 /** Bot, do którego należy czujka (`bot/nazwa`). */
 function botOf(watchId: string): string {
   return watchId.slice(0, watchId.lastIndexOf("/"));
@@ -273,7 +282,8 @@ export class Daemon {
 
   /**
    * Zdejmuje znacznik odzyskiwania dopiero, gdy katalog i wszystkie pliki botów
-   * dały się wczytać, a każda czujka ma trwale zapisany kursor po nadrobieniu.
+   * dały się wczytać, a każda czujka ma trwale zapisany kursor po nadrobieniu
+   * całego zakresu (do granicy nadrabiania, nie tylko pierwszej porcji).
    * Czujka, która pojawi się potem, jest nowa i zaczyna normalnie.
    */
   private async finishRecovery(): Promise<void> {
@@ -284,7 +294,10 @@ export class Daemon {
     }
     for (const watch of this.watches()) {
       const cursor = this.state.watches[watch.id]?.cursor;
-      if (cursor === undefined || cursor === null || isRestore(cursor)) return;
+      if (
+        cursor === undefined || cursor === null || isRestore(cursor) ||
+        catchingUp(cursor)
+      ) return;
     }
     if (!(await this.persist())) return;
     try {

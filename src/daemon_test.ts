@@ -801,3 +801,27 @@ Deno.test("demon: nieczytelne pliki stanu albo znacznik nie zatrzymują demona; 
   await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
   assertEquals(env.woken.length, 2);
 });
+
+Deno.test("demon: utrata stanu – znacznik zostaje, aż czujka nadrobi cały zakres, nie tylko pierwszą porcję", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  await Deno.writeTextFile(`${env.dir}/dane/stan.json`, "{zepsuty");
+  await Deno.writeTextFile(`${env.dir}/dane/stan.prev.json`, "[]");
+  for (let uid = 2; uid <= 51; uid++) {
+    env.server.add(uid, mail({ subject: `Awaria ${uid}` }));
+  }
+  const marker = `${env.dir}/dane/odzyskiwanie.json`;
+  const again = await env.daemon();
+  await again.tick();
+  later(env);
+  await again.tick();
+  assert(await Deno.stat(marker), "po pierwszej porcji nadrabianie trwa");
+  const texts = env.woken.map((w) => w.text).join("\n");
+  assertStringIncludes(texts, "Awaria 51");
+  later(env);
+  await again.tick();
+  await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+});
