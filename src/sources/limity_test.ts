@@ -1547,6 +1547,34 @@ Deno.test("limity (L1-9 b, runda 4): świeży odczyt innego konta odrzucony jako
   assertEquals((await savedHistory(dir)).windows["alfa-tydzien"].epoch, 1);
 });
 
+Deno.test("limity (L1-9 b, runda 5): odczyt innego konta bez przyszłego resetu nie zeruje historii ani nie zmienia znacznika", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  w.account = { "dostawca-alfa": { fingerprint: "odcisk-pierwszy" } };
+  const src = source(w, { dataDir: dir });
+  const { cursor } = await run(w, src, 0, 26, (h) => linear(w, h));
+  const before = (await savedHistory(dir)).windows["alfa-tydzien"];
+  assert(before.current!.samples.length > 10);
+  // Usługa Usage niedostępna; świeży plik cache: inne konto, bez resetu.
+  w.account["dostawca-alfa"] = { fingerprint: "odcisk-drugi" };
+  const late = await run(w, src, 26.5, 27, (h) => {
+    linear(w, h);
+    w.usageDown = true;
+    w.cache["dostawca-alfa"] = { weekly: [20 + 0.5 * h, null] };
+  }, cursor);
+  assertEquals(late.items.flat(), []);
+  const saved = (await savedHistory(dir)).windows["alfa-tydzien"];
+  assertEquals(saved.epoch, undefined, "znacznik konta bez zmian");
+  assertEquals(saved.accounts, before.accounts);
+  assertEquals(saved.current, before.current, "historia bez zmian");
+  // Kontrola: ten sam odczyt z terminem resetu – zmiana konta przyjęta.
+  await run(w, src, 27.5, 27.5, (h) => {
+    linear(w, h);
+    w.usageDown = true;
+  }, late.cursor);
+  assertEquals((await savedHistory(dir)).windows["alfa-tydzien"].epoch, 1);
+});
+
 Deno.test("limity (L1-3): dowiązanie do tego samego katalogu nie daje drugiego budżetu", async () => {
   const text = `${PARAMS}
 [[kolektor]]

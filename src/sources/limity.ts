@@ -587,13 +587,14 @@ export class LimitsSource implements Source {
         readings.get(`${x.collector}:${x.key}`) ?? []
       );
       // Odczyt odrzucony na dowolnym etapie (kolektor sam ze sobą, potem
-      // zgodność kolektorów) niczego w stanie okna nie zmienia: znacznik
-      // konta, zerowanie historii i próbka dopiero po pełnej walidacji.
+      // zgodność kolektorów, w końcu brak przyszłego resetu) niczego w stanie
+      // okna nie zmienia: znacznik konta, zerowanie historii i próbka dopiero
+      // po pełnej walidacji.
       const m = measureWindow(list, wh.seen, now, p);
       if (!m.ok) continue;
+      if (m.measure.reset === null || m.measure.reset <= now) continue;
       wh = history.windows[w.name] = sameAccount(wh, list, now, p);
       wh.seen = remember(wh.seen, list, now, p);
-      if (m.measure.reset === null || m.measure.reset <= now) continue;
       addSample(wh, m.measure.at, m.measure.used, m.measure.reset);
     }
     return { readings, now };
