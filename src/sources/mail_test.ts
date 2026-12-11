@@ -311,10 +311,10 @@ Deno.test("poczta: nadrabianie pomija po Message-ID tylko do granicy, potem licz
   server.add(11, mail({ subject: "B" }));
   const page = await src.poll(seen.cursor, 1);
   assertEquals(page.items, [], "A już zgłoszony");
-  assertEquals(cursorOf(page).dedupUntil, 11);
+  assertEquals(cursorOf(page).catchUp?.until, 11);
   const rest = await src.poll(page.cursor, 50);
   assertEquals(rest.items.map((i) => i.fields.temat), ["B"]);
-  assertEquals(cursorOf(rest).dedupUntil, undefined);
+  assertEquals(cursorOf(rest).catchUp, undefined);
   server.add(12, mail({ subject: "A znowu", id: "a" }));
   const after = await src.poll(rest.cursor, 50);
   assertEquals(after.items.map((i) => i.fields.temat), ["A znowu"]);
@@ -372,4 +372,29 @@ Deno.test("poczta: długie konto i folder skracane osobno, z wielokropkiem; UIDV
   // Pełne wartości są w opisie czujki (dziennik, `czujka status`).
   assertStringIncludes(src.description, folder);
   assertStringIncludes(src.description, konto);
+});
+
+Deno.test("poczta: nadrabianie – dwa różne maile z tym samym, nowym Message-ID zgłoszone oba (także w osobnych porcjach)", async () => {
+  for (const limit of [50, 1]) {
+    const server = new FakeImap();
+    const { src } = source(server);
+    const start = await src.poll(undefined, 50);
+    server.add(1, mail({ subject: "Stary", id: "stary" }));
+    const before = await src.poll(start.cursor, 50);
+    server.messages.clear();
+    server.uidvalidity = "200";
+    server.add(10, mail({ subject: "Stary", id: "stary" }));
+    server.add(11, mail({ subject: "Pierwszy", id: "nowe" }));
+    server.add(12, mail({ subject: "Drugi", id: "nowe" }));
+    const got: string[] = [];
+    let cursor = before.cursor;
+    for (let i = 0; i < 5; i++) {
+      const r = await src.poll(cursor, limit);
+      got.push(...r.items.map((it) => it.fields.temat));
+      cursor = r.cursor;
+      if (!r.more) break;
+    }
+    assertEquals(got, ["Pierwszy", "Drugi"], `porcja ${limit}`);
+    assertEquals((cursor as { uid: number }).uid, 12);
+  }
 });

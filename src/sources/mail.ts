@@ -29,8 +29,18 @@ export interface MailCursor {
   checked: string;
   /** Skróty Message-ID ostatnio przetworzonych maili (nadrabianie bez powtórek). */
   seen: string[];
-  /** Nadrabianie po przerwie trwa do tego UID; tylko w nim Message-ID wyklucza powtórkę. */
-  dedupUntil?: number;
+  /** Trwające nadrabianie po przerwie; tylko w nim Message-ID wyklucza powtórkę. */
+  catchUp?: CatchUp;
+}
+
+export interface CatchUp {
+  /** Nadrabianie obejmuje UID-y do tej granicy (włącznie). */
+  until: number;
+  /**
+   * Skróty Message-ID zgłoszone PRZED przerwą, zamrożone na starcie nadrabiania.
+   * Maile napotkane w trakcie nadrabiania nie wykluczają się nawzajem.
+   */
+  seen: string[];
 }
 
 export type Connect = (host: string, port: number) => Promise<ByteConn>;
@@ -132,8 +142,8 @@ export class MailSource implements Source {
       const notes: string[] = [];
       let start: number | undefined;
       let seen = saved?.seen ?? [];
-      // Do tego UID (włącznie) trwa nadrabianie: tylko tam Message-ID decyduje o powtórce.
-      let dedupUntil = same ? saved.dedupUntil : undefined;
+      // Nadrabianie: tylko do granicy i tylko wobec maili sprzed przerwy.
+      let catchUp = same ? saved.catchUp : undefined;
       if (same) {
         start = saved.uid;
       } else if (saved && saved.mailbox !== mailbox) {
@@ -169,7 +179,9 @@ export class MailSource implements Source {
           u <= boundary
         );
         start = found.length ? found[0] - 1 : boundary;
-        dedupUntil = boundary > start ? boundary : undefined;
+        catchUp = boundary > start
+          ? { until: boundary, seen: [...seen] }
+          : undefined;
       } else {
         const first = this.config.start_uid;
         const matches = this.config.start_uidvalidity === undefined ||
@@ -211,8 +223,12 @@ export class MailSource implements Source {
         const id = item.fields.message_id
           ? await digest(item.fields.message_id.trim().toLowerCase())
           : undefined;
-        const catchingUp = dedupUntil !== undefined && uid <= dedupUntil;
-        if (id && catchingUp && seen.includes(id)) continue;
+        // Przy każdej niepewności (brak Message-ID, poza granicą) mail idzie dalej.
+        if (
+          id && catchUp && uid <= catchUp.until && catchUp.seen.includes(id)
+        ) {
+          continue;
+        }
         if (id && !seen.includes(id)) seen = [...seen, id].slice(-SEEN_LIMIT);
         items.push(item);
       }
@@ -224,9 +240,7 @@ export class MailSource implements Source {
         checked: error && saved?.checked ? saved.checked : at,
         seen,
       };
-      if (dedupUntil !== undefined && last < dedupUntil) {
-        next.dedupUntil = dedupUntil;
-      }
+      if (catchUp && last < catchUp.until) next.catchUp = catchUp;
       return {
         items,
         cursor: next,
@@ -373,9 +387,15 @@ function asCursor(value: unknown): MailCursor | undefined {
       typeof c.uidvalidity === "string" && Number.isSafeInteger(c.uid) &&
       typeof c.checked === "string" && Array.isArray(c.seen) &&
       c.seen.every((s) => typeof s === "string") &&
-      (c.dedupUntil === undefined || Number.isSafeInteger(c.dedupUntil))
+      (c.catchUp === undefined || validCatchUp(c.catchUp))
     ? c
     : undefined;
+}
+
+function validCatchUp(value: unknown): boolean {
+  const c = value as CatchUp | undefined;
+  return !!c && typeof c === "object" && Number.isSafeInteger(c.until) &&
+    Array.isArray(c.seen) && c.seen.every((s) => typeof s === "string");
 }
 
 /** Kursor odtworzony po utracie stanu (`{ since }`): od kiedy nadrabiać (ms). */
