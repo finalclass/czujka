@@ -72,7 +72,7 @@ export function deliveryId(
   result: PollResult,
 ): Promise<string> {
   const checks = result.items.flatMap((i) =>
-    i.check !== undefined ? [i.check] : []
+    i.check !== undefined ? [i.checkId ?? i.check] : []
   );
   return digest(
     JSON.stringify([

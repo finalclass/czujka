@@ -67,8 +67,10 @@ interface Signal {
   identity: string;
   at: number;
   reset: number;
-  /** Zgłoszony budżet (pp). */
+  /** Zgłoszony budżet (pp, zaokrąglony w dół jak w treści). */
   budget: number;
+  /** Budżet bez zaokrąglenia (porównania z `zmiana`); brak – stan sprzed zmiany. */
+  raw?: number;
   /** Zgłoszone zakresy. */
   scopes: string[];
   /** Licznik zmian konta okna w chwili zgłoszenia (brak – stan sprzed zmiany). */
@@ -109,7 +111,8 @@ function asCursor(value: unknown): Cursor {
       sig.scopes.every((x) => typeof x === "string") &&
       (sig.epoch === undefined || finite(sig.epoch)) &&
       (sig.detail === undefined || typeof sig.detail === "string") &&
-      (sig.version === undefined || finite(sig.version))
+      (sig.version === undefined || finite(sig.version)) &&
+      (sig.raw === undefined || finite(sig.raw))
     ) {
       out.signals[key] = {
         identity: sig.identity,
@@ -121,6 +124,7 @@ function asCursor(value: unknown): Cursor {
         ...(typeof sig.detail === "string" ? { detail: sig.detail } : {}),
         ...(sig.withdrawn === true ? { withdrawn: true as const } : {}),
         ...(finite(sig.version) ? { version: sig.version } : {}),
+        ...(finite(sig.raw) ? { raw: sig.raw } : {}),
       };
     }
   }
@@ -155,8 +159,10 @@ export interface Opportunity {
   pools: PoolAssessment[];
   /** Pominięte zakresy tego okna (np. wyczerpane własne ograniczenie). */
   skipped: PoolAssessment[];
-  /** Budżet (pp) do resetu, wspólny dla wszystkich zakresów. */
+  /** Budżet (pp) do resetu, wspólny dla wszystkich zakresów (w dół, do treści). */
   budget: number;
+  /** Budżet bez zaokrąglenia: do porównań z progami (`zmiana`). */
+  raw: number;
 }
 
 export type PoolState = WindowState | "bez-sygnalow";
@@ -251,7 +257,8 @@ export function opportunities(
       window: w,
       pools: ok,
       skipped: users.filter((a) => !a.surplus),
-      budget: Math.floor(w.result.reserveRaw ?? w.result.reserve!),
+      budget: Math.floor(rawReserve(w)!),
+      raw: rawReserve(w)!,
     });
   }
   return out;
@@ -301,10 +308,15 @@ interface Check {
   identity: string;
   reset: number;
   budget: number;
+  /** Budżet bez zaokrąglenia (brak – dostawa sprzed tej zmiany). */
+  raw?: number;
   scopes: string[];
   /** Licznik zmian konta okna (brak – dostawa sprzed tej zmiany). */
   epoch?: number;
-  /** Zakresy z modelami, hostami i pracami (brak – dostawa sprzed tej zmiany). */
+  /**
+   * Zakresy z modelami, hostami, pracami i przypisanymi oknami (budżet i
+   * ograniczenia); brak – dostawa sprzed tej zmiany.
+   */
   detail?: string;
   /**
    * Każde okno zgłoszenia (budżet i ograniczenia zgłoszonych zakresów):
@@ -318,25 +330,34 @@ interface CheckWindow {
   identity: string;
   epoch: number;
   reset: number;
+  /** Zapas w pp (w dół, jak w treści). */
   reserve: number;
+  /** Zapas bez zaokrąglenia (brak – dostawa sprzed tej zmiany). */
+  raw?: number;
 }
 
 function parseCheckWindow(w: unknown): w is CheckWindow {
   const x = w as CheckWindow;
   return typeof x === "object" && x !== null &&
     typeof x.identity === "string" && finite(x.epoch) && finite(x.reset) &&
-    finite(x.reserve);
+    finite(x.reserve) && (x.raw === undefined || finite(x.raw));
 }
 
-/** Zapas okna w pp (bez zaokrąglenia w górę), jak budżet zgłoszenia. */
+/** Zapas okna w pp bez zaokrąglenia: do porównań z progami. */
+const rawReserve = (w: WindowAssessment): number | undefined =>
+  w.result.reserveRaw ?? w.result.reserve;
+
+/** Zapas okna w pp do treści (w dół), jak budżet zgłoszenia. */
 const reserveOf = (w: WindowAssessment): number | undefined => {
-  const r = w.result.reserveRaw ?? w.result.reserve;
+  const r = rawReserve(w);
   return r === undefined ? undefined : Math.floor(r);
 };
 
 /**
- * Treść zgłoszenia poza budżetem: zakresy z modelami, hostami i typami prac
- * (posortowane, więc kolejność w pliku nie ma znaczenia).
+ * Treść zgłoszenia poza budżetem: zakresy z modelami, hostami, typami prac i
+ * przypisanymi oknami – budżetem i listą ograniczeń (posortowane, więc
+ * kolejność w pliku nie ma znaczenia). Każda zmiana przypisania okien do puli
+ * to inna treść, nawet gdy to samo okno dalej używa inna pula.
  */
 function scopeDetail(pools: PoolAssessment[]): string {
   return JSON.stringify(
@@ -345,6 +366,8 @@ function scopeDetail(pools: PoolAssessment[]): string {
       a.pool.models,
       [...a.pool.hosts].sort(),
       [...a.pool.work].sort(),
+      a.pool.budget ?? "",
+      [...a.pool.constraints].sort(),
     ]).sort((x, y) => x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0),
   );
 }
@@ -602,6 +625,7 @@ export class LimitsSource implements Source {
       ).join("; ");
     }
     fields.wazny_do = iso(expires);
+    const all = [w, ...o.pools.flatMap((a) => a.constraints)];
     const check: Check = {
       window: w.window.name,
       identity: w.window.identity,
@@ -611,7 +635,7 @@ export class LimitsSource implements Source {
       epoch,
       detail: scopeDetail(o.pools),
       windows: Object.fromEntries(
-        [w, ...o.pools.flatMap((a) => a.constraints)].map((x) => [
+        all.map((x) => [
           x.window.name,
           {
             identity: x.window.identity,
@@ -622,6 +646,17 @@ export class LimitsSource implements Source {
         ]),
       ),
     };
+    // Wartości surowe tylko do porównań z progami; ID dostawy z treści.
+    const full: Check = {
+      ...check,
+      raw: o.raw,
+      windows: Object.fromEntries(
+        all.map((x) => [x.window.name, {
+          ...check.windows![x.window.name],
+          raw: x === w ? o.raw : rawReserve(x)!,
+        }]),
+      ),
+    };
     return {
       ref: `okno ${w.window.name} (reset ${
         iso(r.reset!)
@@ -629,7 +664,8 @@ export class LimitsSource implements Source {
       fields,
       text: "",
       expires,
-      check: JSON.stringify(check),
+      check: JSON.stringify(full),
+      checkId: JSON.stringify(check),
     };
   }
 
@@ -654,7 +690,7 @@ export class LimitsSource implements Source {
     if (now - prev.at < p.spacingMs) return false;
     if (prev.withdrawn) return true;
     if (Math.abs(prev.reset - reset) > RESET_TOLERANCE_MS) return true;
-    return o.budget - prev.budget >= p.change ||
+    return o.raw - (prev.raw ?? prev.budget) >= p.change ||
       o.pools.some((a) => !prev.scopes.includes(a.pool.name)) ||
       (prev.detail !== undefined && prev.detail !== scopeDetail(o.pools));
   }
@@ -691,6 +727,7 @@ export class LimitsSource implements Source {
         at: now,
         reset: o.window.result.reset!,
         budget: o.budget,
+        raw: o.raw,
         scopes: o.pools.map((a) => a.pool.name),
         epoch,
         detail: scopeDetail(o.pools),
@@ -754,10 +791,13 @@ export class LimitsSource implements Source {
         Math.abs(x.result.reset - c.reset) > RESET_TOLERANCE_MS
       ) return `zmienił się termin resetu okna ${name}`;
       if (name === check.window) continue;
-      const left = reserveOf(x);
-      if (left === undefined || c.reserve - left >= this.config.params.change) {
+      const left = rawReserve(x);
+      if (
+        left === undefined ||
+        (c.raw ?? c.reserve) - left >= this.config.params.change
+      ) {
         return `zapas ograniczenia ${name} spadł z ${c.reserve} do ${
-          left ?? "nieznanego"
+          reserveOf(x) ?? "nieznanego"
         } pp`;
       }
     }
@@ -772,13 +812,26 @@ export class LimitsSource implements Source {
     }
     // Drobny spadek (poniżej progu `zmiana`) to szum tempa, nie powód do
     // wycofania: bot i tak sprawdza świeży odczyt przed pracą.
-    if (check.budget - o.budget >= this.config.params.change) {
+    if ((check.raw ?? check.budget) - o.raw >= this.config.params.change) {
       return `budżet okna ${check.window} spadł z ${check.budget} do ${o.budget} pp`;
     }
     const lost = check.scopes.filter((s) =>
       !o.pools.some((a) => a.pool.name === s)
     );
     if (lost.length) return `zakres ${lost.join(", ")} stracił zapas`;
+    // Zestaw okien zgłoszenia (budżet i ograniczenia zgłoszonych zakresów)
+    // taki sam jak teraz: inne przypisanie okien to inna treść.
+    const assigned = new Set([
+      check.window,
+      ...o.pools.flatMap((a) => a.constraints.map((c) => c.window.name)),
+    ]);
+    const reported = Object.keys(check.windows);
+    if (
+      reported.length !== assigned.size ||
+      reported.some((n) => !assigned.has(n))
+    ) {
+      return `zmieniły się okna przypisane do zakresów okna ${check.window}`;
+    }
     // Inne zakresy, prace, modele albo hosty niż w zgłoszeniu (także dostawa
     // sprzed tej kontroli): stara treść wycofana, nowa powstaje zwykłą drogą.
     if (check.detail !== scopeDetail(o.pools)) {

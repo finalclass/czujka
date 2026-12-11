@@ -2488,10 +2488,13 @@ Deno.test("demon (L4-1): ocena starej wersji kończy się po jej zastąpieniu �
   );
   held.release();
   await Promise.all([first, second]);
-  assertEquals(d.state.deliveries.length, 1, env.logs.join("\n"));
-  const fresh = d.state.deliveries[0];
-  assertEquals(fresh.id, old.id);
-  assert(fresh.version! > old.version!, "nowa wersja");
+  // Nowa wersja czeka albo już wyszła (zależnie od tego, czy zapis przebiegu
+  // skończył się przed końcem oceny); ocena starej wersji bez skutku.
+  assert(
+    d.state.deliveries.every((x) => x.id === old.id && x !== old),
+    env.logs.join("\n"),
+  );
+  assert(signal(d).version! > old.version!, "zgłoszenie nowej wersji");
   assert(
     !env.logs.some((l) => l.includes("wycofane przed doręczeniem")),
     "wynik oceny starej wersji odrzucony",

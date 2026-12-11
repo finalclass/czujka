@@ -1199,10 +1199,20 @@ Deno.test("limity: zimny start nie budzi; po dobie online sygnał z rezerwą, bu
 
   // L1-10: istotny wzrost budżetu po odstępie wraca; przed odstępem – nie.
   const signal = (cursor as {
-    signals: Record<string, { at: number; budget: number; identity: string }>;
+    signals: Record<
+      string,
+      { at: number; budget: number; identity: string; raw?: number }
+    >;
   }).signals["alfa-tydzien"];
   const variant = (change: Partial<typeof signal>) => ({
-    signals: { "alfa-tydzien": { ...signal, ...change } },
+    // Zgłoszony budżet z wartością surową (porównania z progiem).
+    signals: {
+      "alfa-tydzien": {
+        ...signal,
+        ...(change.budget !== undefined ? { raw: change.budget } : {}),
+        ...change,
+      },
+    },
   });
   w.now += HOUR / 2;
   linear(w, 34.5);
@@ -1230,6 +1240,29 @@ Deno.test("limity: zimny start nie budzi; po dobie online sygnał z rezerwą, bu
       .map(win),
     ["alfa-tydzien"],
     "inna tożsamość okna = nowa okazja",
+  );
+  // L3-1: próg `zmiana` (5 pp) na wartościach surowych, nie zaokrąglonych.
+  const current = (await src.poll({ signals: {} })).items.find((i) =>
+    win(i) === "alfa-tydzien"
+  )!;
+  const raw = JSON.parse(current.check!).raw as number;
+  assertEquals(
+    (await src.poll(variant({
+      at: w.now - 7 * HOUR,
+      budget: Math.floor(raw) - 5,
+      raw: raw - 4.9,
+    }))).items,
+    [],
+    "surowy wzrost 4,9 pp (po zaokrągleniu 5 pp) to za mało",
+  );
+  assertEquals(
+    (await src.poll(variant({
+      at: w.now - 7 * HOUR,
+      budget: Math.floor(raw - 5.1),
+      raw: raw - 5.1,
+    }))).items.map(win),
+    ["alfa-tydzien"],
+    "surowy wzrost 5,1 pp wystarcza",
   );
 });
 
@@ -1604,6 +1637,69 @@ Deno.test("limity (L3-1): ponowna ocena sprawdza konto, reset i zapas każdego o
   }
 });
 
+Deno.test("limity (L3-1, runda 4): zapas ograniczenia porównywany bez zaokrągleń (80,9 → 75,2 pp przy zmiana = 5,5)", async () => {
+  const cfg = CONFIG.replace(
+    'pomiary = ["host-a:dostawca-beta/5h"]',
+    'pomiary = ["host-a:dostawca-delta/5h"]',
+  ).replace('ciaglosc = "2h"', 'ciaglosc = "2h"\nzmiana = 5.5');
+  const cases: [number, string | null][] = [
+    [14.3, null],
+    [14.8, "zapas ograniczenia beta-5h spadł z 80 do 75 pp"],
+  ];
+  for (const [after, expected] of cases) {
+    const w = world();
+    const src = source(w, { config: cfg });
+    let used = 9.1;
+    const set = (h: number) => {
+      linear(w, h);
+      w.cache["dostawca-beta"] = { weekly: [10 + 0.4 * h, RESET] };
+      w.cache["dostawca-delta"] = { "5h": [used, T0 + 40 * HOUR] };
+    };
+    const first = await run(w, src, 0, 25.5, set);
+    const beta = first.items.flat().find((i) => win(i) === "beta-tydzien")!;
+    assertStringIncludes(
+      beta.fields["zakres beta"],
+      "beta-5h zużyte 9.1%, najwyżej 80.9 pp ponad bufor",
+    );
+    used = after;
+    await run(w, src, 26, 27, set, first.cursor);
+    assertEquals(await src.revalidate(beta.check!), expected, String(after));
+  }
+});
+
+Deno.test("limity (L3-1, runda 4): przeniesienie puli na inne ograniczenie wycofuje sygnał, choć dawne okno dalej używa inna pula", async () => {
+  const cfg = (constraint: string) =>
+    CONFIG.replace(
+      'pomiary = ["host-a:dostawca-beta/5h"]',
+      'pomiary = ["host-a:dostawca-delta/5h"]\n\n[[okno]]\nnazwa = "beta-2h"\npomiary = ["host-a:dostawca-delta/2h"]',
+    ).replace(
+      'ograniczenia = ["beta-5h"]',
+      `ograniczenia = ["${constraint}"]`,
+    ) +
+    `\n[[pula]]\nnazwa = "epsilon"\nmodele = "Model Epsilon"\nhosty = ["host-a"]\nbudzet = "gamma-tydzien"\nograniczenia = ["beta-5h", "beta-2h"]\n`;
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir, config: cfg("beta-5h") });
+  const set = (h: number) => {
+    linear(w, h);
+    w.cache["dostawca-beta"] = { weekly: [10 + 0.4 * h, RESET] };
+    w.cache["dostawca-delta"] = {
+      "5h": [10, T0 + 40 * HOUR],
+      "2h": [10, T0 + 40 * HOUR],
+    };
+  };
+  const first = await run(w, src, 0, 25.5, set);
+  const beta = first.items.flat().find((i) => win(i) === "beta-tydzien")!;
+  assertEquals(await src.revalidate(beta.check!), null, "bez zmian");
+  // Ten sam budżet, te same okna w konfiguracji, inne przypisanie do puli.
+  const moved = source(w, { dataDir: dir, config: cfg("beta-2h") });
+  await run(w, moved, 26, 27, set, first.cursor);
+  assertEquals(
+    await moved.revalidate(beta.check!),
+    "zmieniły się okna przypisane do zakresów okna beta-tydzien",
+  );
+});
+
 Deno.test("limity (L1-9): zmiana źródła okna = zimny start historii i deduplikacji", async () => {
   const dir = await Deno.makeTempDir();
   const w = world();
@@ -1907,13 +2003,17 @@ Deno.test("limity (L1-1): ponowna ocena tuż przed wysyłką wycofuje nieaktualn
   w.cacheAt = () => w.now;
   linear(w, 24.5);
   assertStringIncludes(
-    (await src.revalidate(JSON.stringify({ ...parsed, budget: 90 })))!,
+    (await src.revalidate(JSON.stringify({ ...parsed, budget: 90, raw: 90 })))!,
     "spadł z 90",
   );
   // Spadek mniejszy niż `zmiana` (5 pp) nie wycofuje.
   assertEquals(
     await src.revalidate(
-      JSON.stringify({ ...parsed, budget: parsed.budget + 4 }),
+      JSON.stringify({
+        ...parsed,
+        budget: parsed.budget + 4,
+        raw: parsed.raw + 4,
+      }),
     ),
     null,
   );

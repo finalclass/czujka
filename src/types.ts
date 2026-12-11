@@ -23,6 +23,12 @@ export interface Item {
    */
   check?: string;
   /**
+   * Część danych ponownej oceny, która wyznacza ID dostawy (treść zgłoszenia
+   * bez wartości surowych, które zmieniają się przy każdym odczycie). Brak –
+   * ID liczone z całego `check`.
+   */
+  checkId?: string;
+  /**
    * Wersja zgłoszenia zapisana w kursorze źródła (rosnąca w obrębie okna):
    * trafia do wpisu kolejki i do {@link Source.withdraw}. Nie wpływa na ID
    * dostawy.
