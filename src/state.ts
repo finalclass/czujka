@@ -1,10 +1,15 @@
 /**
- * Stan demona w jednym pliku JSON, zapisywany atomowo (plik tymczasowy + rename).
- * Poprzednia wersja zostaje jako `stan.prev.json`; z niej demon wstaje, gdy bieżąca jest zła.
+ * Stan demona w jednym pliku JSON, zapisywany atomowo i trwale (plik tymczasowy,
+ * fsync, rename, fsync katalogu). Poprzednia dobra wersja zostaje jako
+ * `stan.prev.json`; z niej demon wstaje, gdy bieżąca jest zła. Puls demona jest
+ * w osobnym pliku `puls`, żeby nie przepisywać kursorów co minutę.
  */
 
+/** Ile dni wstecz nadrabiać, gdy oba pliki stanu są nieczytelne. */
+export const LOST_DAYS = 7;
+
 export interface WatchState {
-  /** Kursor źródła; jego poprawność sprawdza samo źródło. */
+  /** Kursor źródła (sprawdza go samo źródło); `null` = brak punktu startowego. */
   cursor: unknown;
   lastRun?: string;
   lastWake?: string;
@@ -34,8 +39,7 @@ export interface State {
   files: Record<string, string>;
   /** Błąd odczytu katalogu botów. */
   dirError?: string;
-  heartbeat?: string;
-  /** Stan był uszkodzony i zaczęto od nowa; czas ostatniego znanego zapisu (ISO). */
+  /** Stan był uszkodzony i zaczęto od nowa: od kiedy czujki mają nadrabiać (ISO). */
   lost?: string;
 }
 
@@ -49,7 +53,7 @@ const isNumber = (v: unknown) => typeof v === "number" && Number.isFinite(v);
 const optString = (v: unknown) => v === undefined || typeof v === "string";
 
 function validWatch(v: unknown): boolean {
-  return isObject(v) && "cursor" in v && isNumber(v.next) &&
+  return isObject(v) && v.cursor !== undefined && isNumber(v.next) &&
     Number.isSafeInteger(v.failures) && optString(v.lastRun) &&
     optString(v.lastWake) && optString(v.error);
 }
@@ -80,7 +84,7 @@ export function validateState(value: unknown): State {
     throw new Error("zły kształt błędów plików");
   }
   if (
-    !optString(value.heartbeat) || !optString(value.lost) ||
+    !optString(value.lost) ||
     !optString(value.dirError)
   ) {
     throw new Error("zły kształt pól ogólnych");
@@ -106,7 +110,8 @@ export class StateStore {
 
   /**
    * Bieżący plik, a gdy zły – poprzedni. Gdy oba złe: odkłada je na bok i zwraca
-   * pusty stan z polem `lost`, żeby demon wybudził boty z uwagą. Nigdy cichy reset.
+   * pusty stan z polem `lost` (stałe {@link LOST_DAYS} dni wstecz), żeby czujki
+   * nadrobiły ten czas z uwagą dla bota. Nigdy cichy reset.
    */
   async load(repair = true): Promise<State> {
     const problems: string[] = [];
@@ -138,11 +143,9 @@ export class StateStore {
     }
     if (missing === 2) return emptyState();
     if (!repair) throw new Error(problems.join("; "));
-    let lost = 0;
     const suffix = `zepsuty-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     for (const path of [this.path, this.previous]) {
       try {
-        lost = Math.max(lost, (await Deno.stat(path)).mtime?.getTime() ?? 0);
         await Deno.rename(path, `${path}.${suffix}`);
       } catch (error) {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
@@ -155,25 +158,78 @@ export class StateStore {
     );
     return {
       ...emptyState(),
-      lost: new Date(lost || Date.now() - 86_400_000).toISOString(),
+      lost: new Date(Date.now() - LOST_DAYS * 86_400_000).toISOString(),
     };
   }
 
-  /** Zapisy idą po kolei; każdy zapisuje cały stan naraz (treść ustalona w chwili wywołania). */
+  /**
+   * Zapisy idą po kolei; każdy zapisuje cały stan naraz (treść ustalona w chwili
+   * wywołania). Stan przechodzi przez ten sam walidator co przy odczycie, a do
+   * `stan.prev.json` trafia tylko plik, który przeszedł walidację.
+   */
   save(state: State): Promise<void> {
     const text = JSON.stringify(state, null, 2) + "\n";
     const run = this.queue.then(async () => {
+      try {
+        validateState(JSON.parse(text));
+      } catch (error) {
+        throw new Error(
+          `stan nie przeszedł walidacji (${
+            error instanceof Error ? error.message : error
+          }); nie zapisano`,
+        );
+      }
       await Deno.mkdir(this.dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.path}.tmp`;
       await Deno.writeTextFile(tmp, text, { mode: 0o600 });
-      try {
+      await this.fsync(tmp);
+      if (await this.valid(this.path)) {
         await Deno.rename(this.path, this.previous);
-      } catch (error) {
-        if (!(error instanceof Deno.errors.NotFound)) throw error;
       }
       await Deno.rename(tmp, this.path);
+      await this.fsync(this.dir);
     });
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  /** Puls demona w osobnym pliku (nie przepisuje stanu z kursorami). */
+  async beat(at: string): Promise<void> {
+    await Deno.mkdir(this.dir, { recursive: true, mode: 0o700 });
+    const tmp = `${this.beatPath}.tmp`;
+    await Deno.writeTextFile(tmp, at + "\n", { mode: 0o600 });
+    await Deno.rename(tmp, this.beatPath);
+  }
+
+  async lastBeat(): Promise<string | undefined> {
+    try {
+      return (await Deno.readTextFile(this.beatPath)).trim() || undefined;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    }
+  }
+
+  get beatPath(): string {
+    return `${this.dir}/puls`;
+  }
+
+  private async valid(path: string): Promise<boolean> {
+    try {
+      validateState(JSON.parse(await Deno.readTextFile(path)));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Wymusza zapis na dysk pliku albo katalogu (wpisów po rename). */
+  protected async fsync(path: string): Promise<void> {
+    const file = await Deno.open(path);
+    try {
+      await file.sync();
+    } finally {
+      file.close();
+    }
   }
 }

@@ -190,12 +190,14 @@ async function test(args: string[]): Promise<number> {
 }
 
 async function status(): Promise<number> {
-  const state = await new StateStore(dataDir()).load(false);
-  const beat = state.heartbeat ? Date.parse(state.heartbeat) : 0;
+  const store = new StateStore(dataDir());
+  const state = await store.load(false);
+  const heartbeat = await store.lastBeat();
+  const beat = heartbeat ? Date.parse(heartbeat) : 0;
   const alive = Date.now() - beat < 3 * 60_000;
   console.log(
     `Demon: ${alive ? "działa" : "nie działa lub nie odpowiada"} (puls: ${
-      state.heartbeat ?? "brak"
+      heartbeat ?? "brak"
     })`,
   );
   if (state.dirError) console.log(`BŁĄD katalogu botów: ${state.dirError}`);

@@ -189,8 +189,10 @@ export class Daemon {
     }
     if (this.now() - this.lastBeat >= 60_000) {
       this.lastBeat = this.now();
-      this.state.heartbeat = new Date(this.lastBeat).toISOString();
-      changed = true;
+      await this.options.store.beat(new Date(this.lastBeat).toISOString())
+        .catch((error) =>
+          this.log(`czujka: nie zapisano pulsu: ${message(error)}`)
+        );
     }
     if (changed) await this.persist();
   }
@@ -216,7 +218,7 @@ export class Daemon {
     if (!lost) return false;
     for (const watch of this.watches()) {
       this.state.watches[watch.id] ??= {
-        cursor: { checked: lost },
+        cursor: { since: lost },
         next: 0,
         failures: 0,
       };
@@ -302,7 +304,7 @@ export class Daemon {
 
   private async runWatch(watch: Watch): Promise<void> {
     const ws: WatchState = this.state.watches[watch.id] ??
-      { cursor: undefined, next: 0, failures: 0 };
+      { cursor: null, next: 0, failures: 0 };
     let result: PollResult;
     const matches: Match[] = [];
     try {

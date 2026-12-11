@@ -502,6 +502,9 @@ Deno.test("demon: oba pliki stanu zepsute – start z uwagą o przerwanej ciąg�
   const text = env.woken[1].text;
   assertStringIncludes(text, "Ciągłość przerwana");
   assertStringIncludes(text, "W czasie awarii");
+  assertStringIncludes(text, "zgłoszone już wcześniej");
+  const week = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+  assertStringIncludes(text, `nadrabia maile od ${week}`);
 });
 
 Deno.test("demon: zła encja w mailu nie blokuje skrzynki", async () => {
@@ -567,5 +570,37 @@ Deno.test("demon: każde odrzucenie przez Jev zapisane w dzienniku z UID i ocen�
       l.startsWith("alfa/maile UID 1: pominięty") && l.includes("jev: 0.10")
     ),
     env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon: awaria IMAP przed pierwszym przebiegiem – stan zapisany tak, że da się go wczytać", async () => {
+  const env = await setup();
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, FILE_ALFA());
+  env.server.conn = () => {
+    throw new Error("serwer leży");
+  };
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(d.state.watches["alfa/maile"].failures, 1);
+  const store = new StateStore(`${env.dir}/dane`);
+  const loaded = await store.load(false);
+  assertEquals(loaded.watches["alfa/maile"].cursor, null);
+});
+
+Deno.test("demon: puls nie przepisuje pliku stanu z kursorami", async () => {
+  const env = await setup();
+  const d = await started(env);
+  const path = `${env.dir}/dane/stan.json`;
+  const before = await Deno.readTextFile(path);
+  const mtime = (await Deno.stat(path)).mtime?.getTime();
+  for (let i = 0; i < 3; i++) {
+    env.clock.now += 61_000;
+    await d.reload();
+  }
+  assertEquals(await Deno.readTextFile(path), before);
+  assertEquals((await Deno.stat(path)).mtime?.getTime(), mtime);
+  assertEquals(
+    await Deno.readTextFile(`${env.dir}/dane/puls`),
+    new Date(env.clock.now).toISOString() + "\n",
   );
 });

@@ -5,39 +5,108 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { emptyState, StateStore, validateState } from "./state.ts";
+import {
+  emptyState,
+  LOST_DAYS,
+  type State,
+  StateStore,
+  validateState,
+} from "./state.ts";
+
+const marked = (mark: string): State => ({ ...emptyState(), dirError: mark });
 
 Deno.test("stan: brak pliku, zapis 0600, kolejne zapisy po kolei", async () => {
   const dir = await Deno.makeTempDir();
   const store = new StateStore(`${dir}/dane`);
   assertEquals(await store.load(), emptyState());
-  const states = [1, 2, 3].map((n) => ({
-    ...emptyState(),
-    heartbeat: String(n),
-  }));
-  await Promise.all(states.map((s) => store.save(s)));
-  assertEquals((await store.load()).heartbeat, "3");
+  await Promise.all(["1", "2", "3"].map((n) => store.save(marked(n))));
+  assertEquals((await store.load()).dirError, "3");
   assertEquals((await Deno.stat(store.path)).mode! & 0o777, 0o600);
 });
 
-Deno.test("stan: zły bieżący plik – start z poprzedniego; oba złe – odłożone na bok i `lost`", async () => {
+Deno.test("stan: zły bieżący plik – start z poprzedniego; oba złe – odłożone na bok i nadrabianie 7 dni", async () => {
   const dir = await Deno.makeTempDir();
   const logs: string[] = [];
   const store = new StateStore(dir, (l) => logs.push(l));
-  await store.save({ ...emptyState(), heartbeat: "1" });
-  await store.save({ ...emptyState(), heartbeat: "2" });
+  await store.save(marked("1"));
+  await store.save(marked("2"));
   await Deno.writeTextFile(store.path, '{"version":1,"watches":[]}');
-  assertEquals((await store.load()).heartbeat, "1", "z stan.prev.json");
+  assertEquals((await store.load()).dirError, "1", "z stan.prev.json");
   assertStringIncludes(logs.join("\n"), "zły plik stanu");
   await Deno.writeTextFile(store.previous, "{ucięty");
   await assertRejects(() => store.load(false)); // status niczego nie rusza
   assertEquals(await Deno.readTextFile(store.previous), "{ucięty");
+  const before = Date.now();
   const fresh = await store.load();
   assert(fresh.lost, "uwaga o przerwanej ciągłości, nie cichy reset");
+  const back = before - Date.parse(fresh.lost);
+  assert(
+    Math.abs(back - LOST_DAYS * 86_400_000) < 60_000,
+    `stałe ${LOST_DAYS} dni wstecz, nie mtime`,
+  );
   assertEquals(fresh.watches, {});
   const names = [];
   for await (const e of Deno.readDir(dir)) names.push(e.name);
   assertEquals(names.filter((n) => n.includes(".zepsuty-")).length, 2);
+});
+
+Deno.test("stan: po wstaniu z kopii zapis nie nadpisuje dobrej kopii zepsutym plikiem", async () => {
+  const dir = await Deno.makeTempDir();
+  const store = new StateStore(dir, () => {});
+  await store.save(marked("1"));
+  await store.save(marked("2"));
+  await Deno.writeTextFile(store.path, "{zepsuty");
+  const state = await store.load();
+  assertEquals(state.dirError, "1");
+  await store.save(marked("3"));
+  assertEquals(
+    validateState(JSON.parse(await Deno.readTextFile(store.previous)))
+      .dirError,
+    "1",
+  );
+  await Deno.writeTextFile(store.path, "{znowu");
+  assertEquals((await store.load()).dirError, "1", "kopia wciąż dobra");
+});
+
+Deno.test("stan: zapis przechodzi przez walidator; brak punktu startowego to jawne null", async () => {
+  const dir = await Deno.makeTempDir();
+  const store = new StateStore(dir, () => {});
+  const bad = emptyState();
+  bad.watches["a/b"] = { cursor: undefined, next: 0, failures: 1 };
+  await assertRejects(() => store.save(bad), Error, "walidacji");
+  await assertRejects(() => Deno.stat(store.path), Deno.errors.NotFound);
+  const good = emptyState();
+  good.watches["a/b"] = { cursor: null, next: 0, failures: 1 };
+  await store.save(good);
+  assertEquals((await store.load(false)).watches["a/b"].cursor, null);
+});
+
+Deno.test("stan: fsync pliku przed rename i katalogu po nim", async () => {
+  const dir = await Deno.makeTempDir();
+  const calls: string[] = [];
+  class Spy extends StateStore {
+    protected override async fsync(path: string): Promise<void> {
+      const exists = async (p: string) =>
+        await Deno.stat(p).then(() => true, () => false);
+      calls.push(
+        `${
+          path === dir ? "katalog" : path.endsWith(".tmp") ? "tmp" : path
+        }:${await exists(`${this.path}.tmp`)}`,
+      );
+      await super.fsync(path);
+    }
+  }
+  await new Spy(dir).save(emptyState());
+  assertEquals(calls, ["tmp:true", "katalog:false"]);
+});
+
+Deno.test("stan: puls w osobnym pliku", async () => {
+  const dir = await Deno.makeTempDir();
+  const store = new StateStore(dir);
+  assertEquals(await store.lastBeat(), undefined);
+  await store.beat("2026-12-10T12:00:00.000Z");
+  assertEquals(await store.lastBeat(), "2026-12-10T12:00:00.000Z");
+  await assertRejects(() => Deno.stat(store.path), Deno.errors.NotFound);
 });
 
 Deno.test("stan: walidacja odrzuca zły kształt pól", () => {
@@ -48,8 +117,9 @@ Deno.test("stan: walidacja odrzuca zły kształt pól", () => {
       { ...ok, version: 2 },
       { ...ok, deliveries: [{ id: "x" }] },
       { ...ok, watches: { a: { cursor: 1, next: "jutro", failures: 0 } } },
+      { ...ok, watches: { a: { next: 0, failures: 0 } } },
       { ...ok, files: { a: 1 } },
-      { ...ok, heartbeat: 5 },
+      { ...ok, lost: 5 },
     ]
   ) {
     assertThrows(() => validateState(bad));
