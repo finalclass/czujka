@@ -10,6 +10,7 @@ import { flotaSecrets } from "./secrets.ts";
 import { type State, StateStore } from "./state.ts";
 import { fakeConfigScript, FakeImap, mail } from "./testing/fakes.ts";
 import type { Deps } from "./config.ts";
+import type { Quiet } from "./czas.ts";
 
 const PASSWORD = "haslo-aplikacji-xyz";
 
@@ -363,6 +364,52 @@ szabat = { szerokosc = 48.0, dlugosc = 10.0 }
   later(env);
   await d.tick();
   assertEquals(env.woken.map((w) => w.thread), ["bot-alfa", "bot-gamma"]);
+});
+
+Deno.test("demon: nieznany koniec ciszy liczony raz na kwadrans, nie przy każdym tyknięciu (R1-1)", async () => {
+  const env = await setup();
+  env.clock.now = Date.parse("2026-12-12T10:30:00Z"); // sobota
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa").replace(
+      'co = "1m"',
+      'co = "1m"\nstrefa = "Europe/Berlin"\ncisza = { godziny = "10:00-12:00" }',
+    ),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  // Ustawienia, których koniec ciszy jest nieprzewidywalny (odrzucane przy
+  // wczytaniu, tu podstawione wprost), z licznikiem obliczeń.
+  let reads = 0;
+  const endless: Quiet = {
+    zone: "Europe/Berlin",
+    activeFrom: 600,
+    activeTo: 720,
+    days: [6],
+    sabbath: { latitude: 48, longitude: 10, marginMinutes: 10 },
+  };
+  const [watch] = d.watches();
+  watch.quiet = new Proxy(endless, {
+    get: (target, key) => {
+      reads++;
+      return Reflect.get(target, key);
+    },
+  });
+  const computed: number[] = [];
+  const start = env.clock.now;
+  for (let t = 0; t <= 40 * 60_000; t += 5_000) {
+    env.clock.now = start + t;
+    const before = reads;
+    await d.tick();
+    if (reads > before) computed.push(t / 60_000);
+  }
+  // Pierwszy należny przebieg po minucie (co = 1m), potem co 15 min.
+  assertEquals(computed, [1, 16, 31], "obliczenie co 15 min");
+  assertEquals(
+    env.logs.filter((l) => l.includes("bez przewidywalnego końca")).length,
+    1,
+  );
+  assertEquals(env.woken, []);
 });
 
 Deno.test("demon: błąd źródła z backoffem; sekrety nie trafiają do logu ani stanu", async () => {

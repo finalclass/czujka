@@ -132,6 +132,15 @@ export class Daemon {
   private delivering: Promise<void> | undefined;
   /** Czujki z zapisanym w dzienniku kłopotem z ciszą (rodzaj kłopotu). */
   private readonly quietNotes = new Map<string, string>();
+  /**
+   * Ostatnio obliczona cisza czujki (klucz: obiekt czujki, więc przeładowanie
+   * konfiguracji ją unieważnia). Do jej końca – przy nieznanym końcu do chwili
+   * ponownego sprawdzenia – wynik nie jest liczony od nowa.
+   */
+  private readonly quietCache = new WeakMap<
+    Watch,
+    { from: number; state: QuietState }
+  >();
   /** Wybudzenia już trwale zapisane; tylko te wolno wysyłać. */
   private readonly durable = new Set<string>();
   private lastBeat = 0;
@@ -451,6 +460,11 @@ export class Daemon {
    */
   quietUntil(watch: Watch, now = this.now()): QuietState | null {
     if (!watch.quiet) return null;
+    const cached = this.quietCache.get(watch);
+    if (cached && cached.from <= now && now < cached.state.until) {
+      return cached.state;
+    }
+    this.quietCache.delete(watch);
     let state: QuietState | null;
     try {
       state = quietState(watch.quiet, now);
@@ -471,6 +485,7 @@ export class Daemon {
         "unknown",
       );
     } else this.quietNotes.delete(watch.id);
+    if (state) this.quietCache.set(watch, { from: now, state });
     return state;
   }
 
