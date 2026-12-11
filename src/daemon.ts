@@ -54,6 +54,12 @@ export function deliveryId(
   );
 }
 
+/** Kursor nadrabiania po utracie stanu (`{ since }`): czujka jeszcze nie nadrobiła. */
+function isRestore(cursor: unknown): boolean {
+  return !!cursor && typeof cursor === "object" &&
+    Object.keys(cursor).join() === "since";
+}
+
 /** Bot, do którego należy czujka (`bot/nazwa`). */
 function botOf(watchId: string): string {
   return watchId.slice(0, watchId.lastIndexOf("/"));
@@ -69,6 +75,8 @@ export class Daemon {
   /** Wybudzenia już trwale zapisane; tylko te wolno wysyłać. */
   private readonly durable = new Set<string>();
   private lastBeat = 0;
+  /** Trwa odzyskiwanie po utracie stanu: od kiedy czujki nadrabiają (ISO). */
+  private recovery: string | undefined;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly tickMs: number;
@@ -82,6 +90,7 @@ export class Daemon {
 
   async start(): Promise<void> {
     this.state = await this.options.store.load();
+    this.recovery = await this.options.store.recovery();
     for (const d of this.state.deliveries) this.durable.add(d.id);
   }
 
@@ -161,7 +170,7 @@ export class Daemon {
         changed = true;
         this.log(`czujka: usunięto czujki bota ${bot}`);
       }
-      changed = this.restoreLost() || changed;
+      changed = this.recover() || changed;
       changed = this.prune() || changed;
     }
     if (this.now() - this.lastBeat >= 60_000) {
@@ -172,6 +181,7 @@ export class Daemon {
         );
     }
     if (changed) await this.persist();
+    await this.finishRecovery();
   }
 
   /**
@@ -241,19 +251,49 @@ export class Daemon {
     return true;
   }
 
-  /** Po utracie stanu: każda znana czujka nadrabia od ostatniego zapisu, z uwagą. */
-  private restoreLost(): boolean {
-    const lost = this.state.lost;
-    if (!lost) return false;
+  /**
+   * Po utracie stanu: każda czujka bez punktu startowego – także wczytana później
+   * (plik bota chwilowo błędny) – nadrabia od daty ze znacznika, z uwagą.
+   */
+  private recover(): boolean {
+    const since = this.recovery;
+    if (!since) return false;
+    let changed = false;
     for (const watch of this.watches()) {
-      this.state.watches[watch.id] ??= {
-        cursor: { since: lost },
-        next: 0,
-        failures: 0,
+      const ws = this.state.watches[watch.id];
+      if (ws && ws.cursor !== null) continue;
+      this.state.watches[watch.id] = {
+        ...(ws ?? { next: 0, failures: 0 }),
+        cursor: { since },
       };
+      changed = true;
     }
-    delete this.state.lost;
-    return true;
+    return changed;
+  }
+
+  /**
+   * Zdejmuje znacznik odzyskiwania dopiero, gdy katalog i wszystkie pliki botów
+   * dały się wczytać, a każda czujka ma trwale zapisany kursor po nadrobieniu.
+   * Czujka, która pojawi się potem, jest nowa i zaczyna normalnie.
+   */
+  private async finishRecovery(): Promise<void> {
+    if (!this.recovery || !this.listed) return;
+    const files = [...this.files.values()];
+    if (files.some((f) => f.error) || Object.keys(this.state.files).length) {
+      return;
+    }
+    for (const watch of this.watches()) {
+      const cursor = this.state.watches[watch.id]?.cursor;
+      if (cursor === undefined || cursor === null || isRestore(cursor)) return;
+    }
+    if (!(await this.persist())) return;
+    try {
+      await this.options.store.finishRecovery();
+      this.recovery = undefined;
+      this.log("czujka: odzyskiwanie po utracie stanu zakończone");
+    } catch (error) {
+      this.log(`czujka: nie zdjęto znacznika odzyskiwania: ${message(error)}`);
+    }
   }
 
   /** Usuwa stan i wybudzenia czujek, których na pewno już nie ma. */
@@ -312,13 +352,15 @@ export class Daemon {
   }
 
   /** Zapis stanu; wybudzenia z zapisanej wersji stają się gotowe do wysyłki. */
-  private async persist(): Promise<void> {
+  private async persist(): Promise<boolean> {
     const ids = this.state.deliveries.map((d) => d.id);
     try {
       await this.options.store.save(this.state);
       for (const id of ids) this.durable.add(id);
+      return true;
     } catch (error) {
       this.log(`czujka: nie zapisano stanu: ${message(error)}`);
+      return false;
     }
   }
 

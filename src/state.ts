@@ -3,10 +3,15 @@
  * fsync, rename, fsync katalogu). Poprzednia dobra wersja zostaje jako
  * `stan.prev.json`; z niej demon wstaje, gdy bieżąca jest zła. Puls demona jest
  * w osobnym pliku `puls`, żeby nie przepisywać kursorów co minutę.
+ *
+ * Gdy oba pliki stanu są złe, najpierw trwale zapisuje się znacznik
+ * odzyskiwania (`odzyskiwanie.json`, data początku nadrabiania), a dopiero potem
+ * odkłada złe pliki. Znacznik zdejmuje demon, gdy każda czujka nadrobiła.
  */
 
 /** Ile dni wstecz nadrabiać, gdy oba pliki stanu są nieczytelne. */
 export const LOST_DAYS = 7;
+const DAY_MS = 86_400_000;
 
 export interface WatchState {
   /** Kursor źródła (sprawdza go samo źródło); `null` = brak punktu startowego. */
@@ -39,8 +44,6 @@ export interface State {
   files: Record<string, string>;
   /** Błąd odczytu katalogu botów. */
   dirError?: string;
-  /** Stan był uszkodzony i zaczęto od nowa: od kiedy czujki mają nadrabiać (ISO). */
-  lost?: string;
 }
 
 export function emptyState(): State {
@@ -83,10 +86,7 @@ export function validateState(value: unknown): State {
   ) {
     throw new Error("zły kształt błędów plików");
   }
-  if (
-    !optString(value.lost) ||
-    !optString(value.dirError)
-  ) {
+  if (!optString(value.dirError)) {
     throw new Error("zły kształt pól ogólnych");
   }
   return value as unknown as State;
@@ -108,10 +108,15 @@ export class StateStore {
     return `${this.dir}/stan.prev.json`;
   }
 
+  get recoveryPath(): string {
+    return `${this.dir}/odzyskiwanie.json`;
+  }
+
   /**
-   * Bieżący plik, a gdy zły – poprzedni. Gdy oba złe: odkłada je na bok i zwraca
-   * pusty stan z polem `lost` (stałe {@link LOST_DAYS} dni wstecz), żeby czujki
-   * nadrobiły ten czas z uwagą dla bota. Nigdy cichy reset.
+   * Bieżący plik, a gdy zły – poprzedni. Gdy oba złe: trwale zapisuje znacznik
+   * odzyskiwania (stałe {@link LOST_DAYS} dni wstecz; istniejący zostaje), potem
+   * odkłada złe pliki na bok i zwraca pusty stan. Czujki nadrobią ten czas z
+   * uwagą dla bota (patrz {@link recovery}). Nigdy cichy reset.
    */
   async load(repair = true): Promise<State> {
     const problems: string[] = [];
@@ -143,6 +148,15 @@ export class StateStore {
     }
     if (missing === 2) return emptyState();
     if (!repair) throw new Error(problems.join("; "));
+    // Znacznik przed odłożeniem plików: przerwa w tym miejscu nie gubi nadrabiania.
+    if (await this.recovery() === undefined) {
+      await this.writeDurable(
+        this.recoveryPath,
+        JSON.stringify({
+          since: new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString(),
+        }) + "\n",
+      );
+    }
     const suffix = `zepsuty-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     for (const path of [this.path, this.previous]) {
       try {
@@ -151,15 +165,60 @@ export class StateStore {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
       }
     }
+    await this.fsync(this.dir);
     this.log(
       `czujka: ${
         problems.join("; ")
       }; pliki odłożone jako *.${suffix}, start od nowa z uwagą o przerwanej ciągłości`,
     );
-    return {
-      ...emptyState(),
-      lost: new Date(Date.now() - LOST_DAYS * 86_400_000).toISOString(),
-    };
+    return emptyState();
+  }
+
+  /**
+   * Trwające odzyskiwanie po utracie stanu: od kiedy czujki mają nadrabiać (ISO).
+   * Nieczytelny znacznik = odzyskiwanie od {@link LOST_DAYS} dni wstecz (w razie
+   * wątpliwości nadrabiamy).
+   */
+  async recovery(): Promise<string | undefined> {
+    let text: string;
+    try {
+      text = await Deno.readTextFile(this.recoveryPath);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    }
+    try {
+      const since = JSON.parse(text)?.since;
+      if (typeof since === "string" && Number.isFinite(Date.parse(since))) {
+        return new Date(Date.parse(since)).toISOString();
+      }
+    } catch {
+      // niżej
+    }
+    this.log(
+      `czujka: nieczytelny ${this.recoveryPath}; nadrabianie ${LOST_DAYS} dni`,
+    );
+    return new Date(Date.now() - LOST_DAYS * DAY_MS).toISOString();
+  }
+
+  /** Koniec odzyskiwania: każda czujka nadrobiła, a jej stan jest trwale zapisany. */
+  async finishRecovery(): Promise<void> {
+    try {
+      await Deno.remove(this.recoveryPath);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    await this.fsync(this.dir);
+  }
+
+  /** Plik tymczasowy, fsync, rename, fsync katalogu. */
+  private async writeDurable(path: string, text: string): Promise<void> {
+    await Deno.mkdir(this.dir, { recursive: true, mode: 0o700 });
+    const tmp = `${path}.tmp`;
+    await Deno.writeTextFile(tmp, text, { mode: 0o600 });
+    await this.fsync(tmp);
+    await Deno.rename(tmp, path);
+    await this.fsync(this.dir);
   }
 
   /**

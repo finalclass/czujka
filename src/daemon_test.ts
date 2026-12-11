@@ -1,4 +1,9 @@
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { backoff, Daemon, deliveryId, ITEM_LIMIT } from "./daemon.ts";
 import { flotaSecrets } from "./secrets.ts";
 import { type State, StateStore } from "./state.ts";
@@ -698,4 +703,74 @@ Deno.test("demon: plik bota zmieniony albo nieczytelny tuż przed doręczeniem �
   d.startDue();
   await delivering();
   assertEquals(env.woken.map((w) => w.thread), ["bot-nowy"]);
+});
+
+Deno.test("demon: utrata stanu – przerwa przed zapisem nowego stanu nie gubi nadrabiania", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  await Deno.writeTextFile(`${env.dir}/dane/stan.json`, "{zepsuty");
+  await Deno.writeTextFile(`${env.dir}/dane/stan.prev.json`, "[]");
+  env.server.add(2, mail({ subject: "W czasie awarii" }));
+  await env.daemon(); // wczytuje stan, odkłada złe pliki i „pada” przed zapisem
+  const again = await env.daemon();
+  await again.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[1].text, "Ciągłość przerwana");
+  assertStringIncludes(env.woken[1].text, "W czasie awarii");
+});
+
+Deno.test("demon: utrata stanu – czujka z chwilowo błędnego pliku też nadrabia; znacznik zdjęty dopiero po wszystkich", async () => {
+  const env = await setup();
+  await Deno.writeTextFile(
+    `${env.bots}/beta/czujki.toml`,
+    FILE("maile", "bot-beta"),
+  );
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  await Deno.writeTextFile(`${env.dir}/dane/stan.json`, "{zepsuty");
+  await Deno.writeTextFile(`${env.dir}/dane/stan.prev.json`, "[]");
+  env.server.add(2, mail({ subject: "W czasie awarii" }));
+  const beta = `${env.bots}/beta/czujki.toml`;
+  await Deno.writeTextFile(beta, "[[czujka]\nzepsuty");
+  const again = await env.daemon();
+  await again.tick();
+  assertEquals(env.woken.map((w) => w.thread).slice(2), ["bot-alfa"]);
+  const marker = `${env.dir}/dane/odzyskiwanie.json`;
+  assert(await Deno.stat(marker), "beta jeszcze nie nadrobiła");
+  later(env);
+  await again.tick();
+  // Restart w międzyczasie też nie gubi nadrabiania bety.
+  const third = await env.daemon();
+  await Deno.writeTextFile(beta, FILE("maile", "bot-beta"));
+  later(env);
+  await third.tick();
+  const last = env.woken.at(-1)!;
+  assertEquals(last.thread, "bot-beta");
+  assertStringIncludes(last.text, "Ciągłość przerwana");
+  assertStringIncludes(last.text, "W czasie awarii");
+  later(env);
+  await third.tick();
+  await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+  // Czujka dodana świadomie po zakończonym odzyskiwaniu zaczyna normalnie.
+  await Deno.writeTextFile(
+    beta,
+    FILE("maile", "bot-beta") + FILE("nowa", "bot-beta"),
+  );
+  const count = env.woken.length;
+  later(env);
+  await third.tick();
+  later(env);
+  await third.tick();
+  assertEquals(
+    env.woken.length,
+    count,
+    "nowa czujka: punkt startowy, bez budzenia",
+  );
 });

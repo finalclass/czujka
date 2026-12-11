@@ -36,10 +36,12 @@ Deno.test("stan: zły bieżący plik – start z poprzedniego; oba złe – odł
   await Deno.writeTextFile(store.previous, "{ucięty");
   await assertRejects(() => store.load(false)); // status niczego nie rusza
   assertEquals(await Deno.readTextFile(store.previous), "{ucięty");
+  assertEquals(await store.recovery(), undefined);
   const before = Date.now();
   const fresh = await store.load();
-  assert(fresh.lost, "uwaga o przerwanej ciągłości, nie cichy reset");
-  const back = before - Date.parse(fresh.lost);
+  const since = await store.recovery();
+  assert(since, "znacznik odzyskiwania, nie cichy reset");
+  const back = before - Date.parse(since);
   assert(
     Math.abs(back - LOST_DAYS * 86_400_000) < 60_000,
     `stałe ${LOST_DAYS} dni wstecz, nie mtime`,
@@ -119,9 +121,45 @@ Deno.test("stan: walidacja odrzuca zły kształt pól", () => {
       { ...ok, watches: { a: { cursor: 1, next: "jutro", failures: 0 } } },
       { ...ok, watches: { a: { next: 0, failures: 0 } } },
       { ...ok, files: { a: 1 } },
-      { ...ok, lost: 5 },
+      { ...ok, dirError: 5 },
     ]
   ) {
     assertThrows(() => validateState(bad));
   }
+});
+
+Deno.test("stan: znacznik odzyskiwania zapisany trwale przed odłożeniem złych plików i przeżywa przerwę", async () => {
+  const dir = await Deno.makeTempDir();
+  const calls: string[] = [];
+  class Spy extends StateStore {
+    protected override async fsync(path: string): Promise<void> {
+      const exists = (p: string) => Deno.stat(p).then(() => true, () => false);
+      if (path.endsWith("odzyskiwanie.json.tmp")) {
+        calls.push(
+          `znacznik, stan.json na miejscu: ${await exists(this.path)}`,
+        );
+      }
+      await super.fsync(path);
+    }
+  }
+  const store = new Spy(dir);
+  await Deno.writeTextFile(store.path, "{zły");
+  await Deno.writeTextFile(store.previous, "{też zły");
+  await store.load();
+  assertEquals(calls, ["znacznik, stan.json na miejscu: true"]);
+  const since = await store.recovery();
+  assert(since);
+  // Przerwa przed zapisem nowego stanu: oba pliki zniknęły, znacznik został.
+  const again = new StateStore(dir);
+  assertEquals(await again.load(), emptyState());
+  assertEquals(await again.recovery(), since, "data nadrabiania bez zmian");
+  // Ponowne odzyskiwanie nie przesuwa daty na później.
+  await Deno.writeTextFile(again.path, "{zły");
+  await again.load();
+  assertEquals(await again.recovery(), since);
+  await again.finishRecovery();
+  assertEquals(await again.recovery(), undefined);
+  // Nieczytelny znacznik = w razie wątpliwości nadrabiamy.
+  await Deno.writeTextFile(again.recoveryPath, "{");
+  assert(await again.recovery());
 });
