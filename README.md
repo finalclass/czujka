@@ -300,6 +300,10 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   wielkości liter w nazwie hosta, domyślnego portu i końcowego `/` ścieżki (inna
   ścieżka albo zapytanie to inne źródło). Wiek pomiaru liczy się od czasu
   pomiaru (`updatedAt` usługi albo czasu w pliku cache), nie od chwili odczytu.
+  Odczyt z tym samym czasem pomiaru co zapisana próbka, a innym zużyciem (ponad
+  `rozbieznosc`) albo innym resetem, to sprzeczność (`LIMIT NIEZNANY` w tym
+  przebiegu); odczyt nigdy nie obniża zużycia względem próbki z tego samego albo
+  późniejszego czasu pomiaru.
 - **Kolektor `usage`**: miernik ze `stale`, `error` albo resetem w przeszłości
   daje `LIMIT NIEZNANY`. Tekst błędu z usługi nie trafia do historii ani
   `status` (zamiast niego własny opis znanego kodu błędu). Dane logowania:
@@ -308,10 +312,12 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
 - **Historia** jest osobna dla każdego okna, w katalogu danych demona
   (`limity/<skrót czujki>.json`, 0600, zapis atomowy; przy błędzie zapisu demon
   ponawia go w kolejnych przebiegach). Odcinek kończy się przy nowym terminie
-  resetu albo spadku zużycia. Tożsamość okna to konto i źródła pomiarów: po ich
-  zmianie historia i deduplikacja okna zaczynają się od zera (zimny start). Po
-  restarcie demona historia i deduplikacja zostają. Pomiar starszy niż ostatnia
-  próbka okna jest pomijany (nie poprawia ani zużycia, ani budżetu).
+  resetu albo spadku zużycia. Tożsamość okna to konto i źródła pomiarów,
+  zapisywana tylko jako skrót (adres usługi ani ścieżka katalogu nie trafiają do
+  historii, kursora, kolejki ani `status`): po ich zmianie historia i
+  deduplikacja okna zaczynają się od zera (zimny start). Po restarcie demona
+  historia i deduplikacja zostają. Pomiar starszy niż ostatnia próbka okna jest
+  pomijany (nie poprawia ani zużycia, ani budżetu).
 - **Tożsamość konta.** Demon zapisuje przy oknie skrót konta, z którego pochodzi
   odczyt (same skróty, bez danych konta). Kolektor `cache` bierze go z pól pliku
   dostawcy (odcisk poświadczeń, przestrzeń robocza, e-mail), gdy któreś jest
@@ -320,7 +326,9 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   na inne konto bez zmiany loginu nie jest wykrywane. Gdy znacznik konta okna
   się zmieni – także gdy pojawi się albo zniknie, np. po aktualizacji klienta,
   który zaczął go zapisywać – okno zaczyna od zera (zimny start, jednorazowo), a
-  sygnał z poprzedniego konta jest wycofywany. Historia sprzed znaczników jest
+  sygnał z poprzedniego konta jest wycofywany. Znacznik zmienia tylko wiarygodny
+  odczyt (świeży, poprawny, nieobcięty); odczyt nieświeży, błędny albo obcięty
+  nie zmienia ani znacznika, ani historii. Historia sprzed znaczników jest
   przyjmowana bez zerowania.
 - **Prognoza**: tempo = największe z (średnia bieżącego odcinka, ostatnia doba,
   ostatnie zamknięte odcinki) × `margines`; przyrost liczy się od czasu pomiaru;
@@ -343,7 +351,8 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   `PROBLEM (odpowiada, dane nieświeże)` albo
   `PROBLEM (odpowiada, brak odczytów
   okien)` – także gdy wcześniejszy pomiar
-  jest jeszcze w oknie świeżości.
+  jest jeszcze w oknie świeżości. Pomiar starszy niż `swiezosc` nie jest
+  wiarygodny, także gdy źródło nie oznaczyło go jako nieaktualny.
 - **Typy pracy**: sygnał podaje wyłącznie etykiety z `prace` puli. Pula bez
   `prace` nie daje sygnału. Ta sama etykieta może być w wielu pulach.
 - **Sygnał** (jedno wybudzenie na okno-budżet): zakresy (pule z modelami i
@@ -352,10 +361,12 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   teraz + `waznosc`, reset okna i resety ograniczeń; każde wybudzenie ma własny.
   Wiadomość prosi o ponowne sprawdzenie świeżego odczytu przed pracą.
 - **Przed wysyłką** (także przy każdym ponowieniu) demon jeszcze raz czyta
-  pomiary i ocenia okno. Gdy nadwyżki już nie ma, zmienił się reset, konto albo
-  zakresy (dodany lub utracony zakres, inne modele, hosty lub prace – kolejność
-  w pliku bez znaczenia), albo budżet spadł o co najmniej `zmiana` pp,
-  wybudzenie jest wycofywane (z wpisem w dzienniku); ewentualny nowy sygnał
+  pomiary i ocenia okno oraz każde ograniczenie zgłoszonych zakresów. Gdy
+  nadwyżki już nie ma, zmieniło się źródło, konto albo reset okna lub
+  któregokolwiek ograniczenia, zmieniły się zakresy (dodany lub utracony zakres,
+  inne modele, hosty lub prace – kolejność w pliku bez znaczenia), budżet spadł
+  o co najmniej `zmiana` pp albo zapas ograniczenia spadł o co najmniej `zmiana`
+  pp, wybudzenie jest wycofywane (z wpisem w dzienniku); ewentualny nowy sygnał
   powstaje zwykłą drogą. Termin ważności sprawdza się jeszcze raz tuż przed
   wysyłką, po ponownej ocenie, a świeżość pomiarów liczy się zegarem z chwili po
   odczycie kolektorów. Wybudzenie, którego nie udało się doręczyć przed terminem
@@ -365,11 +376,17 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   istotnej zmianie (nowy termin resetu, budżet większy o co najmniej `zmiana`
   pp, nowe zakresy albo inne prace, modele lub hosty zakresów). Nowy zakres przy
   tym samym budżecie i resecie to nowe wybudzenie, nie duplikat poprzedniego.
+  Gdy wybudzenie o tej samej treści jeszcze czeka w kolejce (np. zakresy A → B →
+  A), nowe zastępuje jego treść i termin ważności. Wybudzenie wycofane albo
+  porzucone przed doręczeniem nie blokuje okna: po upływie `odstep` okno może
+  zostać zgłoszone ponownie, także przy tym samym budżecie, resecie i zakresach.
 - **Limity odczytu**: plik cache i ciało odpowiedzi do 1 MiB, najwyżej 100
   plików dostawców, 50 okien w pliku i 100 mierników w migawce, 20 s na
   zapytanie usługi i 10 s na cały odczyt katalogu cache (limit obejmuje każdy
   pojedynczy odczyt pliku, także zawieszony); historia najwyżej 5000 próbek na
-  odcinek. Kod stanu z pliku cache spoza znanej listy nie trafia do `status`.
+  odcinek. Kod stanu i powód niedostępności z pliku cache spoza znanej listy nie
+  trafiają do `status` – także z wcześniej zapisanego stanu (przy wczytaniu
+  zamieniane są na opis ogólny).
 - Katalogi kolektorów `cache` i pliki `plik_logowania` trafiają do
   `--allow-read` usługi, adres usługi `usage` do `--allow-net`; po zmianie
   trzeba `czujka-botow instaluj`.
