@@ -341,3 +341,60 @@ esac`,
   assert(!log.includes(`t3 `), `zwykłe polecenie T3 wołane: ${log}`);
   assert(!log.includes("thread send bot-alfa"), "nic nie wysłano");
 });
+
+Deno.test("test --cisza-na i sprawdz: granice okien ciszy bez wysyłki", async () => {
+  const root = await Deno.makeTempDir();
+  const bot = `${root}/boty/alfa`;
+  await Deno.mkdir(bot, { recursive: true });
+  await Deno.mkdir(`${root}/dane`);
+  await Deno.writeTextFile(
+    `${bot}/czujki.toml`,
+    `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "pt", godzina = "18:00" }
+do = { dzien = "sb", godzina = "20:00" }
+
+[[czujka]]
+nazwa = "zadania"
+watek = "bot-alfa"
+co = "5m"
+
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "zadania.md"
+`,
+  );
+  const env = {
+    CZUJKA_JEDNOSTKA: `${root}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${root}/config.ts`,
+    CZUJKA_BOTY: `${root}/boty`,
+    CZUJKA_DANE: `${root}/dane`,
+  };
+  const file = `${bot}/czujki.toml`;
+  let run = await captured(() =>
+    withEnv(env, () => main(["test", file, "--cisza-na", "2026-12-11T19:00"]))
+  );
+  assertEquals(run.code, 0);
+  assertStringIncludes(run.out, "okna ciszy: pt 18:00 → sb 20:00 (UTC)");
+  assertStringIncludes(
+    run.out,
+    "2026-12-11 19:00 (UTC): cisza do 2026-12-12 20:00 (UTC)",
+  );
+  assertStringIncludes(
+    run.out,
+    "cisza: 2026-12-18 18:00 (UTC) → 2026-12-19 20:00 (UTC)",
+  );
+  run = await captured(() =>
+    withEnv(env, () => main(["test", file, "--cisza-na", "2026-12-10"]))
+  );
+  assertStringIncludes(run.out, "2026-12-10 00:00 (UTC): poza ciszą");
+  assertStringIncludes(
+    run.out,
+    "cisza: 2026-12-11 18:00 (UTC) → 2026-12-12 20:00 (UTC)",
+  );
+  run = await captured(() =>
+    withEnv(env, () => main(["sprawdz", file, "--bez-t3"]))
+  );
+  assertStringIncludes(run.out, "okna ciszy: pt 18:00 → sb 20:00 (UTC)");
+  assertStringIncludes(run.out, "następna cisza: ");
+});

@@ -2370,3 +2370,108 @@ Deno.test("demon (U-2): wątek w połączonym środowisku tylko osobnym poleceni
     "t3-srodowiska thread send --environment srodowisko-1 bot-alfa - --json",
   );
 });
+
+// ---------------------------------------------------------------- okna ciszy
+
+/** pt 18:00 → sb 20:00 UTC; 2026-12-11 to piątek. */
+const PAUSE = `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "pt", godzina = "18:00" }
+do = { dzien = "sb", godzina = "20:00" }
+`;
+
+async function paused(env: Env, now: string, extra = "") {
+  env.clock.now = iso(now);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    PAUSE + TIMED(`co = "1m"`, extra),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  return d;
+}
+
+Deno.test("demon: okno ciszy – zbiera zdarzenia, nie budzi, po oknie jedno wybudzenie z całością", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  const ws = () => d.state.watches["alfa/maile"];
+  env.clock.now = iso("2026-12-11T18:30:00Z");
+  env.server.add(1, mail({ subject: "Pierwszy" }));
+  await d.tick();
+  const firstRun = ws().lastRun;
+  assertEquals(firstRun, "2026-12-11T18:30:00.000Z", "w oknie przebiegi idą");
+  env.clock.now = iso("2026-12-12T09:00:00Z");
+  env.server.add(2, mail({ subject: "Drugi" }));
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 2);
+  assertEquals(
+    d.pausedUntil(d.current("alfa/maile")!)?.end,
+    iso("2026-12-12T20:00:00Z"),
+  );
+  env.clock.now = iso("2026-12-12T19:59:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "zebrane w oknie ciszy (2)");
+  assertStringIncludes(env.woken[0].text, "Pierwszy");
+  assertStringIncludes(env.woken[0].text, "Drugi");
+  assertEquals(d.state.deliveries, []);
+  // Po oknie zwykły tryb: każde wybudzenie osobno, od razu.
+  env.server.add(3, mail({ subject: "Trzeci" }));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assert(!env.woken[1].text.includes("zebrane w oknie ciszy"));
+});
+
+Deno.test("demon: okno ciszy – wybudzenie sprzed okna czeka do jego końca, nie przepada", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:58:00Z");
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  // Ponowienie wypada już w oknie.
+  env.clock.now = iso("2026-12-11T18:00:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assert(!env.woken[0].text.includes("zebrane w oknie ciszy"));
+});
+
+Deno.test("demon: okno ciszy – własna lista czujki zastępuje okna pliku, pusta je wyłącza", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T19:00:00Z", "okno_ciszy = []");
+  assertEquals(d.current("alfa/maile")!.pauses, undefined);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon: okno ciszy – błąd okien pliku psuje tylko czujki bez własnej listy", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-11T10:00:00Z");
+  const own = `[[czujka.okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "nd", godzina = "01:00" }
+do = { dzien = "nd", godzina = "02:00" }`;
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    PAUSE.replace('"pt"', '"piątek"') + TIMED(`co = "1m"`) +
+      TIMED(`co = "1m"`, own).replace('nazwa = "maile"', 'nazwa = "inne"'),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(d.state.files, {});
+  assert(d.current("alfa/inne"), "czujka z własną listą działa");
+  assertEquals(d.current("alfa/maile"), undefined);
+});

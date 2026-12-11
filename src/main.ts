@@ -4,7 +4,9 @@ import {
   describeQuiet,
   describeSchedule,
   formatLocal,
+  localParts,
   quietState,
+  zonedTime,
 } from "./czas.ts";
 import { Daemon } from "./daemon.ts";
 import { runChain } from "./filters/filter.ts";
@@ -14,6 +16,13 @@ import {
   installedEnvironmentsCommand,
 } from "./install.ts";
 import { clean, formatMessage } from "./message.ts";
+import {
+  describePauses,
+  formatInterval,
+  nextPause,
+  pausedAt,
+  pauseIntervals,
+} from "./okna_ciszy.ts";
 import {
   botsDir,
   configScript,
@@ -35,6 +44,8 @@ Polecenia:
   czujka-botow sprawdz <czujki.toml> [--bez-t3]   sprawdza plik, klucze Floty i wątek
   czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]
                                                   ocenia ostatnie elementy; nikogo nie budzi
+  czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka NAZWA]
+                                                  granice okien ciszy od tej chwili przez 8 dni
   czujka-botow status                             stan demona, czujek i kolejki wybudzeń
   czujka-botow porzuc <id>                        usuwa niedoręczone wybudzenie (przy zatrzymanym demonie)
   czujka-botow demon                              uruchamia demona (zwykle przez systemd)
@@ -57,6 +68,7 @@ function flags(
     const takesValue = [
       "--ostatnie",
       "--czujka",
+      "--cisza-na",
       "--katalog",
       "--bin",
       "--imap",
@@ -99,7 +111,74 @@ function planLines(watch: Watch, now = Date.now()): string[] {
       );
     }
   }
+  lines.push(...pauseLines(watch, now));
   return lines;
+}
+
+/** Okna ciszy czujki: czy cisza trwa, do kiedy i kiedy zaczyna się następna. */
+function pauseLines(watch: Watch, now: number): string[] {
+  if (!watch.pauses?.length) return [];
+  const zone = watch.pauses[0].zone;
+  const lines = [`  okna ciszy: ${describePauses(watch.pauses)}`];
+  const current = pausedAt(watch.pauses, now);
+  if (current) {
+    lines.push(
+      `  TRWA CISZA do ${
+        formatLocal(current.end, zone)
+      }: zbiera zdarzenia, nie budzi; wybudzenia wyjdą po oknie`,
+    );
+  }
+  const next = nextPause(watch.pauses, current ? current.end : now);
+  lines.push(
+    next
+      ? `  następna cisza: ${formatInterval(next, zone)}`
+      : "  następna cisza: brak w ciągu 15 dni",
+  );
+  return lines;
+}
+
+/**
+ * `--cisza-na`: data (`RRRR-MM-DD`, północ w strefie pierwszego okna) albo
+ * chwila (`RRRR-MM-DDTHH:MM`, też w tej strefie, chyba że ma strefę lub `Z`).
+ */
+function pauseDate(text: string, zone: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(text);
+  if (m) {
+    const date = localParts(Date.UTC(+m[1], +m[2] - 1, +m[3], 12), "UTC");
+    if (date.month !== +m[2] || date.day !== +m[3]) {
+      throw new Error(`--cisza-na: nie ma takiej daty: ${text}`);
+    }
+    return zonedTime(date, m[4] ? +m[4] * 60 + +m[5] : 0, zone);
+  }
+  const t = Date.parse(text);
+  if (Number.isNaN(t)) {
+    throw new Error("--cisza-na: data RRRR-MM-DD albo RRRR-MM-DDTHH:MM");
+  }
+  return t;
+}
+
+/** Granice okien ciszy od podanej chwili przez 8 dni; bez wysyłki. */
+function showPauses(watches: Watch[], text: string): number {
+  for (const watch of watches) {
+    console.log(`== ${watch.id}`);
+    if (!watch.pauses?.length) {
+      console.log("  bez okien ciszy");
+      continue;
+    }
+    const zone = watch.pauses[0].zone;
+    const from = pauseDate(text, zone);
+    console.log(`  okna ciszy: ${describePauses(watch.pauses)}`);
+    const current = pausedAt(watch.pauses, from);
+    console.log(
+      `  ${formatLocal(from, zone)}: ${
+        current ? `cisza do ${formatLocal(current.end, zone)}` : "poza ciszą"
+      }`,
+    );
+    const list = pauseIntervals(watch.pauses, from, from + 8 * 86_400_000);
+    for (const x of list) console.log(`  cisza: ${formatInterval(x, zone)}`);
+    if (!list.length) console.log("  brak okien w ciągu 8 dni");
+  }
+  return 0;
 }
 
 /** Czujki z pliku; czujki z błędem w `broken` (pozostałe działają). */
@@ -329,10 +408,12 @@ async function test(args: string[]): Promise<number> {
   if (broken.length) throw new Error(broken.map((b) => b.error).join("\n"));
   const watches = file.watches.filter((w) => pick(w.id));
   if (!watches.length) throw new Error("Brak pasujących czujek.");
+  const pauseAt = opts.get("--cisza-na");
+  if (typeof pauseAt === "string") return showPauses(watches, pauseAt);
   for (const watch of watches) {
     console.log(
       `== ${watch.id} (ostatnie ${count}, bez budzenia i bez zmiany stanu${
-        watch.quiet ? "; okno ciszy pominięte" : ""
+        watch.quiet || watch.pauses ? "; okno ciszy pominięte" : ""
       })`,
     );
     const matches = [];

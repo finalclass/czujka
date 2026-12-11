@@ -8,8 +8,9 @@ import {
   quietState,
 } from "./czas.ts";
 import { runChain } from "./filters/filter.ts";
+import { type Interval, pausedAt } from "./okna_ciszy.ts";
 import { digest } from "./hash.ts";
-import { formatMessage, type Match } from "./message.ts";
+import { formatMessage, type Match, WAKE_CHARS } from "./message.ts";
 import { redact } from "./secrets.ts";
 import type { Delivery, State, StateStore, WatchState } from "./state.ts";
 import type { PollResult } from "./types.ts";
@@ -23,6 +24,8 @@ export const ITEM_LIMIT = 50;
  */
 export const ROUNDS = 10;
 export const TICK_MS = 5_000;
+/** Największe łączne wybudzenie z wybudzeń zebranych w oknie ciszy. */
+export const BATCH_CHARS = 3 * WAKE_CHARS;
 
 export interface DaemonOptions {
   botsDir: string;
@@ -507,6 +510,25 @@ export class Daemon {
     return state;
   }
 
+  /**
+   * Trwające okno ciszy czujki albo `null`. W oknie czujka sprawdza źródło i
+   * zbiera zdarzenia, ale nie budzi. Błąd obliczeń (nie powinien się zdarzyć)
+   * daje ciszę: lepiej spóźnić wybudzenie niż zbudzić w oknie ciszy.
+   */
+  pausedUntil(watch: Watch, now = this.now()): Interval | null {
+    if (!watch.pauses?.length) return null;
+    try {
+      return pausedAt(watch.pauses, now);
+    } catch (error) {
+      this.noteQuiet(
+        watch.id,
+        `nie obliczono okna ciszy (${message(error)}); wybudzenia czekają`,
+        "pause",
+      );
+      return { start: now, end: now + QUIET_RECHECK_MS };
+    }
+  }
+
   /** Wpis w dzienniku o kłopocie z ciszą, raz na rodzaj kłopotu. */
   private noteQuiet(id: string, text: string, kind = "error"): void {
     if (this.quietNotes.get(id) === kind) return;
@@ -861,11 +883,35 @@ export class Daemon {
     await this.persist();
   }
 
+  /**
+   * Wybudzenia zebrane w oknie ciszy wychodzą po nim razem, jednym
+   * wybudzeniem (do {@link BATCH_CHARS} znaków), a nie serią: należne,
+   * trwałe, bez terminu ważności i ponownej oceny, utworzone w oknie ciszy.
+   */
+  private pauseBatch(watch: Watch, first: Delivery): Delivery[] {
+    const plain = (d: Delivery) =>
+      d.watch === first.watch && d.check === undefined &&
+      d.expires === undefined && d.next <= this.now() &&
+      this.durable.has(d.id) && pausedAt(watch.pauses, d.created) !== null;
+    if (!watch.pauses?.length || !plain(first)) return [first];
+    const batch: Delivery[] = [];
+    let size = 0;
+    for (const d of this.state.deliveries) {
+      if (!plain(d)) continue;
+      if (batch.length && size + d.text.length > BATCH_CHARS) break;
+      batch.push(d);
+      size += d.text.length;
+    }
+    return batch.length ? batch : [first];
+  }
+
   private async deliver(): Promise<void> {
     for (const delivery of [...this.state.deliveries]) {
       if (delivery.next > this.now() || !this.durable.has(delivery.id)) {
         continue;
       }
+      // Już wysłane razem z innym wybudzeniem z okna ciszy.
+      if (!this.state.deliveries.includes(delivery)) continue;
       // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
       // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
       // wysyłamy na cel z pamięci).
@@ -874,13 +920,19 @@ export class Daemon {
         await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
         continue;
       }
+      let batch = [delivery];
       try {
         // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
+        // Tak samo w oknie ciszy (zdarzenia są już zebrane, wyjdą po oknie).
         const before = this.current(delivery.watch);
-        if (before && this.quietUntil(before)) continue;
+        if (before && (this.quietUntil(before) || this.pausedUntil(before))) {
+          continue;
+        }
         if (!(await this.fresh(botOf(delivery.watch)))) continue;
         const watch = this.current(delivery.watch);
-        if (!watch || this.quietUntil(watch)) continue;
+        if (!watch || this.quietUntil(watch) || this.pausedUntil(watch)) {
+          continue;
+        }
         // Sygnał zależny od stanu (np. nadwyżka limitów) sprawdzany ponownie
         // tuż przed każdą próbą: nieaktualny jest wycofywany, nie wysyłany.
         if (delivery.check !== undefined) {
@@ -901,23 +953,35 @@ export class Daemon {
           await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
           continue;
         }
+        // Okno ciszy mogło zacząć się w trakcie ponownej oceny.
+        if (this.pausedUntil(watch)) continue;
+        batch = this.pauseBatch(watch, delivery);
+        const text = batch.length === 1 ? delivery.text : [
+          `[czujka] ${watch.id}: wybudzenia zebrane w oknie ciszy (${batch.length}), po kolei:`,
+          ...batch.map((d) => d.text),
+        ].join("\n\n---\n\n");
         await this.options.wake(
           watch.thread,
-          redact(delivery.text),
+          redact(text),
           watch.environment,
         );
+        const sent = new Set(batch.map((d) => d.id));
         this.state.deliveries = this.state.deliveries.filter((d) =>
-          d.id !== delivery.id
+          !sent.has(d.id)
         );
-        this.durable.delete(delivery.id);
-        this.log(`${delivery.watch}: doręczono wybudzenie ${delivery.id}`);
-      } catch (error) {
-        delivery.attempts++;
-        delivery.error = message(error);
-        delivery.next = this.now() + backoff(delivery.attempts, 30_000);
+        for (const id of sent) this.durable.delete(id);
         this.log(
-          `${delivery.watch}: nie doręczono ${delivery.id} (${delivery.attempts}. próba): ${delivery.error}`,
+          `${delivery.watch}: doręczono wybudzenie ${[...sent].join(", ")}`,
         );
+      } catch (error) {
+        for (const d of batch) {
+          d.attempts++;
+          d.error = message(error);
+          d.next = this.now() + backoff(d.attempts, 30_000);
+          this.log(
+            `${d.watch}: nie doręczono ${d.id} (${d.attempts}. próba): ${d.error}`,
+          );
+        }
       }
       await this.persist();
     }

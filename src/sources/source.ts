@@ -1,4 +1,5 @@
 /** Rejestr typów źródeł. Nowy typ = nowa pozycja w SOURCES. */
+import type { PauseWindow } from "../okna_ciszy.ts";
 import { ConfigError, type SecretReader, type Source } from "../types.ts";
 import { FileSource, parseFileConfig } from "./file.ts";
 import { limitsSecretKeys, LimitsSource, parseLimits } from "./limity.ts";
@@ -22,6 +23,8 @@ export interface SourceDeps {
   dataDir?: string;
   /** Identyfikator czujki `<bot>/<nazwa>`. */
   watchId?: string;
+  /** Okna ciszy czujki (źródło `limity` liczy z nimi tempo i czas użyteczny). */
+  pauses?: PauseWindow[];
 }
 
 export interface BuiltSource {
