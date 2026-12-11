@@ -965,6 +965,48 @@ Deno.test("limity prognoza (L1-5, runda 2): starszy odczyt nie poprawia ogranicz
   assertEquals(f.used, lastUsed);
 });
 
+Deno.test("limity prognoza (L1-5, runda 3): inny odczyt z tym samym czasem pomiaru to sprzeczność", () => {
+  const p = config().params;
+  const now = T0 + 3 * HOUR;
+  const short = now + 2 * HOUR;
+  // Ostatnia próbka historii: 95% zmierzone dokładnie teraz.
+  const seg = {
+    reset: short,
+    samples: [20, 10, 0].map((ago): Sample => [now - ago * MIN, 95]),
+  };
+  // Źródło podaje dla tego samego czasu pomiaru 10%.
+  const twin = combine([reading(10, short, now)], now, p);
+  assert(twin.ok);
+  const r = limit(seg, twin, now, p);
+  assert(!r.ok);
+  assertEquals(r.state, "nieznany");
+  assertStringIncludes(r.reason!, "sprzeczne pomiary");
+  // Ten sam czas i inny termin resetu – też sprzeczność.
+  const moved = combine([reading(95, short + HOUR, now)], now, p);
+  assertEquals(limit(seg, moved, now, p).state, "nieznany");
+  // Różnica w granicach `rozbieznosc` to nie sprzeczność, ale zużycie nie
+  // spada poniżej próbki z tego samego czasu.
+  const close = combine([reading(93, short, now)], now, p);
+  assertEquals(limit(seg, close, now, p).used, 95);
+
+  // Budżet: to samo – inny odczyt z czasem ostatniej próbki to LIMIT NIEZNANY.
+  const hist = history(30);
+  const [at, used] = hist.samples[hist.samples.length - 1];
+  const f = forecast(
+    hist,
+    [],
+    combine([reading(used - 20, RESET, at)], at, p),
+    at,
+    p,
+  );
+  assertEquals(f.state, "nieznany");
+  assertStringIncludes(f.reason!, "sprzeczne pomiary");
+  assert(
+    forecast(hist, [], combine([reading(used, RESET, at)], at, p), at, p).ok,
+    "zgodny odczyt z tym samym czasem nie jest sprzecznością",
+  );
+});
+
 Deno.test("limity prognoza (L2-3): próg i budżet z wartości surowej, zaokrąglenie tylko w opisie", () => {
   const p = config().params;
   const now = T0 + 3 * HOUR;

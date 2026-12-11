@@ -204,6 +204,29 @@ function withState(raw: Raw, measured: boolean, p: Params): Forecast {
   return { ...f, state };
 }
 
+/**
+ * Odczyt sprzeczny z historią: próbka bieżącego odcinka z tym samym czasem
+ * pomiaru, ale innym zużyciem (ponad `rozbieznosc`) albo innym terminem
+ * resetu. Dwa różne wyniki jednego pomiaru to sprzeczność, nie nowsze dane.
+ */
+function clash(
+  seg: Segment | undefined,
+  m: Measure,
+  p: Params,
+): string | undefined {
+  const twins = seg?.samples.filter(([at]) => at === m.at) ?? [];
+  if (!twins.length) return undefined;
+  if (
+    m.reset !== null && Math.abs(seg!.reset - m.reset) > RESET_TOLERANCE_MS
+  ) {
+    return "sprzeczne pomiary (inny termin resetu przy tym samym czasie pomiaru)";
+  }
+  const other = twins.find(([, used]) => Math.abs(used - m.used) > p.tolerance);
+  return other
+    ? `sprzeczne pomiary (${other[1]}% i ${m.used}% z tym samym czasem pomiaru)`
+    : undefined;
+}
+
 /** Prognoza okna z rolą `prognoza`. */
 export function forecast(
   seg: Segment | undefined,
@@ -224,6 +247,8 @@ function forecastRaw(
 ): Raw {
   if (!measure.ok) return { ok: false, reason: measure.reason };
   const m = measure.measure;
+  const conflict = clash(seg, m, p);
+  if (conflict) return { ok: false, unknown: true, reason: conflict };
   const base = { used: m.used };
   if (m.reset === null) {
     return { ok: false, unknown: true, reason: "brak terminu resetu", ...base };
@@ -357,16 +382,19 @@ function limitRaw(
 ): Raw {
   if (!measure.ok) return { ok: false, reason: measure.reason };
   const m = measure.measure;
+  const conflict = clash(seg, m, p);
+  if (conflict) return { ok: false, unknown: true, reason: conflict };
   const same = seg && m.reset !== null &&
       Math.abs(seg.reset - m.reset) <= RESET_TOLERANCE_MS
     ? seg.samples
     : [];
   // Starszy odczyt (np. spóźniona odpowiedź źródła) nie poprawia wyniku:
-  // liczy się najnowszy znany pomiar tego odcinka.
-  const newest = same.length ? same[same.length - 1] : undefined;
-  const used = newest && newest[0] > m.at
-    ? Math.max(m.used, newest[1])
-    : m.used;
+  // zużycie nie spada poniżej próbek tego odcinka z tego samego albo
+  // późniejszego czasu pomiaru.
+  const used = Math.max(
+    m.used,
+    ...same.filter(([at]) => at >= m.at).map(([, u]) => u),
+  );
   // Próg porównujemy z wartością surową; zaokrąglenie tylko do prezentacji.
   const available = 100 - p.buffer - used;
   const base = { used, reserve: round1(available), reserveRaw: available };
