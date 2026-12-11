@@ -1102,25 +1102,31 @@ export class Daemon {
     // przyszły termin ponowienia – sygnały innych okien nie czekają za nim, bo
     // wygasłyby w kolejce. Sygnał z należną próbą, którego wersja czeka tylko
     // na trwały zapis, wstrzymuje resztę jak każdy inny wpis.
+    // O wyjątku decyduje wersja, która po próbie czeka w kolejce (mogła
+    // zastąpić tę z początku przebiegu); próba nieudana w tym przebiegu
+    // wstrzymuje resztę do następnego.
     const held = new Set<string>();
     for (const delivery of [...this.state.deliveries]) {
       if (held.has(delivery.watch)) continue;
-      const retryLater = delivery.check !== undefined &&
-        delivery.next > this.now();
+      const tried = delivery.next <= this.now();
       try {
         await this.deliverOne(delivery);
       } catch (error) {
         if (error === STOP) break;
         throw error;
       } finally {
-        if (!retryLater && this.waiting(delivery)) held.add(delivery.watch);
+        const queued = this.waiting(delivery);
+        const retryLater = queued !== undefined &&
+          queued.check !== undefined && queued.next > this.now() &&
+          !(queued === delivery && tried);
+        if (queued && !retryLater) held.add(delivery.watch);
       }
     }
   }
 
-  /** Jakaś wersja tego wpisu nadal czeka w kolejce. */
-  private waiting(delivery: Delivery): boolean {
-    return this.state.deliveries.some((d) =>
+  /** Wersja tego wpisu, która nadal czeka w kolejce. */
+  private waiting(delivery: Delivery): Delivery | undefined {
+    return this.state.deliveries.find((d) =>
       d.watch === delivery.watch && d.id === delivery.id
     );
   }

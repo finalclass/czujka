@@ -14,7 +14,7 @@ import {
 } from "./daemon.ts";
 import { REST_CHARS, WAKE_CHARS, WAKE_LIMIT } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
-import { type State, StateStore } from "./state.ts";
+import { type Delivery, type State, StateStore } from "./state.ts";
 import { fakeConfigScript, FakeImap, mail, script } from "./testing/fakes.ts";
 import { t3Waker, type Waker } from "./wake.ts";
 import type { Deps } from "./config.ts";
@@ -3484,4 +3484,53 @@ Deno.test("demon (C5-1): nowszy odczyt w trakcie zapisu stanu po starszym – sp
   assert(!passed(await slow), "starszy odczyt niczego nie potwierdza");
   assert(passed(await inner.fresh("alfa")));
   assertEquals(d.current(LIMITS_ID)!.thread, "bot-limity-2");
+});
+
+Deno.test("demon (C5-2): sygnał z przyszłym ponowieniem zastąpiony w trakcie przebiegu należną, niezapisaną wersją – wstrzymuje inne okna", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA).replace('waznosc = "15m"', 'waznosc = "2h"'),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  const order = d.state.deliveries.map((x) => x.id);
+  env.wakeFails.value = false;
+  const [a, b] = d.state.deliveries;
+  a.next = env.clock.now + 60 * 60_000;
+  b.next = env.clock.now;
+  const inner = d as unknown as {
+    deliver(): Promise<void>;
+    deliverOne(x: Delivery): Promise<void>;
+    persist(): Promise<boolean>;
+  };
+  await inner.persist();
+  // Gdy przebieg dochodzi do A (przyszłe ponowienie), A zostaje zastąpione
+  // nową wersją: należną, jeszcze niezapisaną.
+  const one = inner.deliverOne.bind(d);
+  inner.deliverOne = (x) => {
+    if (x === a) {
+      const i = d.state.deliveries.indexOf(a);
+      d.state.deliveries[i] = {
+        ...a,
+        version: (a.version ?? 0) + 1,
+        next: env.clock.now,
+      };
+    }
+    return one(x);
+  };
+  await inner.deliver();
+  assertEquals(env.woken, [], "B nie wyprzedza nowej wersji A");
+  await inner.persist();
+  await inner.deliver();
+  assertEquals(
+    env.woken.map((w) => w.text.match(/Dostawa: (\S+)/)![1]),
+    order,
+    env.logs.join("\n"),
+  );
 });
