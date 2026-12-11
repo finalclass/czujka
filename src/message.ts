@@ -37,20 +37,33 @@ const REST_RESERVE = REST_CHARS + 400;
 export const WAKE_NOTES = 10;
 /** Łączny limit uwag czujki w jednym wybudzeniu (znaki). */
 const NOTES_CHARS = 3_000;
-/** Twardy limit całej wiadomości (znaki), niezależnie od instrukcji i uwag. */
+/**
+ * Twardy limit całej wiadomości w jednostkach UTF-16 (`String.length`, jak
+ * liczy odbiorca), niezależnie od instrukcji i uwag. Wszystkie limity tego
+ * modułu mierzą tak samo.
+ */
 export const WAKE_LIMIT = 12_000;
 const CUT_NOTE =
   "\n(wiadomość skrócona do limitu długości; resztę odczytaj w źródle)\n";
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
- * Najwyżej `limit` znaków (klastrów grafemów) z wielokropkiem na końcu, gdy
- * skrócono; nigdy nie przecina znaku spoza BMP ani klastra.
+ * Najwyżej `limit` jednostek UTF-16 (tak liczy długość odbiorca i reszta tego
+ * modułu) razem z wielokropkiem na końcu, gdy skrócono. Tnie tylko na granicy
+ * klastra grafemów, więc nie przecina znaku spoza BMP ani znaku złożonego.
  */
 export function truncate(text: string, limit: number): string {
   if (text.length <= limit) return text;
-  const parts = Array.from(graphemes.segment(text), (s) => s.segment);
-  return parts.length > limit ? parts.slice(0, limit - 1).join("") + "…" : text;
+  if (limit < 1) return "";
+  const room = limit - 1;
+  let size = 0;
+  const kept: string[] = [];
+  for (const { segment } of graphemes.segment(text)) {
+    if (size + segment.length > room) break;
+    kept.push(segment);
+    size += segment.length;
+  }
+  return kept.join("") + "…";
 }
 
 /** Maskuje sekrety, usuwa znaki sterujące i formatujące oraz cudzysłowy «», skraca. */

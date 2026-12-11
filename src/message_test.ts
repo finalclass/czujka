@@ -2,6 +2,7 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   clean,
   formatMessage,
+  truncate,
   WAKE_CHARS,
   WAKE_ITEMS,
   WAKE_LIMIT,
@@ -93,10 +94,16 @@ Deno.test("wiadomość: sekret z odstępem zapisany z tabulatorem, na granicy sk
 Deno.test("clean: skraca po całych znakach i klastrach, bez połówek par zastępczych", () => {
   const emoji = clean("😀".repeat(300), 200);
   assert(emoji.isWellFormed(), "bez samotnej połówki pary zastępczej");
-  assertEquals(emoji, "😀".repeat(199) + "…");
+  // Limit w jednostkach UTF-16 (jak liczy odbiorca), razem z wielokropkiem.
+  assertEquals(emoji, "😀".repeat(99) + "…");
   const accent = "e\u0301"; // litera ze znakiem łączącym: jeden klaster
-  assertEquals(clean("a" + accent.repeat(10), 5), "a" + accent.repeat(3) + "…");
-  assertEquals(clean("😀".repeat(5), 5), "😀".repeat(5));
+  assertEquals(clean("a" + accent.repeat(10), 5), "a" + accent + "…");
+  assertEquals(clean("😀".repeat(5), 5), "😀".repeat(2) + "…");
+  assertEquals(clean("😀".repeat(5), 10), "😀".repeat(5));
+  const family = "👨‍👩‍👧‍👦"; // 11 jednostek, jeden klaster
+  assertEquals(truncate(family.repeat(3), 30), family.repeat(2) + "…");
+  assertEquals(truncate(family, 5), "…");
+  assertEquals(truncate("😀".repeat(5), 0), "");
 });
 
 function many(count: number, size = 20) {

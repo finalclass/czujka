@@ -5,7 +5,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { backoff, Daemon, deliveryId, ITEM_LIMIT, ROUNDS } from "./daemon.ts";
-import { REST_CHARS, WAKE_CHARS } from "./message.ts";
+import { REST_CHARS, WAKE_CHARS, WAKE_LIMIT } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
 import { type State, StateStore } from "./state.ts";
 import { fakeConfigScript, FakeImap, mail } from "./testing/fakes.ts";
@@ -387,6 +387,56 @@ Deno.test("demon: lawina ponad porcję – jedno wybudzenie z limitem długości
   assertStringIncludes(text, "Pozostałe pasujące elementy bez szczegółów");
   assertStringIncludes(text, `UID ${ITEM_LIMIT + 3}`);
   assert(!text.includes("kolejne nowe elementy"));
+});
+
+Deno.test("demon: wybudzenie pełne emoji i znaków złożonych mieści się w limicie jednostek UTF-16 (R1-7)", async () => {
+  const env = await setup();
+  // Litera z dziesięcioma znakami łączącymi: 11 jednostek UTF-16, jeden grafem.
+  const heavy = "a" +
+    "\u0300\u0301\u0302\u0303\u0304\u0305\u0306\u0307\u0308\u0309";
+  const long = heavy.repeat(240) + "😀🇵🇱";
+  // Instrukcja na granicy limitu pliku (2000 jednostek).
+  const instruction = (heavy + "😀").repeat(150);
+  assert(instruction.length <= 2_000);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa").replace(
+      'wiadomosc = "Sprawdź nowe maile."',
+      `wiadomosc = "${instruction}"`,
+    ),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  for (let uid = 1; uid <= 30; uid++) {
+    env.server.add(
+      uid,
+      [
+        `From: ${long} <a${uid}@example.com>`,
+        `To: ${long} <b@example.org>`,
+        `Subject: ${uid} ${long}`,
+        `Date: ${long}`,
+        `Message-ID: <${uid}${long}@example.com>`,
+        "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Treść.",
+        "",
+      ].join("\r\n"),
+    );
+  }
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  const text = env.woken[0].text;
+  assert(text.length <= WAKE_LIMIT, `${text.length} > ${WAKE_LIMIT}`);
+  assert(text.isWellFormed(), "bez połówek par zastępczych");
+  // Każde pole skrócone do 200 jednostek, cięte na granicy grafemu.
+  for (const line of text.split("\n").filter((l) => l.includes("«"))) {
+    const value = line.slice(line.indexOf("«") + 1, line.lastIndexOf("»"));
+    assert(value.length <= 200, `pole ${value.length}`);
+    assert(!/^\p{M}/u.test(value), "pole nie zaczyna się od znaku łączącego");
+  }
+  assertStringIncludes(text, "Nowe elementy: 30.");
 });
 
 Deno.test("demon: ponad ROUNDS porcji – reszta w następnym wybudzeniu, nic nie ginie", async () => {
