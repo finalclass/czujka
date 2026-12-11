@@ -40,6 +40,21 @@ export interface WindowHistory {
   accounts?: Record<string, string | null>;
   /** Licznik zimnych startów po zmianie konta (do kursora i ponownej oceny). */
   epoch?: number;
+  /**
+   * Ostatni przyjęty odczyt każdego pomiaru (`<kolektor>:<dostawca>/<okno>`):
+   * z nim porównuje się kolejne odczyty tego samego kolektora, zanim zostaną
+   * połączone z innymi. Brak pola – stan sprzed tej zmiany.
+   */
+  seen?: Record<string, SeenReading>;
+}
+
+/** Ostatni przyjęty odczyt jednego pomiaru. */
+export interface SeenReading {
+  at: number;
+  used: number;
+  reset: number | null;
+  /** Znacznik konta (`null` – źródło go nie podało). */
+  account: string | null;
 }
 
 export interface CollectorHealth {
@@ -92,6 +107,12 @@ function validSamples(v: unknown): v is Sample[] {
     );
 }
 
+function validSeen(v: unknown): boolean {
+  return isObject(v) && finite(v.at) && finite(v.used) &&
+    (v.reset === null || finite(v.reset)) &&
+    (v.account === null || typeof v.account === "string");
+}
+
 function validClosed(v: unknown): boolean {
   return isObject(v) && finite(v.reset) && finite(v.start) &&
     finite(v.end) && finite(v.from) && finite(v.to) &&
@@ -112,6 +133,8 @@ export function validateHistory(value: unknown): History {
       !w.closed.every(validClosed) ||
       (w.identity !== undefined && typeof w.identity !== "string") ||
       (w.epoch !== undefined && !finite(w.epoch)) ||
+      (w.seen !== undefined && (!isObject(w.seen) ||
+        !Object.values(w.seen).every(validSeen))) ||
       (w.accounts !== undefined && (!isObject(w.accounts) ||
         !Object.values(w.accounts).every((x) =>
           x === null || typeof x === "string"

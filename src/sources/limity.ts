@@ -33,13 +33,14 @@ import {
   type History,
   HistoryFile,
   RESET_TOLERANCE_MS,
+  type SeenReading,
   type WindowHistory,
 } from "../limity/historia.ts";
 import {
-  combine,
   type Forecast,
   forecast,
   limit,
+  measureWindow,
   trusted,
   type WindowState,
 } from "../limity/prognoza.ts";
@@ -196,9 +197,9 @@ export function assessWindows(
     const list = w.measures.flatMap((m) =>
       readings.get(`${m.collector}:${m.key}`) ?? []
     );
-    const measure = combine(list, now, p);
     const wh = history.windows[w.name];
     const own = wh?.identity === w.identity ? wh : undefined;
+    const measure = measureWindow(list, own?.seen, now, p);
     const result = w.role === "budzet"
       ? forecast(own?.current, own?.closed ?? [], measure, now, p)
       : limit(own?.current, measure, now, p);
@@ -423,6 +424,36 @@ function sameAccount(
   };
 }
 
+/**
+ * Zapamiętuje najnowszy wiarygodny odczyt każdego pomiaru (przy tym samym
+ * czasie – wyższe zużycie). Odczyt innego konta zastępuje poprzedni.
+ */
+function remember(
+  seen: Record<string, SeenReading> | undefined,
+  list: Reading[],
+  now: number,
+  p: Params,
+): Record<string, SeenReading> {
+  const out = { ...seen };
+  for (const r of list) {
+    if (!trusted(r, now, p)) continue;
+    const account = r.account ?? null;
+    const prev = out[r.ref];
+    if (
+      prev && prev.account === account &&
+      (r.measuredAt < prev.at ||
+        (r.measuredAt === prev.at && r.usedPercent <= prev.used))
+    ) continue;
+    out[r.ref] = {
+      at: r.measuredAt,
+      used: r.usedPercent,
+      reset: r.resetsAt,
+      account,
+    };
+  }
+  return out;
+}
+
 interface Assessment {
   windows: Map<string, WindowAssessment>;
   pools: PoolAssessment[];
@@ -555,11 +586,14 @@ export class LimitsSource implements Source {
       const list = w.measures.flatMap((x) =>
         readings.get(`${x.collector}:${x.key}`) ?? []
       );
+      // Odczyt odrzucony na dowolnym etapie (kolektor sam ze sobą, potem
+      // zgodność kolektorów) niczego w stanie okna nie zmienia: znacznik
+      // konta, zerowanie historii i próbka dopiero po pełnej walidacji.
+      const m = measureWindow(list, wh.seen, now, p);
+      if (!m.ok) continue;
       wh = history.windows[w.name] = sameAccount(wh, list, now, p);
-      const m = combine(list, now, p);
-      if (!m.ok || m.measure.reset === null || m.measure.reset <= now) {
-        continue;
-      }
+      wh.seen = remember(wh.seen, list, now, p);
+      if (m.measure.reset === null || m.measure.reset <= now) continue;
       addSample(wh, m.measure.at, m.measure.used, m.measure.reset);
     }
     return { readings, now };
