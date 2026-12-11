@@ -1003,10 +1003,17 @@ export class Daemon {
           watch.environment,
         );
         // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
-        // wysyłki zastąpiła tę o tym samym ID, też jest już doręczona.
-        const sent = this.state.deliveries.filter((d) => d.id === delivery.id);
+        // wysyłki zastąpiła tę o tym samym ID, też jest już doręczona – ale
+        // tylko u tego samego adresata (wątek i środowisko z bieżącej
+        // konfiguracji); dla nowego adresata czeka na własną wysyłkę.
+        const latest = this.current(delivery.watch);
+        const same = latest !== undefined && latest.thread === watch.thread &&
+          (latest.environment ?? null) === (watch.environment ?? null);
+        const sent = this.state.deliveries.filter((d) =>
+          d === delivery || (same && d.id === delivery.id)
+        );
         this.state.deliveries = this.state.deliveries.filter((d) =>
-          d.id !== delivery.id
+          !sent.includes(d)
         );
         this.durable.delete(versionKey(delivery));
         for (const d of sent) this.durable.delete(versionKey(d));
@@ -1014,6 +1021,12 @@ export class Daemon {
         if (sent.some((d) => d !== delivery)) {
           this.log(
             `${delivery.watch}: nowsza wersja wybudzenia ${delivery.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
+          );
+        } else if (
+          this.state.deliveries.some((d) => d.id === delivery.id)
+        ) {
+          this.log(
+            `${delivery.watch}: nowsza wersja wybudzenia ${delivery.id} czeka na wysyłkę do zmienionego adresata`,
           );
         }
       } catch (error) {

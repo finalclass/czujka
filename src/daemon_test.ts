@@ -2602,6 +2602,52 @@ Deno.test("demon (L4-2): stara wersja wygasa w trakcie przebiegu tworzącego now
   assertEquals(wakesOf(env, old.id), 1, env.logs.join("\n"));
 });
 
+Deno.test("demon (L5-3): wysyłka do starego wątku nie zabiera nowszej wersji dla nowego wątku", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const { d, old, config } = await pendingA(env, cache, "2h");
+  const to = (thread: string) =>
+    config().replace('watek = "bot-limity"', `watek = "${thread}"`);
+  // Stara wersja A wysyłana do starego wątku, wysyłka wstrzymana w połowie.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, to("bot-limity"));
+  old.next = env.clock.now;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  env.wake = async (thread, text, environment) => {
+    env.wake = undefined;
+    entered();
+    await gate;
+    env.woken.push({ thread, text, ...(environment ? { environment } : {}) });
+  };
+  const first = d.tick();
+  await reached;
+  assert(d.state.deliveries.includes(old), "wysyłana stara wersja");
+  // W tym czasie zmienia się wątek docelowy, a przebieg zgłasza A ponownie
+  // (to samo ID, nowa wersja – dla nowego wątku).
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, to("bot-nowy"));
+  later(env, 10 * 60_000);
+  await limitsWrite(env, cache, 11.6);
+  const second = d.tick();
+  await until(
+    () => d.state.deliveries.some((x) => x.id === old.id && x !== old),
+    "nowa wersja w kolejce",
+  );
+  release();
+  await Promise.all([first, second]);
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.62);
+  const sent = env.woken.filter((w) => w.text.includes(`Dostawa: ${old.id}`));
+  assertEquals(
+    sent.map((w) => w.thread),
+    ["bot-limity", "bot-nowy"],
+    env.logs.join("\n"),
+  );
+  assertEquals(d.state.deliveries, []);
+});
+
 Deno.test("demon (L4-3): nowa wersja nie dziedziczy gotowości starej – przy błędzie zapisu nie wychodzi, po restarcie raz", async () => {
   const env = await setup();
   const cache = `${env.dir}/cache`;
