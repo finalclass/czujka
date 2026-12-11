@@ -330,8 +330,9 @@ export class Daemon {
         if (entry.name.startsWith(".") || entry.isFile) continue;
         const result = await this.loadBot(entry.name);
         if (result === null) continue;
+        // Nieaktualny odczyt: obowiązuje wynik nowszego, czujki zostają.
         seen.add(entry.name);
-        changed = result || changed;
+        changed = result === true || changed;
       }
       this.listed = true;
       if (this.state.dirError) {
@@ -381,13 +382,16 @@ export class Daemon {
 
   /**
    * Czyta plik czujki.toml jednego bota (zmiana wykrywana po skrócie treści, bo
-   * mtime i rozmiar mogą się nie zmienić). Zwraca, czy coś się zmieniło, albo
-   * `null`, gdy pliku nie ma.
+   * mtime i rozmiar mogą się nie zmienić). Zwraca, czy coś się zmieniło,
+   * `null`, gdy pliku nie ma, albo `"stale"`, gdy w trakcie odczytu przyjęto
+   * wynik nowszego (wtedy ten odczyt niczego nie zmienia ani nie potwierdza).
    */
-  private async loadBot(bot: string): Promise<boolean | null> {
+  private async loadBot(bot: string): Promise<boolean | null | "stale"> {
     const path = `${this.options.botsDir}/${bot}/czujki.toml`;
     // Odczyty jednego pliku mogą się nakładać (przeładowanie i sprawdzenie
     // przed wysyłką): wynik starszego nie zastępuje już przyjętego nowszego.
+    // Każdy przyjęty wynik – treść, błąd składni, błąd odczytu, brak pliku –
+    // unieważnia starsze odczyty.
     const seq = ++this.readSeq;
     const stale = () => (this.readApplied.get(bot) ?? 0) > seq;
     let stamp: string;
@@ -396,12 +400,12 @@ export class Daemon {
       text = await Deno.readTextFile(path);
       stamp = await digest(text);
     } catch (error) {
-      if (stale()) return false;
-      if (error instanceof Deno.errors.NotFound) return null;
+      if (stale()) return "stale";
       this.readApplied.set(bot, seq);
+      if (error instanceof Deno.errors.NotFound) return null;
       return this.fileError(bot, path, error);
     }
-    if (stale()) return false;
+    if (stale()) return "stale";
     this.readApplied.set(bot, seq);
     if (this.files.get(bot)?.stamp === stamp) return false;
     try {
@@ -436,7 +440,7 @@ export class Daemon {
    * aktualna (po zmianie – wczytana na nowo).
    */
   private async fresh(bot: string): Promise<boolean> {
-    let result: boolean | null;
+    let result: boolean | null | "stale";
     try {
       result = await this.loadBot(bot);
     } catch (error) {
@@ -445,7 +449,10 @@ export class Daemon {
       );
       return false;
     }
-    if (result) await this.persist();
+    if (result === true) await this.persist();
+    // Odczyt wyprzedzony przez nowszy niczego nie potwierdza (nowszy mógł
+    // zastać brak pliku albo inną treść): wysyłka czeka na następny odczyt.
+    if (result === "stale") return false;
     return result !== null && !this.files.get(bot)?.error;
   }
 

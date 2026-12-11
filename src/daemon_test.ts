@@ -3352,3 +3352,55 @@ Deno.test("demon (C3-1): odrzucony wynik oceny pierwszego wpisu wstrzymuje dalsz
     env.logs.join("\n"),
   );
 });
+
+Deno.test("demon (C1-1, C2-1, runda 4): brak pliku w nowszym odczycie unieważnia starszy – sprawdzenie przed wysyłką nie przechodzi", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache);
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await d.tick();
+  const inner = d as unknown as { fresh(bot: string): Promise<boolean> };
+  // Sprawdzenie przed wysyłką odczytuje starą treść, ale kończy później.
+  const read = Deno.readTextFile;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  // deno-lint-ignore no-explicit-any
+  (Deno as any).readTextFile = async (...args: Parameters<typeof read>) => {
+    if (String(args[0]) !== path) return read(...args);
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+    const text = await read(...args);
+    entered();
+    await gate;
+    return text;
+  };
+  let ok: boolean;
+  try {
+    const slow = inner.fresh("alfa");
+    await reached;
+    // Równoległy odczyt zastaje chwilowy brak pliku, potem pojawia się nowy
+    // (inny wątek, trwające okno ciszy).
+    await Deno.remove(path);
+    assertEquals(await inner.fresh("alfa"), false);
+    await Deno.writeTextFile(
+      path,
+      THURSDAY_PAUSE("00:00", "23:00") +
+        base.replace('watek = "bot-limity"', 'watek = "bot-limity-2"'),
+    );
+    release();
+    ok = await slow;
+  } finally {
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+  }
+  assertEquals(ok, false, "starszy odczyt niczego nie potwierdza");
+  // Nowszy poprawny odczyt: nowa konfiguracja.
+  assertEquals(await inner.fresh("alfa"), true);
+  assertEquals(d.current(LIMITS_ID)!.thread, "bot-limity-2");
+  assert(d.pausedUntil(d.current(LIMITS_ID)!));
+});
