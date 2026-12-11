@@ -3045,6 +3045,53 @@ Deno.test("demon (C2-1): okno ciszy zapisane w trakcie ponownej oceny, bez prze�
   assert(env.logs.some((l) => l.includes("w trakcie ponownej oceny")));
 });
 
+Deno.test("demon (C1-1, C2-1, runda 3): starszy odczyt pliku bota nie zastępuje nowszego", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const file = (from: string) =>
+    THURSDAY_PAUSE(from, "23:00") +
+    LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  await Deno.writeTextFile(path, file("20:00"));
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(d.pausedUntil(d.current(LIMITS_ID)!), null);
+  // Przeładowanie A odczytuje stary plik, ale kończy dopiero później.
+  const read = Deno.readTextFile;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  // deno-lint-ignore no-explicit-any
+  (Deno as any).readTextFile = async (...args: Parameters<typeof read>) => {
+    if (String(args[0]) !== path) return read(...args);
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+    const text = await read(...args);
+    entered();
+    await gate;
+    return text;
+  };
+  try {
+    const slow = d.reload();
+    await reached;
+    // Plik zmienia się, a nowszy odczyt (B) wczytuje nową konfigurację.
+    await Deno.writeTextFile(path, file("00:00"));
+    await d.reload();
+    assert(d.pausedUntil(d.current(LIMITS_ID)!), "nowa konfiguracja: cisza");
+    release();
+    await slow;
+  } finally {
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+  }
+  assert(
+    d.pausedUntil(d.current(LIMITS_ID)!),
+    "starszy odczyt nie przywraca starej konfiguracji",
+  );
+});
+
 Deno.test("demon (C2-1): historia i wątek zmienione w trakcie ponownej oceny – ocena według nowej konfiguracji, bez wysyłki", async () => {
   const env = await setup();
   const cache = `${env.dir}/cache`;

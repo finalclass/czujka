@@ -171,6 +171,10 @@ function botOf(watchId: string): string {
 export class Daemon {
   state!: State;
   private readonly files = new Map<string, BotFile>();
+  /** Numer ostatnio rozpoczętego odczytu pliku bota (wszystkich botów). */
+  private readSeq = 0;
+  /** Numer odczytu, którego wynik przyjęto dla pliku bota. */
+  private readonly readApplied = new Map<string, number>();
   /** Ostatni odczyt katalogu botów się udał: wolno kasować stan zniknięć. */
   private listed = false;
   private readonly running = new Map<string, Promise<void>>();
@@ -379,15 +383,23 @@ export class Daemon {
    */
   private async loadBot(bot: string): Promise<boolean | null> {
     const path = `${this.options.botsDir}/${bot}/czujki.toml`;
+    // Odczyty jednego pliku mogą się nakładać (przeładowanie i sprawdzenie
+    // przed wysyłką): wynik starszego nie zastępuje już przyjętego nowszego.
+    const seq = ++this.readSeq;
+    const stale = () => (this.readApplied.get(bot) ?? 0) > seq;
     let stamp: string;
     let text: string;
     try {
       text = await Deno.readTextFile(path);
       stamp = await digest(text);
     } catch (error) {
+      if (stale()) return false;
       if (error instanceof Deno.errors.NotFound) return null;
+      this.readApplied.set(bot, seq);
       return this.fileError(bot, path, error);
     }
+    if (stale()) return false;
+    this.readApplied.set(bot, seq);
     if (this.files.get(bot)?.stamp === stamp) return false;
     try {
       const { watches, broken } = parseBot(
