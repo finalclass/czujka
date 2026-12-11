@@ -403,6 +403,9 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   A), nowe zastępuje jego treść i termin ważności. Wybudzenie wycofane albo
   porzucone przed doręczeniem nie blokuje okna: po upływie `odstep` okno może
   zostać zgłoszone ponownie, także przy tym samym budżecie, resecie i zakresach.
+  Powrót do treści już doręczonej (np. zakresy A → A+B → A przy tym samym
+  budżecie i resecie) daje nowe ID z numerem kolejnym (`<id>-1`), a nie powtórkę
+  doręczonego; demon pamięta 100 ostatnich doręczonych treści na czujkę.
 - **Limity odczytu**: plik cache i ciało odpowiedzi do 1 MiB, najwyżej 100
   plików dostawców, 50 okien w pliku i 100 mierników w migawce, 20 s na
   zapytanie usługi i 10 s na cały odczyt katalogu cache (limit obejmuje każdy
@@ -508,8 +511,17 @@ kwadrans i odnotowuje to w dzienniku.
   `(a+)+`) na długiej linii może zablokować cały demon. Wzorce mają być proste.
 - Godziny ciszy nie przechodzą przez północ (`22:00-06:00` trzeba zapisać jako
   aktywność `06:00-22:00`).
-- Doręczenie jest „co najmniej raz”: awaria między wysłaniem a zapisem stanu
-  może dać powtórne wybudzenie.
+- Doręczenie jest „co najmniej raz” we wszystkich źródłach: awaria między
+  przyjęciem wybudzenia przez T3 a zapisem stanu może dać powtórne wybudzenie z
+  tym samym ID, a odbiorca nie ma deduplikacji (bot powinien rozpoznać powtórkę
+  po ID).
+- Limity: zaległe wycofania to najwyżej 100 pozycji na czujkę; przy większej
+  liczbie najstarsze przepadają i takie okno zgłosi się ponownie dopiero przy
+  istotnej zmianie albo po resecie. Numer wersji sygnału pochodzi z zegara:
+  zmiana konta okna połączona z cofnięciem zegara może dać numer równy
+  wcześniejszemu, więc zaległe wycofanie starej wersji mogłoby oznaczyć nowe
+  zgłoszenie jako wycofane (skutek: najwyżej jedno dodatkowe wybudzenie z tą
+  samą treścią po upływie `odstep`).
 - Model zaufania: demon ufa plikom `czujki.toml`. Bot może w nim wskazać dowolny
   wątek i dowolne konto z `config.toml` Floty, a demon tego nie sprawdza. Zasada
   dla botów (opisana w skillu `czujka`): wskazywać tylko własny wątek i konta,

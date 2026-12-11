@@ -88,6 +88,9 @@ export function deliveryId(
 /** Najwyżej tyle zaległych wycofań na czujkę (starsze i tak nic już nie znaczą). */
 const MAX_WITHDRAWALS = 100;
 
+/** Najwyżej tyle zapamiętanych doręczonych sygnałów na czujkę. */
+const MAX_DELIVERED = 100;
+
 /**
  * Klucz konkretnej wersji wpisu kolejki: gotowość do wysyłki i operacje w
  * toku dotyczą wersji, nie samego ID.
@@ -215,9 +218,34 @@ export class Daemon {
    * przybyć w trakcie przebiegu).
    */
   private withPending(id: string, ws: WatchState): WatchState {
-    const { withdrawals: _, ...rest } = ws;
+    const { withdrawals: _, delivered: __, ...rest } = ws;
     const list = this.state.watches[id]?.withdrawals;
-    return list?.length ? { ...rest, withdrawals: list } : rest;
+    const delivered = this.state.watches[id]?.delivered;
+    return {
+      ...rest,
+      ...(list?.length ? { withdrawals: list } : {}),
+      ...(delivered?.length ? { delivered } : {}),
+    };
+  }
+
+  /** Ile razy doręczono sygnał o tym ID z treści. */
+  private deliveredCount(watchId: string, base: string): number {
+    return this.state.watches[watchId]?.delivered?.find((e) => e[0] === base)
+      ?.[1] ?? 0;
+  }
+
+  /** Zapamiętuje doręczenie sygnału (zapis razem z usunięciem z kolejki). */
+  private markDelivered(watchId: string, base: string): void {
+    const ws = this.state.watches[watchId];
+    if (!ws) return;
+    const count = this.deliveredCount(watchId, base);
+    this.state.watches[watchId] = {
+      ...ws,
+      delivered: [
+        ...(ws.delivered ?? []).filter((e) => e[0] !== base),
+        [base, count + 1] as [string, number],
+      ].slice(-MAX_DELIVERED),
+    };
   }
 
   /** Nakłada zaległe wycofania na kursor (źródło dopasowuje wersję). */
@@ -850,9 +878,15 @@ export class Daemon {
       ids.push(await deliveryId(watch.id, part));
     }
     groups.forEach((group, n) => {
-      const id = ids[n];
       const expires = separate ? group[0].item.expires : result.expires;
       const check = separate ? group[0].item.check : undefined;
+      // Sygnał zależny od stanu o treści już doręczonej: ID z numerem
+      // kolejnym (czekający wpis o tym ID nadal zostaje zastąpiony).
+      const base = ids[n];
+      const count = check !== undefined
+        ? this.deliveredCount(watch.id, base)
+        : 0;
+      const id = count ? `${base}-${count}` : base;
       const version = (separate ? group[0].item.version : undefined) ??
         this.nextVersion();
       const text = redact(formatMessage({
@@ -875,6 +909,7 @@ export class Daemon {
         ...(expires !== undefined ? { expires } : {}),
         ...(check !== undefined ? { check } : {}),
         version,
+        ...(id !== base ? { base } : {}),
       };
       const index = this.state.deliveries.findIndex((d) => d.id === id);
       if (index < 0) this.state.deliveries.push(entry);
@@ -907,6 +942,8 @@ export class Daemon {
       this.state.watches[watch.id]?.withdrawals,
     );
     // Kursor i kolejka w jednym zapisie; wysyłka dopiero po nim.
+    const delivered = this.state.watches[watch.id]?.delivered;
+    if (delivered?.length) next.delivered = delivered;
     this.state.watches[watch.id] = next;
     await this.persist();
     this.kick();
@@ -1017,6 +1054,9 @@ export class Daemon {
         );
         this.durable.delete(versionKey(delivery));
         for (const d of sent) this.durable.delete(versionKey(d));
+        if (delivery.check !== undefined) {
+          this.markDelivered(delivery.watch, delivery.base ?? delivery.id);
+        }
         this.log(`${delivery.watch}: doręczono wybudzenie ${delivery.id}`);
         if (sent.some((d) => d !== delivery)) {
           this.log(

@@ -2648,6 +2648,41 @@ Deno.test("demon (L5-3): wysyłka do starego wątku nie zabiera nowszej wersji d
   assertEquals(d.state.deliveries, []);
 });
 
+Deno.test("demon (L5-2): powrót do doręczonej wcześniej treści (A → A+G → A) dostaje nowe ID", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const config = (extra = "") =>
+    LIMITS(cache, extra).replace('odstep = "30m"', 'odstep = "10m"');
+  const idOf = (text: string) => /Dostawa: (\S+)/.exec(text)![1];
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  const d = await env.daemon();
+  // Zużycie rośnie w tempie rozgrzewki: budżet (w dół) się nie zmienia.
+  await limitsWarmUp(env, d, cache);
+  await limitsTick(env, d, cache, 11.2);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config(GAMMA));
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.4);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, config());
+  later(env, 10 * 60_000);
+  await limitsTick(env, d, cache, 11.6);
+  assertEquals(env.woken.length, 3, env.logs.join("\n"));
+  const ids = env.woken.map((w) => idOf(w.text));
+  assertStringIncludes(env.woken[1].text, "zakres gamma");
+  assert(!env.woken[2].text.includes("zakres gamma"));
+  // Treść jak w pierwszym wybudzeniu (ID z treści to samo), ale odbiorca
+  // dostaje nowe ID, a nie powtórkę doręczonego.
+  assertEquals(new Set(ids).size, 3, ids.join(" "));
+  assertEquals(ids[2], `${ids[0]}-1`);
+  assertEquals(d.state.deliveries, []);
+  // Zapamiętane doręczenia przetrwają restart.
+  const d2 = await env.daemon();
+  assertEquals(
+    d2.state.watches[LIMITS_ID].delivered?.find((e) => e[0] === ids[0]),
+    [ids[0], 2],
+  );
+});
+
 Deno.test("demon (L4-3): nowa wersja nie dziedziczy gotowości starej – przy błędzie zapisu nie wychodzi, po restarcie raz", async () => {
   const env = await setup();
   const cache = `${env.dir}/cache`;
