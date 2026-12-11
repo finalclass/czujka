@@ -6,7 +6,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { ConfigError } from "../types.ts";
-import { FILE_BYTES, FILE_LINES, FileSource, parseFileConfig } from "./file.ts";
+import { FILE_LINES, FileSource, parseFileConfig } from "./file.ts";
 
 async function bot() {
   const root = await Deno.makeTempDir();
@@ -128,16 +128,76 @@ Deno.test("plik: nie wychodzi poza katalog bota przez dowiązania", async () => 
   );
 });
 
-Deno.test("plik: lawina linii i duży plik – uwagi, nic nie przepada bez śladu", async () => {
+Deno.test("plik: lawina linii – wszystkie w porcjach, odcisk dopiero po ostatniej (R1-2)", async () => {
   const { dir, source } = await bot();
-  const many = Array.from({ length: FILE_LINES + 20 }, (_, i) => `- [ ] z${i}`);
+  const total = FILE_LINES + 100;
+  const many = Array.from({ length: total }, (_, i) => `- [ ] z${i + 1}`);
   await Deno.writeTextFile(`${dir}/zadania.md`, many.join("\n"));
+  const s = source();
+  const seen: string[] = [];
+  let cursor: unknown = null;
+  let r;
+  let pages = 0;
+  do {
+    r = await s.poll(cursor, 50);
+    seen.push(...r.items.map((i) => i.text));
+    cursor = r.cursor;
+    pages++;
+    if (r.more) {
+      // Odcisk jeszcze niezatwierdzony: przerwanie zaczęłoby od nowa, nic nie ginie.
+      assertEquals((await s.poll(null, 50)).items.length, 50);
+    }
+  } while (r.more && pages < 100);
+  assertEquals(pages, Math.ceil(total / 50));
+  assertEquals(seen, many);
+  assertEquals((await s.poll(cursor, 50)).items, [], "zbiór zatwierdzony");
+  // Zmiana pliku w trakcie porcji: nowy zbiór od początku.
+  r = await s.poll(null, 50);
+  await Deno.writeTextFile(`${dir}/zadania.md`, "- [ ] jedno\n");
+  const after = await s.poll(r.cursor, 50);
+  assertEquals(after.items.map((i) => i.text), ["- [ ] jedno"]);
+  assertEquals(after.more, false);
+});
+
+Deno.test("plik: pozycja za pierwszym megabajtem jest widoczna (R1-2)", async () => {
+  const { dir, source } = await bot();
+  const filler = ("x".repeat(99) + "\n").repeat(15_000); // 1,5 MB
+  await Deno.writeTextFile(
+    `${dir}/zadania.md`,
+    "- [ ] na początku\n" + filler + "- [ ] za megabajtem",
+  );
   const r = await source().poll(null, 50);
-  assertEquals(r.items.length, FILE_LINES);
-  assertStringIncludes(r.notes.join("\n"), `jest ${FILE_LINES + 20}`);
-  const big = "- [ ] duże\n" + "x".repeat(FILE_BYTES) + "\n- [ ] za granicą\n";
-  await Deno.writeTextFile(`${dir}/zadania.md`, big);
-  const r2 = await source().poll(null, 50);
-  assertEquals(r2.items.length, 1);
-  assertStringIncludes(r2.notes.join("\n"), "tylko początek");
+  assertEquals(r.items.map((i) => i.text), [
+    "- [ ] na początku",
+    "- [ ] za megabajtem",
+  ]);
+  assertEquals(r.items[1].ref, "linia 15002 (nowa)");
+  assertEquals(r.notes, []);
+});
+
+Deno.test("plik: przekroczenie twardych limitów budzi uwagą raz na stan (R1-2)", async () => {
+  const { dir } = await bot();
+  const s = new FileSource(
+    parseFileConfig({ typ: "plik", sciezka: "zadania.md" }),
+    dir,
+    { bytes: 200, matches: 3 },
+  );
+  await Deno.writeTextFile(`${dir}/zadania.md`, "x".repeat(300) + "\n");
+  let r = await s.poll(null, 50);
+  assertEquals(r.items, []);
+  assertStringIncludes(r.notes.join("\n"), "ponad 200 bajtów");
+  r = await s.poll(r.cursor, 50);
+  assertEquals(r.notes, [], "ten sam stan – bez ponownej uwagi");
+  const lines = Array.from({ length: 5 }, (_, i) => `- [ ] p${i}`).join("\n");
+  await Deno.writeTextFile(`${dir}/zadania.md`, lines);
+  r = await s.poll(r.cursor, 50);
+  assertEquals(r.items.length, 3);
+  assertStringIncludes(r.notes.join("\n"), "Pasujących linii jest 5");
+  // Mieści się w limitach: uwaga znika, kolejne przekroczenie znowu budzi.
+  await Deno.writeTextFile(`${dir}/zadania.md`, "- [ ] p0\n");
+  r = await s.poll(r.cursor, 50);
+  assertEquals(r.notes, []);
+  await Deno.writeTextFile(`${dir}/zadania.md`, "- [ ] p0\n" + "y".repeat(300));
+  r = await s.poll(r.cursor, 50);
+  assertStringIncludes(r.notes.join("\n"), "ponad 200 bajtów");
 });

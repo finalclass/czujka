@@ -15,10 +15,18 @@ import {
 import { onlyKeys } from "../validate.ts";
 
 export const DEFAULT_PATTERN = String.raw`^\s*[-*] \[ \]`;
-/** Najwyżej tyle bajtów pliku; dalszej części czujka nie czyta (z uwagą). */
-export const FILE_BYTES = 1_000_000;
-/** Najwyżej tyle pasujących linii jako elementy; reszta liczona w uwadze. */
+/**
+ * Twardy limit odczytu pliku (bajty). Plik jest czytany strumieniowo w całości
+ * do tej granicy; dalszej części czujka nie widzi i mówi o tym uwagą, która
+ * budzi bota (raz na zmianę stanu).
+ */
+export const FILE_BYTES = 64 * 1024 * 1024;
+/** Twardy limit pasujących linii; nadmiar liczony i zgłaszany uwagą. */
+export const FILE_MATCHES = 20_000;
+/** Mniej więcej tyle pasujących linii mieści jeden przebieg demona (porcje). */
 export const FILE_LINES = 500;
+/** Skróty ostatnio zgłoszonych linii (do oznaczania nowych) – najwyżej tyle. */
+const KNOWN_LINES = 2_000;
 /** Wzorzec sprawdzany na początku linii tej długości. */
 const LINE_CHARS = 2_000;
 
@@ -28,11 +36,25 @@ export interface FileConfig {
   wzorzec: string;
 }
 
+export interface FileLimits {
+  bytes: number;
+  matches: number;
+}
+
 interface FileCursor {
-  /** Odcisk zbioru pasujących linii ostatnio zgłoszonego (albo pustego). */
+  /** Odcisk zbioru pasujących linii ostatnio zgłoszonego w całości (albo pustego). */
   fp: string;
   /** Skróty pasujących linii (do oznaczenia nowych). */
   lines: string[];
+  /** `lines` nie obejmuje wszystkich linii zbioru: bez oznaczeń „(nowa)”. */
+  partial?: boolean;
+  /** Zgłoszono już przekroczenie twardego limitu dla tego stanu pliku. */
+  warn?: boolean;
+  /**
+   * Zgłaszanie zbioru `fp` w porcjach: kolejna porcja od pozycji `offset`.
+   * Odcisk zatwierdza się dopiero po ostatniej porcji.
+   */
+  pending?: { fp: string; offset: number };
 }
 
 export function parseFileConfig(raw: Record<string, unknown>): FileConfig {
@@ -66,18 +88,29 @@ export function parseFileConfig(raw: Record<string, unknown>): FileConfig {
 function asCursor(value: unknown): FileCursor | null {
   if (!value || typeof value !== "object") return null;
   const c = value as Record<string, unknown>;
-  return typeof c.fp === "string" && Array.isArray(c.lines) &&
-      c.lines.every((l) => typeof l === "string")
-    ? { fp: c.fp, lines: c.lines as string[] }
-    : null;
+  if (
+    typeof c.fp !== "string" || !Array.isArray(c.lines) ||
+    !c.lines.every((l) => typeof l === "string")
+  ) return null;
+  const cursor: FileCursor = { fp: c.fp, lines: c.lines as string[] };
+  if (c.partial === true) cursor.partial = true;
+  if (c.warn === true) cursor.warn = true;
+  const p = c.pending as Record<string, unknown> | undefined;
+  if (
+    p && typeof p === "object" && typeof p.fp === "string" &&
+    Number.isSafeInteger(p.offset) && (p.offset as number) > 0
+  ) cursor.pending = { fp: p.fp, offset: p.offset as number };
+  return cursor;
 }
 
 interface Snapshot {
-  /** Pasujące linie: numer (od 1) i treść. */
+  /** Pasujące linie (do limitu): numer (od 1) i treść. */
   matches: { line: number; text: string }[];
+  /** Wszystkich pasujących linii w przeczytanej części (także ponad limit). */
+  total: number;
   /** Plik nie istnieje (pusty zbiór). */
   missing: boolean;
-  /** Plik dłuższy niż {@link FILE_BYTES}. */
+  /** Plik dłuższy niż limit bajtów: dalszej części nie przeczytano. */
   truncated: boolean;
 }
 
@@ -88,6 +121,10 @@ export class FileSource implements Source {
   constructor(
     private readonly config: FileConfig,
     private readonly botDir: string,
+    private readonly limits: FileLimits = {
+      bytes: FILE_BYTES,
+      matches: FILE_MATCHES,
+    },
   ) {
     this.description = `plik: ${config.sciezka}`;
     this.pattern = new RegExp(config.wzorzec, "u");
@@ -122,79 +159,137 @@ export class FileSource implements Source {
     return real;
   }
 
+  /** Strumieniowy odczyt całego pliku (do twardego limitu bajtów). */
   private async snapshot(): Promise<Snapshot> {
     const real = await this.resolve();
-    if (!real) return { matches: [], missing: true, truncated: false };
+    if (!real) {
+      return { matches: [], total: 0, missing: true, truncated: false };
+    }
+    const matches: Snapshot["matches"] = [];
+    let total = 0;
+    let lineNo = 0;
+    const take = (line: string) => {
+      lineNo++;
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (!this.pattern.test(line.slice(0, LINE_CHARS))) return;
+      total++;
+      if (matches.length < this.limits.matches) {
+        matches.push({ line: lineNo, text: line });
+      }
+    };
     const file = await Deno.open(real, { read: true });
-    const buffer = new Uint8Array(FILE_BYTES + 1);
+    const decoder = new TextDecoder();
+    const chunk = new Uint8Array(64 * 1024);
     let size = 0;
+    let truncated = false;
+    let rest = "";
     try {
-      while (size < buffer.length) {
-        const n = await file.read(buffer.subarray(size));
+      while (true) {
+        const n = await file.read(chunk);
         if (n === null) break;
-        size += n;
+        const room = this.limits.bytes - size;
+        const used = Math.min(n, room);
+        size += used;
+        const parts = (rest + decoder.decode(chunk.subarray(0, used), {
+          stream: true,
+        })).split("\n");
+        rest = parts.pop()!;
+        for (const line of parts) take(line);
+        if (used < n || (size >= this.limits.bytes && await moreData(file))) {
+          truncated = true;
+          break;
+        }
       }
     } finally {
       file.close();
     }
+    rest += decoder.decode();
+    // Ostatnia linia bez końca linii; przy ucięciu – tylko jej początek.
+    if (rest) take(rest);
     // Ponowne sprawdzenie: dowiązanie podmienione w trakcie odczytu.
     if ((await this.resolve()) !== real) {
       throw new Error(
         `plik ${this.config.sciezka} zmienił się w trakcie odczytu`,
       );
     }
-    const truncated = size > FILE_BYTES;
-    const text = new TextDecoder().decode(
-      buffer.subarray(0, Math.min(size, FILE_BYTES)),
-    );
-    const matches: Snapshot["matches"] = [];
-    for (const [index, line] of text.split(/\r?\n/).entries()) {
-      if (this.pattern.test(line.slice(0, LINE_CHARS))) {
-        matches.push({ line: index + 1, text: line });
-      }
-    }
-    return { matches, missing: false, truncated };
+    return { matches, total, missing: false, truncated };
   }
 
-  async poll(cursor: unknown, _limit?: number): Promise<PollResult> {
+  /**
+   * Pasujące linie w porcjach po `limit`: odcisk całego zbioru zatwierdza się
+   * dopiero po ostatniej porcji, więc każda linia jest oceniona przez filtry
+   * przed uznaniem zbioru za zgłoszony. Zmiana pliku w trakcie zaczyna
+   * zgłaszanie nowego zbioru od początku.
+   */
+  async poll(cursor: unknown, limit = FILE_LINES): Promise<PollResult> {
     const saved = asCursor(cursor);
     const snap = await this.snapshot();
     const hashes = await Promise.all(snap.matches.map((m) => digest(m.text)));
-    const fp = await digest(JSON.stringify([...hashes].sort()));
-    const next: FileCursor = { fp, lines: hashes.slice(0, FILE_LINES) };
+    const fp = await digest(
+      JSON.stringify([[...hashes].sort(), snap.total, snap.truncated]),
+    );
+    const over = snap.truncated || snap.total > snap.matches.length;
+    const committed: FileCursor = {
+      fp,
+      lines: hashes.slice(0, KNOWN_LINES),
+      ...(hashes.length > KNOWN_LINES ? { partial: true as const } : {}),
+      ...(over ? { warn: true as const } : {}),
+    };
     const origin = {
       kind: "plik",
       parts: [
         { name: "ścieżka", value: this.config.sciezka, limit: 300 },
-        { name: "pasujących linii", value: String(snap.matches.length) },
+        { name: "pasujących linii", value: String(snap.total) },
         { name: "odcisk", value: fp },
       ],
     };
-    if (!snap.matches.length || saved?.fp === fp) {
-      return { items: [], cursor: next, notes: [], more: false, origin };
+    const warnings: string[] = [];
+    if (snap.truncated) {
+      warnings.push(
+        `Plik ${this.config.sciezka} ma ponad ${this.limits.bytes} bajtów; czujka sprawdziła tylko początek, dalszej części nie widzi – odczytaj ją sama.`,
+      );
     }
-    const known = new Set(saved?.lines ?? []);
-    const items: Item[] = snap.matches.slice(0, FILE_LINES).map((m, i) => ({
-      ref: `linia ${m.line}${known.has(hashes[i]) ? "" : " (nowa)"}`,
+    if (snap.total > snap.matches.length) {
+      warnings.push(
+        `Pasujących linii jest ${snap.total}; czujka śledzi tylko pierwsze ${snap.matches.length}, resztę odczytaj z pliku ${this.config.sciezka}.`,
+      );
+    }
+    const offset = saved?.pending?.fp === fp ? saved.pending.offset : 0;
+    if (!offset && (!snap.matches.length || saved?.fp === fp)) {
+      // Nic nowego do zgłoszenia; przekroczenie limitu budzi raz na stan.
+      const notes = over && !saved?.warn ? warnings : [];
+      return { items: [], cursor: committed, notes, more: false, origin };
+    }
+    const end = Math.min(offset + Math.max(1, limit), snap.matches.length);
+    const more = end < snap.matches.length;
+    const known = saved?.partial ? null : new Set(saved?.lines ?? []);
+    const items: Item[] = snap.matches.slice(offset, end).map((m, i) => ({
+      ref: `linia ${m.line}${
+        !known || known.has(hashes[offset + i]) ? "" : " (nowa)"
+      }`,
       fields: { tresc: m.text },
       text: m.text,
     }));
-    const notes: string[] = [];
+    const notes = offset ? [] : [...warnings];
     if (snap.matches.length > FILE_LINES) {
       notes.push(
-        `Pasujących linii jest ${snap.matches.length}; czujka podaje pierwsze ${FILE_LINES}, resztę odczytaj z pliku ${this.config.sciezka}.`,
+        `Pasujących linii jest ${snap.matches.length}; czujka zgłasza je po kolei, porcjami w kolejnych wybudzeniach.`,
       );
     }
-    if (snap.truncated) {
-      notes.push(
-        `Plik ${this.config.sciezka} ma ponad ${FILE_BYTES} bajtów; czujka sprawdziła tylko początek.`,
-      );
-    }
+    const next: FileCursor = more
+      ? {
+        fp: saved?.fp ?? "",
+        lines: saved?.lines ?? [],
+        ...(saved?.partial ? { partial: true as const } : {}),
+        ...(saved?.warn ? { warn: true as const } : {}),
+        pending: { fp, offset: end },
+      }
+      : committed;
     return {
       items,
       cursor: next,
       notes,
-      more: false,
+      more,
       origin,
       heading: "Pasujące linie",
     };
@@ -208,4 +303,9 @@ export class FileSource implements Source {
       text: m.text,
     }));
   }
+}
+
+/** Czy za granicą limitu są jeszcze dane (bez ich zachowywania). */
+async function moreData(file: Deno.FsFile): Promise<boolean> {
+  return (await file.read(new Uint8Array(1))) !== null;
 }

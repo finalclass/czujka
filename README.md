@@ -198,9 +198,14 @@ sciezka = "zadania/pytania.md"       # względem katalogu bota
 katalogu bota (inaczej błąd i brak wybudzenia). Czujka budzi, gdy są linie
 pasujące do wzorca, a ich zbiór różni się od ostatnio zgłoszonego (odcisk w
 stanie) – ten sam zbiór nie budzi drugi raz. Wybudzenie podaje liczbę linii i
-same linie (przycięte, jako niezaufane dane), nowe oznaczone „(nowa)”. Czyta
-najwyżej 1 MB i 500 pasujących linii (o nadmiarze mówi uwaga). Brak pliku to nie
-błąd: czujka czeka, aż powstanie.
+same linie (przycięte, jako niezaufane dane), nowe oznaczone „(nowa)”. Plik jest
+czytany strumieniowo w całości; każda pasująca linia przechodzi przez filtry.
+Gdy linii jest więcej, niż mieści jeden przebieg (ok. 500), reszta przychodzi w
+kolejnych wybudzeniach zaraz potem, a zbiór uznaje się za zgłoszony dopiero po
+ostatniej porcji (zmiana pliku w trakcie zaczyna od początku). Twarde limity: 64
+MB pliku i 20 000 pasujących linii; przekroczenie budzi bota uwagą (raz na
+zmianę stanu), nigdy nie przechodzi po cichu. Brak pliku to nie błąd: czujka
+czeka, aż powstanie.
 
 ### Stałe godziny i okno ciszy
 
@@ -262,6 +267,9 @@ nie da się wyznaczyć, demon sprawdza ją co kwadrans i odnotowuje to w dzienni
   linii ubywa. Dowiązania są sprawdzane przed odczytem i po nim; podmiana
   dowiązania dokładnie w tej chwili nie jest wykluczona (odczyt i tak tylko w
   granicach uprawnień usługi).
+- Wzorzec `wzorzec` (wyrażenie regularne z `czujki.toml`) jest wykonywany bez
+  limitu czasu: niefortunne wyrażenie (np. zagnieżdżone kwantyfikatory jak
+  `(a+)+`) na długiej linii może zablokować cały demon. Wzorce mają być proste.
 - Godziny ciszy nie przechodzą przez północ (`22:00-06:00` trzeba zapisać jako
   aktywność `06:00-22:00`).
 - Doręczenie jest „co najmniej raz”: awaria między wysłaniem a zapisem stanu

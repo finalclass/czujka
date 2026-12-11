@@ -1449,3 +1449,42 @@ Deno.test("demon: punkt „od teraz” ustalany także w ciszy – wiadomości z
   assertStringIncludes(env.woken[0].text, "Nowe elementy: 1.");
   assertStringIncludes(env.woken[0].text, "wiadomość 2");
 });
+
+Deno.test("demon: plik ponad jeden przebieg – reszta linii oceniona filtrami w kolejnym wybudzeniu (R1-2)", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T10:00:00Z");
+  const tasks = Array.from({ length: 620 }, (_, i) => `- [ ] pytanie ${i + 1}`);
+  await Deno.writeTextFile(`${env.bots}/alfa/pytania.md`, tasks.join("\n"));
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TASKS + `
+[[czujka.filtr]]
+typ = "slowa"
+slowa = ["pytanie 6"]
+`,
+  );
+  const d = await env.daemon();
+  await d.tick();
+  env.clock.now = iso("2026-12-10T13:00:00Z");
+  await d.tick();
+  later(env, 10_000);
+  await d.tick();
+  later(env, 10_000);
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  // Pierwszy przebieg: linie 1–500 (pasują 6 i 60–69).
+  assertStringIncludes(env.woken[0].text, "Pasujące linie: 11.");
+  assertStringIncludes(env.woken[0].text, "kolejne nowe elementy");
+  // Drugi: linie 501–620 ocenione filtrem (pasują 600–620).
+  assertStringIncludes(env.woken[1].text, "Pasujące linie: 21.");
+  assertStringIncludes(env.woken[1].text, "linia 620");
+  assert(
+    env.logs.some((l) =>
+      l.includes("linia 550 (nowa):") && l.includes("pominięty")
+    ),
+  );
+  assertEquals(
+    d.state.watches["alfa/pytania"].next,
+    iso("2026-12-11T07:00:00Z"),
+  );
+});
