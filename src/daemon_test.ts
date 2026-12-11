@@ -604,3 +604,39 @@ Deno.test("demon: puls nie przepisuje pliku stanu z kursorami", async () => {
     new Date(env.clock.now).toISOString() + "\n",
   );
 });
+
+Deno.test("demon: zmiana pliku przy tym samym mtime i rozmiarze jest wykrywana", async () => {
+  const env = await setup();
+  const d = await started(env);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const { mtime } = await Deno.stat(path);
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  await Deno.writeTextFile(path, FILE("maile", "bot-beta"));
+  await Deno.utime(path, mtime!, mtime!);
+  env.wakeFails.value = false;
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.map((w) => w.thread), ["bot-beta"]);
+});
+
+Deno.test("demon: przy nieczytelnym katalogu botów wybudzenia czekają", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  env.wakeFails.value = false;
+  await Deno.rename(env.bots, `${env.bots}-x`);
+  later(env);
+  await d.tick();
+  assertEquals(env.woken, [], "cel z pamięci nie jest pewny");
+  assertEquals(d.state.deliveries.length, 1);
+  await Deno.rename(`${env.bots}-x`, env.bots);
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.map((w) => w.thread), ["bot-alfa"]);
+});

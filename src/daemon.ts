@@ -129,9 +129,11 @@ export class Daemon {
         if (entry.name.startsWith(".") || entry.isFile) continue;
         const path = `${this.options.botsDir}/${entry.name}/czujki.toml`;
         let stamp: string;
+        let text: string;
         try {
-          const stat = await Deno.stat(path);
-          stamp = `${stat.mtime?.getTime()}:${stat.size}`;
+          // Zmiana wykrywana po skrócie treści (mtime i rozmiar mogą się nie zmienić).
+          text = await Deno.readTextFile(path);
+          stamp = await digest(text);
         } catch (error) {
           if (error instanceof Deno.errors.NotFound) continue;
           seen.add(entry.name);
@@ -142,11 +144,7 @@ export class Daemon {
         if (this.files.get(entry.name)?.stamp === stamp) continue;
         changed = true;
         try {
-          const watches = parseBotFile(
-            entry.name,
-            await Deno.readTextFile(path),
-            this.options.deps,
-          );
+          const watches = parseBotFile(entry.name, text, this.options.deps);
           this.files.set(entry.name, { stamp, watches });
           delete this.state.files[entry.name];
           this.log(`czujka: wczytano ${path} (czujek: ${watches.length})`);
@@ -390,7 +388,9 @@ export class Daemon {
       if (delivery.next > this.now() || !this.durable.has(delivery.id)) {
         continue;
       }
-      // Cel z aktualnej konfiguracji; gdy plik bota jest błędny, wybudzenie czeka.
+      // Cel z aktualnej konfiguracji; gdy katalogu albo pliku bota nie da się
+      // odczytać, wybudzenie czeka (nie wysyłamy na cel z pamięci).
+      if (!this.listed) break;
       const watch = this.current(delivery.watch);
       if (!watch) continue;
       try {
