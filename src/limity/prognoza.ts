@@ -55,18 +55,21 @@ export function trusted(r: Reading, now: number, p: Params): boolean {
  * - ten sam albo starszy czas pomiaru – odczyt nie obniża zużycia (spóźniona
  *   odpowiedź źródła niczego nie poprawia); starszy z innym terminem resetu
  *   jest nieaktualny.
- * Porównuje się tylko odczyty tego samego konta. Niczego nie zapisuje.
+ * Porównuje się tylko odczyty tego samego konta i tylko wiarygodne
+ * (`trusted`): nieświeży odczyt przechodzi bez zmian i nie bierze udziału w
+ * połączeniu, więc nie może też unieważnić okna. Niczego nie zapisuje.
  */
 export function vet(
   readings: Reading[],
   seen: Record<string, SeenReading> | undefined,
+  now: number,
   p: Params,
 ): { ok: true; readings: Reading[] } | { ok: false; reason: string } {
   const out: Reading[] = [];
   for (const r of readings) {
     const prev = seen?.[r.ref];
     if (
-      !prev || r.stale || r.conflict || prev.account !== (r.account ?? null) ||
+      !prev || !trusted(r, now, p) || prev.account !== (r.account ?? null) ||
       r.measuredAt > prev.at
     ) {
       out.push(r);
@@ -113,7 +116,7 @@ export function measureWindow(
   now: number,
   p: Params,
 ): MeasureResult {
-  const checked = vet(readings, seen, p);
+  const checked = vet(readings, seen, now, p);
   return checked.ok ? combine(checked.readings, now, p) : checked;
 }
 

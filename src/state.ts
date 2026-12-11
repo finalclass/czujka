@@ -39,6 +39,13 @@ export interface WatchState {
    * porzucenia konfiguracja była zła). Zapisywane trwale razem z kolejką.
    */
   withdrawals?: Withdrawal[];
+  /**
+   * Doręczone sygnały zależne od stanu: ID z treści → ile razy doręczone
+   * (najwyżej 100 ostatnich). Ta sama treść zgłoszona ponownie po doręczeniu
+   * (np. zakresy A+B → A → A+B) dostaje ID z numerem kolejnym, więc odbiorca
+   * nie weźmie jej za duplikat.
+   */
+  delivered?: [string, number][];
 }
 
 /** Wycofanie konkretnej wersji zgłoszenia (dane ponownej oceny i wersja). */
@@ -70,6 +77,8 @@ export interface Delivery {
    * tylko wersja trwale zapisana. Brak – wpis sprzed wersjonowania.
    */
   version?: number;
+  /** ID z treści, gdy `id` ma numer kolejny (patrz `WatchState.delivered`). */
+  base?: string;
 }
 
 export interface State {
@@ -101,6 +110,12 @@ function validWatch(v: unknown): boolean {
         v.withdrawals.every((w) =>
           isObject(w) && typeof w.check === "string" &&
           (w.version === undefined || isNumber(w.version))
+        ))) &&
+    (v.delivered === undefined ||
+      (Array.isArray(v.delivered) &&
+        v.delivered.every((e) =>
+          Array.isArray(e) && e.length === 2 && typeof e[0] === "string" &&
+          Number.isSafeInteger(e[1])
         )));
 }
 
@@ -110,7 +125,7 @@ function validDelivery(v: unknown): boolean {
     isNumber(v.created) && Number.isSafeInteger(v.attempts) &&
     isNumber(v.next) && optString(v.error) && optString(v.check) &&
     (v.expires === undefined || isNumber(v.expires)) &&
-    (v.version === undefined || isNumber(v.version));
+    (v.version === undefined || isNumber(v.version)) && optString(v.base);
 }
 
 /** Pełne sprawdzenie kształtu; rzuca przy pierwszej niezgodności. */

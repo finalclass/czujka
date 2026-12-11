@@ -102,6 +102,9 @@ export function deliveryId(
 /** Najwyżej tyle zaległych wycofań na czujkę (starsze i tak nic już nie znaczą). */
 const MAX_WITHDRAWALS = 100;
 
+/** Najwyżej tyle zapamiętanych doręczonych sygnałów na czujkę. */
+const MAX_DELIVERED = 100;
+
 /**
  * Klucz konkretnej wersji wpisu kolejki: gotowość do wysyłki i operacje w
  * toku dotyczą wersji, nie samego ID.
@@ -229,9 +232,34 @@ export class Daemon {
    * przybyć w trakcie przebiegu).
    */
   private withPending(id: string, ws: WatchState): WatchState {
-    const { withdrawals: _, ...rest } = ws;
+    const { withdrawals: _, delivered: __, ...rest } = ws;
     const list = this.state.watches[id]?.withdrawals;
-    return list?.length ? { ...rest, withdrawals: list } : rest;
+    const delivered = this.state.watches[id]?.delivered;
+    return {
+      ...rest,
+      ...(list?.length ? { withdrawals: list } : {}),
+      ...(delivered?.length ? { delivered } : {}),
+    };
+  }
+
+  /** Ile razy doręczono sygnał o tym ID z treści. */
+  private deliveredCount(watchId: string, base: string): number {
+    return this.state.watches[watchId]?.delivered?.find((e) => e[0] === base)
+      ?.[1] ?? 0;
+  }
+
+  /** Zapamiętuje doręczenie sygnału (zapis razem z usunięciem z kolejki). */
+  private markDelivered(watchId: string, base: string): void {
+    const ws = this.state.watches[watchId];
+    if (!ws) return;
+    const count = this.deliveredCount(watchId, base);
+    this.state.watches[watchId] = {
+      ...ws,
+      delivered: [
+        ...(ws.delivered ?? []).filter((e) => e[0] !== base),
+        [base, count + 1] as [string, number],
+      ].slice(-MAX_DELIVERED),
+    };
   }
 
   /** Nakłada zaległe wycofania na kursor (źródło dopasowuje wersję). */
@@ -871,13 +899,27 @@ export class Daemon {
       : matches.length || notes.length
       ? [matches]
       : [];
+    // Najpierw wszystkie wpisy (ID, treść, wersja), dopiero potem – bez
+    // `await` pomiędzy – wstawienie całej partii i podmiana kursora: zapis
+    // zlecony w międzyczasie przez inną operację (np. koniec dostawy) nie
+    // utrwali części partii ze starym kursorem.
+    const ids: string[] = [];
     for (const group of groups) {
       const part = separate
         ? { ...result, items: group.map((m) => m.item), notes }
         : { ...result, notes };
-      const id = await deliveryId(watch.id, part);
+      ids.push(await deliveryId(watch.id, part));
+    }
+    groups.forEach((group, n) => {
       const expires = separate ? group[0].item.expires : result.expires;
       const check = separate ? group[0].item.check : undefined;
+      // Sygnał zależny od stanu o treści już doręczonej: ID z numerem
+      // kolejnym (czekający wpis o tym ID nadal zostaje zastąpiony).
+      const base = ids[n];
+      const count = check !== undefined
+        ? this.deliveredCount(watch.id, base)
+        : 0;
+      const id = count ? `${base}-${count}` : base;
       const version = (separate ? group[0].item.version : undefined) ??
         this.nextVersion();
       const text = redact(formatMessage({
@@ -900,6 +942,7 @@ export class Daemon {
         ...(expires !== undefined ? { expires } : {}),
         ...(check !== undefined ? { check } : {}),
         version,
+        ...(id !== base ? { base } : {}),
       };
       const index = this.state.deliveries.findIndex((d) => d.id === id);
       if (index < 0) this.state.deliveries.push(entry);
@@ -922,7 +965,7 @@ export class Daemon {
       this.log(
         `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${group.length})`,
       );
-    }
+    });
     // Wycofania zaległe i te z czasu przebiegu (np. wygaśnięcie starej wersji)
     // nakładane na nowy kursor; źródło dotyka tylko zgłoszenia o tej samej
     // wersji, więc nowsze zgłoszenie z tego przebiegu zostaje.
@@ -932,6 +975,8 @@ export class Daemon {
       this.state.watches[watch.id]?.withdrawals,
     );
     // Kursor i kolejka w jednym zapisie; wysyłka dopiero po nim.
+    const delivered = this.state.watches[watch.id]?.delivered;
+    if (delivered?.length) next.delivered = delivered;
     this.state.watches[watch.id] = next;
     await this.persist();
     this.kick();
@@ -1093,13 +1138,25 @@ export class Daemon {
         }
         await this.options.wake(target.thread, text, target.environment);
         // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
-        // wysyłki zastąpiła wysłaną o tym samym ID, też jest już doręczona.
+        // wysyłki zastąpiła wysłaną o tym samym ID, też jest już doręczona –
+        // ale tylko u tego samego adresata (wątek i środowisko z bieżącej
+        // konfiguracji); dla nowego adresata czeka na własną wysyłkę.
+        const latest = this.current(delivery.watch);
+        const same = latest !== undefined && latest.thread === target.thread &&
+          (latest.environment ?? null) === (target.environment ?? null);
         const ids = new Set(batch.map((d) => d.id));
-        const sent = this.state.deliveries.filter((d) => ids.has(d.id));
+        const sent = this.state.deliveries.filter((d) =>
+          batch.includes(d) || (same && ids.has(d.id))
+        );
         this.state.deliveries = this.state.deliveries.filter((d) =>
-          !ids.has(d.id)
+          !sent.includes(d)
         );
         for (const d of [...batch, ...sent]) this.durable.delete(versionKey(d));
+        for (const d of batch) {
+          if (d.check !== undefined) {
+            this.markDelivered(d.watch, d.base ?? d.id);
+          }
+        }
         this.log(
           `${delivery.watch}: doręczono wybudzenie ${[...ids].join(", ")}`,
         );
@@ -1107,6 +1164,12 @@ export class Daemon {
           if (batch.includes(d)) continue;
           this.log(
             `${d.watch}: nowsza wersja wybudzenia ${d.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
+          );
+        }
+        for (const d of this.state.deliveries) {
+          if (!ids.has(d.id)) continue;
+          this.log(
+            `${d.watch}: nowsza wersja wybudzenia ${d.id} czeka na wysyłkę do zmienionego adresata`,
           );
         }
       } catch (error) {
