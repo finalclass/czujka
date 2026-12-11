@@ -1619,23 +1619,23 @@ Deno.test("demon: nieudane pierwsze połączenie w ciszy ponawiane w ciszy – n
       throw new Error("chwilowy błąd sieci");
     };
     env.zulipDown.value = true;
+    const path = `${env.bots}/alfa/zadania.md`;
+    await Deno.chmod(path, 0o000);
     const d = await env.daemon();
     await d.tick();
     const id = d.watches()[0].id;
-    if (kind !== "plik") {
-      assertEquals(d.state.watches[id].cursor, null, kind);
-      assertEquals(d.state.watches[id].failures, 1, kind);
-    }
+    assertEquals(d.state.watches[id].cursor, null, kind);
+    assertEquals(d.state.watches[id].failures, 1, kind);
     env.server.conn = original;
     env.zulipDown.value = false;
+    await Deno.chmod(path, 0o644);
     // Ponowienie w zwykłym rytmie, nadal w ciszy: punkt ustalony bez budzenia.
     for (let i = 0; i < 3; i++) {
       later(env);
       await d.tick();
     }
-    if (kind !== "plik") {
-      assert(d.state.watches[id].cursor !== null, `${kind}: punkt w ciszy`);
-    }
+    assert(d.state.watches[id].cursor !== null, `${kind}: punkt w ciszy`);
+    assertEquals(d.state.watches[id].error, undefined, kind);
     assertEquals(env.woken, [], kind);
     // Nowa wiadomość w nocy.
     env.clock.now = iso("2026-12-11T02:00:00Z");
@@ -1653,7 +1653,12 @@ Deno.test("demon: nieudane pierwsze połączenie w ciszy ponawiane w ciszy – n
     const text = env.woken[0].text;
     if (kind === "poczta") assertStringIncludes(text, "UID 2");
     if (kind === "zulip") assertStringIncludes(text, "wiadomość 2");
-    if (kind === "plik") assertStringIncludes(text, "nocne");
+    if (kind === "plik") {
+      // Nic nie zgłoszono w ciszy: po niej cały stan, oba jako nowe.
+      assertStringIncludes(text, "linia 1 (nowa)");
+      assertStringIncludes(text, "linia 2 (nowa)");
+      assertStringIncludes(text, "nocne");
+    }
     if (kind !== "plik") assertEquals(text.includes("stara"), false, kind);
   }
 });
@@ -1820,4 +1825,40 @@ slowa = ["${slowa}"]
   assertEquals(env.woken.length, 1);
   assertStringIncludes(env.woken[0].text, "śledzi tylko pierwsze 5000");
   assert(!env.woken[0].text.includes("porcjami"));
+});
+
+Deno.test("demon: plik o stałej godzinie w ciszy – punkt w ciszy, pełny przebieg raz po ciszy (R2-2)", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T05:00:00Z");
+  const path = `${env.bots}/alfa/pytania.md`;
+  await Deno.writeTextFile(path, "- [ ] pierwsze\n");
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TASKS.replace('o = ["pn-pt 07:00", "pn-pt 13:00"]', 'o = ["07:00"]')
+      .replace(
+        'strefa = "UTC"',
+        'strefa = "UTC"\ncisza = { godziny = "08:00-22:00" }',
+      ),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  const ws = () => d.state.watches["alfa/pytania"];
+  assertEquals(ws().next, iso("2026-12-10T07:00:00Z"), "czeka do terminu");
+  assertEquals(ws().cursor, null);
+  env.clock.now = iso("2026-12-10T07:00:00Z");
+  await d.tick();
+  assert(ws().cursor !== null, "punkt ustalony w ciszy");
+  assertEquals(env.woken, []);
+  for (let i = 0; i < 5; i++) {
+    later(env, 60_000);
+    await d.tick();
+  }
+  assertEquals(env.woken, [], "w ciszy nie budzi");
+  env.clock.now = iso("2026-12-10T08:00:05Z");
+  await d.tick();
+  later(env, 10_000);
+  await d.tick();
+  assertEquals(env.woken.length, 1, "po ciszy raz");
+  assertStringIncludes(env.woken[0].text, "linia 1 (nowa)");
+  assertEquals(ws().next, iso("2026-12-11T07:00:00Z"));
 });

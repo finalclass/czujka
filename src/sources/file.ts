@@ -378,6 +378,15 @@ export class FileSource implements Source {
     };
   }
 
+  /**
+   * W ciszy: sprawdza, że plik da się przeczytać (brak pliku to nie błąd), i
+   * zwraca kursor równoważny pustemu – nic nie jest uznane za zgłoszone.
+   */
+  async establish(): Promise<unknown> {
+    await this.read();
+    return { fp: "", lines: [] } satisfies FileCursor;
+  }
+
   async recent(count: number): Promise<Item[]> {
     const snap = await this.snapshot();
     return snap.matches.slice(0, count).map((m) => ({

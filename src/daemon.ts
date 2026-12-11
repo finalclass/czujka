@@ -546,16 +546,22 @@ export class Daemon {
     const ws = this.state.watches[watch.id];
     if (ws && ws.next > now) return;
     // W ciszy nie sprawdza; zaległy przebieg wykona się raz, po ciszy. Wyjątek:
-    // ustalenie punktu „od teraz” (bez wybudzenia), by wiadomości z czasu
-    // ciszy nie przepadły przed punktem ustalonym dopiero po niej. Dopóki
-    // punktu nie ma (np. pierwsze połączenie się nie udało), próby idą w
-    // zwykłym rytmie ponowień także w ciszy.
-    const establish = (!ws || ws.cursor === null) &&
-      watch.source.startsNow === true;
-    if (!establish && this.quietUntil(watch, now)) return;
-    const task = this.runWatch(watch)
-      .catch((error) => this.unexpected(watch, error))
-      .finally(() => this.running.delete(watch.id));
+    // ustalenie punktu (bez wybudzenia) – „od teraz” poczty i Zulipa, by
+    // wiadomości z czasu ciszy nie przepadły przed punktem ustalonym dopiero
+    // po niej, a dla pliku sprawdzenie dostępu (stan zgłosi przebieg po
+    // ciszy). Dopóki punktu nie ma (np. pierwsza próba się nie udała), próby
+    // idą w zwykłym rytmie ponowień także w ciszy.
+    const unset = !ws || ws.cursor === null;
+    const quiet = this.quietUntil(watch, now) !== null;
+    const establish = unset &&
+      (watch.source.startsNow === true || !!watch.source.establish);
+    if (quiet && !establish) return;
+    const task =
+      (quiet && !watch.source.startsNow
+        ? this.establishWatch(watch)
+        : this.runWatch(watch))
+        .catch((error) => this.unexpected(watch, error))
+        .finally(() => this.running.delete(watch.id));
     this.running.set(watch.id, task);
   }
 
@@ -636,6 +642,48 @@ export class Daemon {
     if (base === undefined || (now?.cursor ?? null) !== ws.cursor) return;
     this.state.watches[id] = { ...(now ?? ws), cursor: base };
     this.log(`${id}: zachowano punkt ustalony w odrzuconym przebiegu`);
+    await this.persist();
+  }
+
+  /**
+   * Ustalenie punktu źródła bez „od teraz” (plik) w ciszy: kursor, który
+   * niczego nie uznaje za zgłoszone; termin zostaje należny, więc pełny
+   * przebieg wykona się zaraz po ciszy.
+   */
+  private async establishWatch(watch: Watch): Promise<void> {
+    const ws: WatchState = this.state.watches[watch.id] ??
+      { cursor: null, next: 0, failures: 0 };
+    let cursor: unknown;
+    try {
+      cursor = await watch.source.establish!();
+    } catch (error) {
+      if (await this.stale(watch)) return;
+      const failures = ws.failures + 1;
+      const text = message(error);
+      this.state.watches[watch.id] = {
+        ...ws,
+        failures,
+        error: text,
+        next: this.now() + backoff(failures),
+      };
+      this.log(
+        `${watch.id}: błąd ustalania punktu w ciszy (${failures}. z rzędu): ${text}`,
+      );
+      await this.persist();
+      return;
+    }
+    if (await this.stale(watch)) return;
+    const { error: _, ...rest } = ws;
+    this.state.watches[watch.id] = {
+      ...rest,
+      cursor,
+      failures: 0,
+      next: Math.min(ws.next, this.now()),
+      plan: watch.plan,
+    };
+    this.log(
+      `${watch.id}: punkt ustalony w ciszy; stan zgłosi przebieg po ciszy`,
+    );
     await this.persist();
   }
 

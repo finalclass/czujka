@@ -233,20 +233,22 @@ przebieg wykonuje się raz, nie tyle razy, ile terminów minęło (następny ter
 liczy się od chwili odczytu źródła). Nowa czujka z `o` sprawdza źródło dopiero o
 pierwszym terminie; od razu (także w ciszy, bez budzenia) ustala tylko punkt „od
 teraz” poczty i Zulipa, gdy plik nie podaje `start_uid`/`start_id` (po błędzie
-połączenia ponawia to w zwykłym rytmie, także w ciszy). W ciszy czujka nie
-sprawdza źródła i nie budzi; wybudzenia z kolejki czekają. Po ciszy jeden
-przebieg nadrabia wszystko jednym wybudzeniem. Szabat trwa od zachodu słońca w
-piątek (minus margines) do zachodu w sobotę (plus margines) we wskazanym
-miejscu. Wszystko jest liczone z bieżącej chwili w podanej strefie, więc zmiana
-czasu ani zmiana strefy w pliku niczego nie gubią ani nie dublują; zmiana
-`co`/`o`/`strefa` przelicza następny termin (najwyżej jeden dodatkowy przebieg).
-Ustawienia, przy których cisza nie miałaby końca (np. godziny aktywności w
-całości w szabat) albo miejsce, gdzie w niektóre dni słońce nie zachodzi, są
-błędem tej czujki: wstrzymują tylko ją, pozostałe czujki z pliku działają, a
-błąd widać w `sprawdz`, `status` i dzienniku. Okno godzin, które w tygodniu
-zmiany czasu wypada w luce (np. `02:15-02:45` w Warszawie), jest w tym jednym
-tygodniu pominięte – to nie błąd; powtórzona jesienią godzina liczy się w obu
-wystąpieniach. Gdy końca ciszy nie da się wyznaczyć, demon sprawdza ją co
+połączenia ponawia to w zwykłym rytmie, także w ciszy). Czujka pliku, która nie
+ma jeszcze punktu, w ciszy tylko sprawdza dostęp do pliku (błąd widać w
+statusie, próby w zwykłym rytmie), a cały stan pliku zgłasza po ciszy. W ciszy
+czujka nie sprawdza źródła i nie budzi; wybudzenia z kolejki czekają. Po ciszy
+jeden przebieg nadrabia wszystko jednym wybudzeniem. Szabat trwa od zachodu
+słońca w piątek (minus margines) do zachodu w sobotę (plus margines) we
+wskazanym miejscu. Wszystko jest liczone z bieżącej chwili w podanej strefie,
+więc zmiana czasu ani zmiana strefy w pliku niczego nie gubią ani nie dublują;
+zmiana `co`/`o`/`strefa` przelicza następny termin (najwyżej jeden dodatkowy
+przebieg). Ustawienia, przy których cisza nie miałaby końca (np. godziny
+aktywności w całości w szabat) albo miejsce, gdzie w niektóre dni słońce nie
+zachodzi, są błędem tej czujki: wstrzymują tylko ją, pozostałe czujki z pliku
+działają, a błąd widać w `sprawdz`, `status` i dzienniku. Okno godzin, które w
+tygodniu zmiany czasu wypada w luce (np. `02:15-02:45` w Warszawie), jest w tym
+jednym tygodniu pominięte – to nie błąd; powtórzona jesienią godzina liczy się w
+obu wystąpieniach. Gdy końca ciszy nie da się wyznaczyć, demon sprawdza ją co
 kwadrans i odnotowuje to w dzienniku.
 
 ## Polecenia

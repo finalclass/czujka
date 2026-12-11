@@ -73,6 +73,12 @@ export interface Source {
    * pierwszego terminu.
    */
   readonly startsNow?: boolean;
+  /**
+   * Ustalenie punktu w ciszy dla źródła, które nie zaczyna „od teraz” (plik):
+   * sprawdza dostęp i zwraca kursor, który niczego nie uznaje za zgłoszone –
+   * pierwszy przebieg po ciszy zgłosi cały bieżący stan. Błąd jak w `poll`.
+   */
+  establish?(): Promise<unknown>;
 }
 
 export interface Verdict {
