@@ -370,3 +370,23 @@ Deno.test("okna ciszy (C1-8): brak zachodu – przesunięcia liczone od skrajnyc
   assertEquals(pausedAt(w, at("2026-06-18T11:59:00Z")), null);
   assertEquals(pausedAt(w, at("2026-06-21T12:00:00Z")), null);
 });
+
+Deno.test("okna ciszy (C1-8, runda 2): brak zachodu – kolejność przesunięć względem tego samego zachodu wskazuje koniec w następnym tygodniu", () => {
+  // pt zachód+120 → pt zachód−120: koniec przed początkiem, więc w następny
+  // piątek. Bez zachodu (dzień polarny) też: sobota jest ciszą.
+  const w: PauseWindow[] = [{
+    zone: "UTC",
+    place: { latitude: 80, longitude: 20 },
+    from: { day: 5, sunset: 120 },
+    to: { day: 5, sunset: -120 },
+  }];
+  assert(pausedAt(w, at("2026-06-20T12:00:00Z")), "sobota w ciszy");
+  assert(pausedAt(w, at("2026-06-19T12:00:00Z")), "piątek po początku");
+  // Kontrola: ze zwykłym zachodem (średnie szerokości) tak samo – okno przez
+  // prawie tydzień, sobota w ciszy.
+  const plain: PauseWindow[] = [{
+    ...w[0],
+    place: { latitude: 50, longitude: 20 },
+  }];
+  assert(pausedAt(plain, at("2026-06-20T12:00:00Z")));
+});

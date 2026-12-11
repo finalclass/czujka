@@ -279,15 +279,22 @@ function edgeAt(
  * pierwszy dzień `do` (w ciągu tygodnia) po początku. Przy dwóch stałych
  * godzinach „po” rozstrzyga lokalny zapis (dzień i godzina), nie wyliczone
  * chwile, więc zmiana czasu nie przenosi końca o tydzień; wystąpienie, które
- * przez lukę przy zmianie czasu skurczyło się do zera, odpada.
+ * przez lukę przy zmianie czasu skurczyło się do zera, odpada. Tak samo przy
+ * dwóch przesunięciach względem zachodu tego samego dnia rozstrzyga ich
+ * kolejność, także gdy zachodu nie ma.
  */
 function instances(w: PauseWindow, from: number, to: number): Interval[] {
   const out: Interval[] = [];
   const first = localParts(from - 8 * DAY_MS, w.zone);
   let date = shiftDate(first, (w.from.day - first.weekday + 7) % 7);
   const gap = (w.to.day - w.from.day + 7) % 7;
+  // Kolejność granic znana z zapisu: dwie stałe godziny albo dwa
+  // przesunięcia względem zachodu tego samego dnia. Rozstrzyga ona tydzień
+  // końca przed podstawieniem chwil zastępczych (brak zachodu).
   const nominal = w.from.minute !== undefined && w.to.minute !== undefined
     ? gap * 1440 + w.to.minute - w.from.minute
+    : gap === 0 && w.from.sunset !== undefined && w.to.sunset !== undefined
+    ? w.to.sunset - w.from.sunset
     : null;
   for (;;) {
     const start = edgeAt(w, w.from, date, "start");
