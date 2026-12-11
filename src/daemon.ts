@@ -1,14 +1,15 @@
 /** Pętla demona: wczytuje pliki botów, uruchamia należne czujki, doręcza wybudzenia. */
 import { type Deps, parseBotFile, type Watch } from "./config.ts";
 import { runChain } from "./filters/filter.ts";
+import { digest } from "./hash.ts";
 import { formatMessage, type Match } from "./message.ts";
 import { redact } from "./secrets.ts";
 import type { State, StateStore, WatchState } from "./state.ts";
+import type { PollResult } from "./types.ts";
 import type { Waker } from "./wake.ts";
 
 export const ITEM_LIMIT = 50;
 export const TICK_MS = 5_000;
-const DELIVERY_TTL_MS = 24 * 3_600_000;
 
 export interface DaemonOptions {
   botsDir: string;
@@ -17,7 +18,7 @@ export interface DaemonOptions {
   deps: Deps;
   now?: () => number;
   log?: (line: string) => void;
-  newId?: () => string;
+  tickMs?: number;
 }
 
 interface BotFile {
@@ -38,29 +39,55 @@ function message(error: unknown): string {
   );
 }
 
+/** ID z zawartości: ten sam przebieg (czujka, skrzynka, elementy, uwagi) daje to samo ID. */
+export function deliveryId(
+  watchId: string,
+  result: PollResult,
+): Promise<string> {
+  return digest(
+    JSON.stringify([
+      watchId,
+      result.origin ?? "",
+      result.items.map((i) => i.ref),
+      result.notes,
+    ]),
+  );
+}
+
 export class Daemon {
   state!: State;
   private readonly files = new Map<string, BotFile>();
+  /** Ostatni odczyt katalogu botów się udał: wolno kasować stan zniknięć. */
+  private listed = false;
   private readonly running = new Map<string, Promise<void>>();
   private delivering: Promise<void> | undefined;
+  /** Wybudzenia już trwale zapisane; tylko te wolno wysyłać. */
+  private readonly durable = new Set<string>();
   private lastBeat = 0;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
-  private readonly newId: () => string;
+  private readonly tickMs: number;
 
   constructor(private readonly options: DaemonOptions) {
     this.now = options.now ?? Date.now;
     const log = options.log ?? ((line: string) => console.log(line));
     this.log = (line) => log(redact(line));
-    this.newId = options.newId ?? (() => crypto.randomUUID().slice(0, 8));
+    this.tickMs = options.tickMs ?? TICK_MS;
   }
 
   async start(): Promise<void> {
     this.state = await this.options.store.load();
+    for (const d of this.state.deliveries) this.durable.add(d.id);
   }
 
   watches(): Watch[] {
     return [...this.files.values()].flatMap((f) => f.watches);
+  }
+
+  /** Czujka o tym ID w aktualnej konfiguracji. */
+  current(id: string): Watch | undefined {
+    const bot = id.slice(0, id.lastIndexOf("/"));
+    return this.files.get(bot)?.watches.find((w) => w.id === id);
   }
 
   /** Jedno tyknięcie; czeka na wszystko, co uruchomiło (wygodne w testach). */
@@ -81,12 +108,14 @@ export class Daemon {
       } catch (error) {
         this.log(`czujka: błąd pętli: ${message(error)}`);
       }
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, TICK_MS);
-        signal.addEventListener("abort", () => {
+      await new Promise<void>((resolve) => {
+        const done = () => {
           clearTimeout(timer);
-          resolve(undefined);
-        }, { once: true });
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, this.tickMs);
+        signal.addEventListener("abort", done, { once: true });
       });
     }
   }
@@ -99,14 +128,17 @@ export class Daemon {
       for await (const entry of Deno.readDir(this.options.botsDir)) {
         if (entry.name.startsWith(".") || entry.isFile) continue;
         const path = `${this.options.botsDir}/${entry.name}/czujki.toml`;
-        let stat: Deno.FileInfo;
+        let stamp: string;
         try {
-          stat = await Deno.stat(path);
-        } catch {
+          const stat = await Deno.stat(path);
+          stamp = `${stat.mtime?.getTime()}:${stat.size}`;
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) continue;
+          seen.add(entry.name);
+          changed = this.fileError(entry.name, path, error) || changed;
           continue;
         }
         seen.add(entry.name);
-        const stamp = `${stat.mtime?.getTime()}:${stat.size}`;
         if (this.files.get(entry.name)?.stamp === stamp) continue;
         changed = true;
         try {
@@ -118,44 +150,104 @@ export class Daemon {
           this.files.set(entry.name, { stamp, watches });
           delete this.state.files[entry.name];
           this.log(`czujka: wczytano ${path} (czujek: ${watches.length})`);
+          for (const w of watches) {
+            this.log(
+              `czujka: ${w.id} → ${w.source.description}; wątek ${w.thread}`,
+            );
+          }
         } catch (error) {
-          const text = message(error);
-          this.files.set(entry.name, { stamp, watches: [], error: text });
-          this.state.files[entry.name] = text;
-          this.log(
-            `czujka: błąd w ${path}: ${text}; czujki tego bota wstrzymane`,
-          );
+          this.fileError(entry.name, path, error, stamp);
         }
       }
+      this.listed = true;
+      if (this.state.dirError) {
+        delete this.state.dirError;
+        changed = true;
+      }
     } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      // Nie wiadomo, co zniknęło: niczego nie kasujemy, błąd widać w statusie.
+      this.listed = false;
+      const text = message(error);
+      if (this.state.dirError !== text) {
+        this.state.dirError = text;
+        this.log(
+          `czujka: nie można odczytać ${this.options.botsDir}: ${text}`,
+        );
+        changed = true;
+      }
     }
-    for (const bot of [...this.files.keys()]) {
-      if (seen.has(bot)) continue;
-      this.files.delete(bot);
-      delete this.state.files[bot];
-      changed = true;
-      this.log(`czujka: usunięto czujki bota ${bot}`);
+    if (this.listed) {
+      for (const bot of [...this.files.keys()]) {
+        if (seen.has(bot)) continue;
+        this.files.delete(bot);
+        delete this.state.files[bot];
+        changed = true;
+        this.log(`czujka: usunięto czujki bota ${bot}`);
+      }
+      changed = this.restoreLost() || changed;
+      changed = this.prune() || changed;
     }
-    changed = this.prune() || changed;
     if (this.now() - this.lastBeat >= 60_000) {
       this.lastBeat = this.now();
       this.state.heartbeat = new Date(this.lastBeat).toISOString();
       changed = true;
     }
-    if (changed) await this.options.store.save(this.state);
+    if (changed) await this.persist();
   }
 
-  /** Usuwa stan czujek, których już nie ma; czujki bota z błędnym plikiem zostają. */
+  /** Zapisuje błąd pliku bota; jego czujki stoją, a ich stan zostaje. */
+  private fileError(
+    bot: string,
+    path: string,
+    error: unknown,
+    stamp?: string,
+  ): boolean {
+    const text = message(error);
+    if (this.files.get(bot)?.error === text && !stamp) return false;
+    this.files.set(bot, { stamp: stamp ?? `błąd`, watches: [], error: text });
+    this.state.files[bot] = text;
+    this.log(`czujka: błąd w ${path}: ${text}; czujki tego bota wstrzymane`);
+    return true;
+  }
+
+  /** Po utracie stanu: każda znana czujka nadrabia od ostatniego zapisu, z uwagą. */
+  private restoreLost(): boolean {
+    const lost = this.state.lost;
+    if (!lost) return false;
+    for (const watch of this.watches()) {
+      this.state.watches[watch.id] ??= {
+        cursor: { checked: lost },
+        next: 0,
+        failures: 0,
+      };
+    }
+    delete this.state.lost;
+    return true;
+  }
+
+  /** Usuwa stan i wybudzenia czujek, których na pewno już nie ma. */
   private prune(): boolean {
-    const active = new Set(this.watches().map((w) => w.id));
+    const gone = (id: string) => {
+      const bot = id.slice(0, id.lastIndexOf("/"));
+      return !this.current(id) && !this.files.get(bot)?.error &&
+        !this.running.has(id);
+    };
     let changed = false;
     for (const id of Object.keys(this.state.watches)) {
-      const bot = id.slice(0, id.lastIndexOf("/"));
-      if (
-        active.has(id) || this.files.get(bot)?.error || this.running.has(id)
-      ) continue;
+      if (!gone(id)) continue;
       delete this.state.watches[id];
+      changed = true;
+    }
+    const kept = this.state.deliveries.filter((d) => {
+      if (!gone(d.watch)) return true;
+      this.log(
+        `${d.watch}: czujki już nie ma, usunięto niedoręczone wybudzenie ${d.id}`,
+      );
+      this.durable.delete(d.id);
+      return false;
+    });
+    if (kept.length !== this.state.deliveries.length) {
+      this.state.deliveries = kept;
       changed = true;
     }
     return changed;
@@ -166,9 +258,7 @@ export class Daemon {
     for (const watch of this.watches()) {
       if (this.running.has(watch.id)) continue;
       const ws = this.state.watches[watch.id];
-      if (ws?.fingerprint === watch.source.fingerprint && ws.next > now) {
-        continue;
-      }
+      if (ws && ws.next > now) continue;
       const task = this.runWatch(watch).finally(() =>
         this.running.delete(watch.id)
       );
@@ -180,26 +270,43 @@ export class Daemon {
   /** Doręcza należne wybudzenia, jeśli doręczanie już nie trwa. */
   private kick(): void {
     const now = this.now();
-    if (!this.delivering && this.state.deliveries.some((d) => d.next <= now)) {
+    if (
+      !this.delivering &&
+      this.state.deliveries.some((d) => d.next <= now && this.durable.has(d.id))
+    ) {
       this.delivering = this.deliver().finally(
         () => (this.delivering = undefined),
       );
     }
   }
 
-  private async runWatch(watch: Watch): Promise<void> {
-    const old = this.state.watches[watch.id];
-    const ws: WatchState = old?.fingerprint === watch.source.fingerprint
-      ? old
-      : {
-        fingerprint: watch.source.fingerprint,
-        cursor: undefined,
-        next: 0,
-        failures: 0,
-      };
+  /** Zapis stanu; wybudzenia z zapisanej wersji stają się gotowe do wysyłki. */
+  private async persist(): Promise<void> {
+    const ids = this.state.deliveries.map((d) => d.id);
     try {
-      const result = await watch.source.poll(ws.cursor, ITEM_LIMIT);
-      const matches: Match[] = [];
+      await this.options.store.save(this.state);
+      for (const id of ids) this.durable.add(id);
+    } catch (error) {
+      this.log(`czujka: nie zapisano stanu: ${message(error)}`);
+    }
+  }
+
+  /** Wynik przebiegu liczy się tylko, jeśli konfiguracja czujki się nie zmieniła. */
+  private stale(watch: Watch): boolean {
+    if (this.current(watch.id)?.signature === watch.signature) return false;
+    this.log(
+      `${watch.id}: konfiguracja zmieniła się w trakcie przebiegu; wynik odrzucony`,
+    );
+    return true;
+  }
+
+  private async runWatch(watch: Watch): Promise<void> {
+    const ws: WatchState = this.state.watches[watch.id] ??
+      { cursor: undefined, next: 0, failures: 0 };
+    let result: PollResult;
+    const matches: Match[] = [];
+    try {
+      result = await watch.source.poll(ws.cursor, ITEM_LIMIT);
       for (const item of result.items) {
         const chain = await runChain(watch.filters, item);
         const labels = chain.verdicts.map((v) => v.label).join("; ") ||
@@ -211,41 +318,8 @@ export class Daemon {
         );
         if (chain.pass) matches.push({ item, verdicts: chain.verdicts });
       }
-      for (const note of result.notes) this.log(`${watch.id}: ${note}`);
-      const at = new Date(this.now()).toISOString();
-      const next: WatchState = {
-        fingerprint: watch.source.fingerprint,
-        cursor: result.cursor,
-        lastRun: at,
-        lastWake: ws.lastWake,
-        next: this.now() + (result.more ? TICK_MS : watch.intervalMs),
-        failures: 0,
-      };
-      if (matches.length || result.notes.length) {
-        const id = this.newId();
-        this.state.deliveries.push({
-          id,
-          watch: watch.id,
-          thread: watch.thread,
-          text: formatMessage({
-            watchId: watch.id,
-            deliveryId: id,
-            instruction: watch.instruction,
-            matches,
-            notes: result.notes,
-          }),
-          created: this.now(),
-          attempts: 0,
-          next: this.now(),
-        });
-        next.lastWake = at;
-        this.log(
-          `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${matches.length})`,
-        );
-      }
-      // Kursor i wysyłka w jednym zapisie: restart nie zgubi ani nie zdubluje wybudzenia.
-      this.state.watches[watch.id] = next;
     } catch (error) {
+      if (this.stale(watch)) return;
       const failures = ws.failures + 1;
       const text = message(error);
       this.state.watches[watch.id] = {
@@ -255,45 +329,84 @@ export class Daemon {
         next: this.now() + backoff(failures),
       };
       this.log(`${watch.id}: błąd źródła (${failures}. z rzędu): ${text}`);
+      await this.persist();
+      return;
     }
-    await this.options.store.save(this.state);
+    if (this.stale(watch)) return;
+    for (const note of result.notes) this.log(`${watch.id}: ${note}`);
+    const at = new Date(this.now()).toISOString();
+    const failures = result.error ? ws.failures + 1 : 0;
+    const next: WatchState = {
+      cursor: result.cursor,
+      lastRun: at,
+      lastWake: ws.lastWake,
+      next: this.now() +
+        (result.error
+          ? backoff(failures)
+          : result.more
+          ? this.tickMs
+          : watch.intervalMs),
+      failures,
+    };
+    if (result.error) {
+      next.error = `przerwano w połowie porcji: ${message(result.error)}`;
+      this.log(`${watch.id}: ${next.error} (${failures}. z rzędu)`);
+    }
+    if (matches.length || result.notes.length) {
+      const id = await deliveryId(watch.id, result);
+      if (!this.state.deliveries.some((d) => d.id === id)) {
+        this.state.deliveries.push({
+          id,
+          watch: watch.id,
+          text: redact(formatMessage({
+            watchId: watch.id,
+            deliveryId: id,
+            instruction: watch.instruction,
+            origin: result.origin,
+            matches,
+            notes: result.notes,
+          })),
+          created: this.now(),
+          attempts: 0,
+          next: this.now(),
+        });
+      }
+      next.lastWake = at;
+      this.log(
+        `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${matches.length})`,
+      );
+    }
+    // Kursor i kolejka w jednym zapisie; wysyłka dopiero po nim.
+    this.state.watches[watch.id] = next;
+    await this.persist();
     this.kick();
   }
 
+  /** Ponawia bez końca, z przerwą do 30 min; porzucić może tylko operator (`czujka porzuc`). */
   private async deliver(): Promise<void> {
     for (const delivery of [...this.state.deliveries]) {
-      const now = this.now();
-      if (delivery.next > now) continue;
-      const remove =
-        () => (this.state.deliveries = this.state.deliveries.filter((d) =>
-          d.id !== delivery.id
-        ));
-      if (now - delivery.created > DELIVERY_TTL_MS) {
-        remove();
-        const ws = this.state.watches[delivery.watch];
-        if (ws) {
-          ws.error = `Porzucono wybudzenie ${delivery.id} po 24 h: ${
-            delivery.error ?? ""
-          }`;
-        }
-        this.log(
-          `${delivery.watch}: porzucono wybudzenie ${delivery.id} po 24 h`,
-        );
-      } else {
-        try {
-          await this.options.wake(delivery.thread, delivery.text);
-          remove();
-          this.log(`${delivery.watch}: doręczono wybudzenie ${delivery.id}`);
-        } catch (error) {
-          delivery.attempts++;
-          delivery.error = message(error);
-          delivery.next = this.now() + backoff(delivery.attempts, 30_000);
-          this.log(
-            `${delivery.watch}: nie doręczono ${delivery.id} (${delivery.attempts}. próba): ${delivery.error}`,
-          );
-        }
+      if (delivery.next > this.now() || !this.durable.has(delivery.id)) {
+        continue;
       }
-      await this.options.store.save(this.state);
+      // Cel z aktualnej konfiguracji; gdy plik bota jest błędny, wybudzenie czeka.
+      const watch = this.current(delivery.watch);
+      if (!watch) continue;
+      try {
+        await this.options.wake(watch.thread, redact(delivery.text));
+        this.state.deliveries = this.state.deliveries.filter((d) =>
+          d.id !== delivery.id
+        );
+        this.durable.delete(delivery.id);
+        this.log(`${delivery.watch}: doręczono wybudzenie ${delivery.id}`);
+      } catch (error) {
+        delivery.attempts++;
+        delivery.error = message(error);
+        delivery.next = this.now() + backoff(delivery.attempts, 30_000);
+        this.log(
+          `${delivery.watch}: nie doręczono ${delivery.id} (${delivery.attempts}. próba): ${delivery.error}`,
+        );
+      }
+      await this.persist();
     }
   }
 }

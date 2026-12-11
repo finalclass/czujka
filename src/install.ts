@@ -9,13 +9,15 @@ export interface InstallOptions {
   dataDir: string;
   t3: string;
   configScript: string;
-  imapHosts: string[];
+  /** Pary host:port skrzynek (z kont w czujki.toml i z flagi --imap). */
+  endpoints: string[];
   start: boolean;
   /** Uruchamia polecenie; domyślnie Deno.Command, w testach atrapa. */
   exec?: (command: string, args: string[]) => Promise<void>;
 }
 
-export const DEFAULT_IMAP = ["imap.gmail.com", "imappro.zoho.eu"];
+export const JEV_ENDPOINT = "api.typesafe.ai:443";
+const ENDPOINT = /^[A-Za-z0-9.-]+:[0-9]{1,5}$/;
 const ENV = [
   "HOME",
   "XDG_DATA_HOME",
@@ -36,12 +38,12 @@ export function systemdQuote(arg: string): string {
 }
 
 export function denoArgs(o: InstallOptions): string[] {
-  const hosts = o.imapHosts.map((h) => {
-    if (!/^[A-Za-z0-9.-]+$/.test(h)) {
-      throw new Error(`Nieprawidłowy host IMAP: ${h}`);
+  for (const e of o.endpoints) {
+    if (!ENDPOINT.test(e)) {
+      throw new Error(`Nieprawidłowy adres host:port: ${e}`);
     }
-    return `${h}:993`;
-  });
+  }
+  const net = [...new Set([JEV_ENDPOINT, ...o.endpoints])];
   return [
     "run",
     "--no-prompt",
@@ -50,7 +52,7 @@ export function denoArgs(o: InstallOptions): string[] {
     `--config=${o.repo}/deno.json`,
     `--allow-read=${o.botsDir},${o.dataDir}`,
     `--allow-write=${o.dataDir}`,
-    `--allow-net=api.typesafe.ai:443,${hosts.join(",")}`,
+    `--allow-net=${net.join(",")}`,
     `--allow-run=${o.t3},${o.configScript}`,
     `--allow-env=${ENV.join(",")}`,
     `${o.repo}/src/main.ts`,
@@ -130,4 +132,19 @@ export async function install(o: InstallOptions): Promise<string> {
     await exec("systemctl", ["--user", "enable", "--now", "czujka.service"]);
   }
   return unit;
+}
+
+/** Pary host:port z `--allow-net` zapisanej jednostki; `undefined`, gdy jej nie ma. */
+export async function installedEndpoints(
+  unit: string,
+): Promise<string[] | undefined> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(unit);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
+  const match = /--allow-net=([^\s"]+)/.exec(text);
+  return match ? match[1].split(",") : [];
 }

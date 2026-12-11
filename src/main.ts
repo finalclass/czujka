@@ -1,10 +1,17 @@
 /** CLI: czujka demon | sprawdz | test | status | instaluj */
-import { parseBotFile, type Watch } from "./config.ts";
+import { parseBotFile, scanBots, type Watch } from "./config.ts";
 import { Daemon } from "./daemon.ts";
 import { runChain } from "./filters/filter.ts";
-import { DEFAULT_IMAP, install } from "./install.ts";
+import { install, installedEndpoints } from "./install.ts";
 import { clean, formatMessage } from "./message.ts";
-import { botsDir, configScript, dataDir, home, t3Path } from "./paths.ts";
+import {
+  botsDir,
+  configScript,
+  dataDir,
+  home,
+  t3Path,
+  unitPath,
+} from "./paths.ts";
 import { flotaSecrets, redact } from "./secrets.ts";
 import { StateStore } from "./state.ts";
 import { t3Waker } from "./wake.ts";
@@ -17,9 +24,11 @@ Polecenia:
   czujka test <czujki.toml> [--ostatnie N] [--czujka NAZWA]
                                                   ocenia ostatnie elementy; nikogo nie budzi
   czujka status                                   stan demona, czujek i kolejki wybudzeń
+  czujka porzuc <id>                              usuwa niedoręczone wybudzenie (przy zatrzymanym demonie)
   czujka demon                                    uruchamia demona (zwykle przez systemd)
-  czujka instaluj [--katalog DIR] [--bin DIR] [--imap HOST,HOST] [--bez-uruchamiania]
-                                                  zapisuje usługę systemd użytkownika
+  czujka instaluj [--katalog DIR] [--bin DIR] [--imap HOST:PORT,...] [--bez-uruchamiania]
+                                                  zapisuje usługę systemd użytkownika; dostęp
+                                                  sieciowy wylicza z kont w plikach czujki.toml
 `;
 
 function flags(
@@ -65,10 +74,14 @@ async function check(args: string[]): Promise<number> {
   if (positional.length !== 1) throw new Error("Podaj ścieżkę do czujki.toml.");
   const watches = loadFile(positional[0]);
   const secret = flotaSecrets(configScript());
+  const installed = await installedEndpoints(unitPath());
+  if (!installed) {
+    console.log("Usługa czujki nie jest zainstalowana (czujka instaluj).");
+  }
   let problems = 0;
   for (const watch of watches) {
     console.log(
-      `${watch.id}: ${watch.source.fingerprint}, co ${
+      `${watch.id}: ${watch.source.description}; wątek ${watch.thread}; co ${
         watch.intervalMs / 1000
       }s`,
     );
@@ -85,6 +98,7 @@ async function check(args: string[]): Promise<number> {
         );
       }
     }
+    problems += await checkNet(watch, installed);
     if (opts.has("--bez-t3")) continue;
     const result = await new Deno.Command(t3Path(), {
       args: ["thread", "show", watch.thread, "--messages", "1"],
@@ -103,6 +117,30 @@ async function check(args: string[]): Promise<number> {
   if (!watches.length) console.log("Plik nie zawiera czujek ([[czujka]]).");
   console.log(problems ? `Problemów: ${problems}.` : "Wszystko w porządku.");
   return problems ? 1 : 0;
+}
+
+/** Czy serwery czujki mieszczą się w `--allow-net` zainstalowanej usługi. */
+async function checkNet(
+  watch: Watch,
+  installed: string[] | undefined,
+): Promise<number> {
+  if (!installed) return 0;
+  let endpoints: string[];
+  try {
+    endpoints = await watch.source.endpoints();
+  } catch {
+    return 0; // brak klucza zgłoszono wyżej
+  }
+  const missing = endpoints.filter((e) => !installed.includes(e));
+  if (!missing.length) {
+    console.log("  ok    serwer w uprawnieniach usługi");
+    return 0;
+  }
+  console.log(
+    "  BŁĄD  serwer tego konta nie jest w uprawnieniach zainstalowanej usługi; " +
+      "ponów `czujka instaluj`, żeby demon mógł się z nim łączyć",
+  );
+  return 1;
 }
 
 async function test(args: string[]): Promise<number> {
@@ -142,6 +180,7 @@ async function test(args: string[]): Promise<number> {
         watchId: watch.id,
         deliveryId: "test",
         instruction: watch.instruction,
+        origin: watch.source.description,
         matches,
         notes: [],
       }));
@@ -151,8 +190,7 @@ async function test(args: string[]): Promise<number> {
 }
 
 async function status(): Promise<number> {
-  const store = new StateStore(dataDir());
-  const state = await store.load();
+  const state = await new StateStore(dataDir()).load(false);
   const beat = state.heartbeat ? Date.parse(state.heartbeat) : 0;
   const alive = Date.now() - beat < 3 * 60_000;
   console.log(
@@ -160,50 +198,111 @@ async function status(): Promise<number> {
       state.heartbeat ?? "brak"
     })`,
   );
+  if (state.dirError) console.log(`BŁĄD katalogu botów: ${state.dirError}`);
   for (const [bot, error] of Object.entries(state.files)) {
     console.log(`BŁĄD pliku ${bot}/czujki.toml: ${error}`);
   }
-  for (const [id, ws] of Object.entries(state.watches)) {
-    console.log(`${id}`);
+  // Konto i wątek z plików (bez sekretów): każdy bot może wskazać dowolne, więc warto patrzeć.
+  const noSecrets = () => Promise.reject(new Error("bez sekretów"));
+  const scans = await scanBots(botsDir(), { secret: noSecrets }).catch(
+    () => [],
+  );
+  const watches = new Map(
+    scans.flatMap((s) => s.watches).map((w) => [w.id, w]),
+  );
+  const ids = [...new Set([...watches.keys(), ...Object.keys(state.watches)])];
+  for (const id of ids.sort()) {
+    const ws = state.watches[id];
+    const watch = watches.get(id);
+    console.log(id);
+    if (watch) {
+      console.log(`  ${watch.source.description}; wątek ${watch.thread}`);
+    }
     console.log(
-      `  ostatni przebieg: ${ws.lastRun ?? "—"}, ostatnie wybudzenie: ${
-        ws.lastWake ?? "—"
+      `  ostatni przebieg: ${ws?.lastRun ?? "—"}, ostatnie wybudzenie: ${
+        ws?.lastWake ?? "—"
       }`,
     );
     console.log(
-      `  następny: ${ws.next ? new Date(ws.next).toISOString() : "zaraz"}`,
+      `  następny: ${ws?.next ? new Date(ws.next).toISOString() : "zaraz"}`,
     );
-    if (ws.error) console.log(`  błąd (${ws.failures}× z rzędu): ${ws.error}`);
+    if (ws?.error) {
+      console.log(`  błąd (${ws.failures}× z rzędu): ${ws.error}`);
+    }
   }
   for (const d of state.deliveries) {
     console.log(
-      `Wybudzenie ${d.id} dla ${d.watch} czeka (prób: ${d.attempts})${
+      `Wybudzenie ${d.id} dla ${d.watch} czeka od ${
+        new Date(d.created).toISOString()
+      } (prób: ${d.attempts}, następna: ${new Date(d.next).toISOString()})${
         d.error ? `: ${d.error}` : ""
       }`,
     );
   }
-  if (!Object.keys(state.watches).length && !Object.keys(state.files).length) {
+  if (state.deliveries.length) {
+    console.log(
+      "Demon ponawia bez końca. Porzucić: zatrzymaj usługę, potem `czujka porzuc <id>`.",
+    );
+  }
+  if (!ids.length && !Object.keys(state.files).length) {
     console.log("Brak czujek.");
   }
   return 0;
 }
 
-async function daemon(): Promise<number> {
+/** Blokada demona; `undefined`, gdy trzyma ją działający demon. */
+async function tryLock(ms: number): Promise<Deno.FsFile | undefined> {
   const dir = dataDir();
   await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
   const lock = await Deno.open(`${dir}/czujka.lock`, {
     create: true,
     write: true,
   });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let gaveUp = false;
+  const pending = lock.lock(true).then(() => {
+    if (!gaveUp) return true;
+    // Spóźnione przejęcie po rezygnacji: od razu oddać blokadę.
+    lock.close();
+    return false;
+  });
   const locked = await Promise.race([
-    lock.lock(true).then(() => true),
-    new Promise<boolean>((r) => setTimeout(() => r(false), 3_000)),
+    pending,
+    new Promise<boolean>((r) => (timer = setTimeout(() => r(false), ms))),
   ]);
-  if (!locked) {
+  clearTimeout(timer);
+  if (!locked) gaveUp = true;
+  return locked ? lock : undefined;
+}
+
+async function abandon(args: string[]): Promise<number> {
+  const { positional } = flags(args);
+  if (positional.length !== 1) throw new Error("Podaj ID wybudzenia.");
+  const lock = await tryLock(1_000);
+  if (!lock) {
+    throw new Error(
+      "Demon działa. Zatrzymaj usługę (systemctl --user stop czujka), potem ponów.",
+    );
+  }
+  const store = new StateStore(dataDir());
+  const state = await store.load(false);
+  const left = state.deliveries.filter((d) => d.id !== positional[0]);
+  if (left.length === state.deliveries.length) {
+    throw new Error(`Nie ma wybudzenia ${positional[0]}.`);
+  }
+  state.deliveries = left;
+  await store.save(state);
+  console.log(`Porzucono wybudzenie ${positional[0]}.`);
+  return 0;
+}
+
+async function daemon(): Promise<number> {
+  const lock = await tryLock(3_000);
+  if (!lock) {
     console.error("Czujka już działa (blokada zajęta).");
     return 2;
   }
-  const controller = new AbortController();
+  const dir = dataDir();
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     Deno.addSignalListener(signal, () => {
       console.log(`czujka: ${signal}, koniec`);
@@ -216,7 +315,7 @@ async function daemon(): Promise<number> {
     store: new StateStore(dir),
     wake: t3Waker(t3Path()),
     deps: { secret },
-  }).run(controller.signal);
+  }).run(new AbortController().signal);
   return 0;
 }
 
@@ -224,6 +323,31 @@ async function installCmd(args: string[]): Promise<number> {
   const { opts } = flags(args);
   const repo = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
   const imap = opts.get("--imap");
+  const endpoints = new Set(
+    typeof imap === "string" ? imap.split(",").filter(Boolean) : [],
+  );
+  const secret = flotaSecrets(configScript());
+  for (const scan of await scanBots(botsDir(), { secret })) {
+    if (scan.error) {
+      console.log(`Pominięto ${scan.path}: ${redact(scan.error)}`);
+    }
+    for (const watch of scan.watches) {
+      try {
+        for (const e of await watch.source.endpoints()) endpoints.add(e);
+      } catch (error) {
+        console.log(
+          `Pominięto ${watch.id}: ${
+            redact(error instanceof Error ? error.message : String(error))
+          }`,
+        );
+      }
+    }
+  }
+  if (!endpoints.size) {
+    console.log(
+      "Uwaga: żadna czujka nie wskazuje skrzynki; po dodaniu czujek ponów `czujka instaluj`.",
+    );
+  }
   const unit = await install({
     repo,
     unitDir: String(opts.get("--katalog") ?? `${home()}/.config/systemd/user`),
@@ -233,12 +357,12 @@ async function installCmd(args: string[]): Promise<number> {
     dataDir: dataDir(),
     t3: t3Path(),
     configScript: configScript(),
-    imapHosts: typeof imap === "string"
-      ? imap.split(",").filter(Boolean)
-      : DEFAULT_IMAP,
+    endpoints: [...endpoints],
     start: !opts.has("--bez-uruchamiania"),
   });
-  console.log(`Zapisano ${unit}.`);
+  console.log(
+    `Zapisano ${unit} (serwerów poczty w uprawnieniach: ${endpoints.size}).`,
+  );
   if (opts.has("--bez-uruchamiania")) {
     console.log("Usługi nie uruchomiono (--bez-uruchamiania).");
   }
@@ -256,6 +380,8 @@ export async function main(args: string[]): Promise<number> {
       return await test(rest);
     case "status":
       return await status();
+    case "porzuc":
+      return await abandon(rest);
     case "instaluj":
       return await installCmd(rest);
     case undefined:

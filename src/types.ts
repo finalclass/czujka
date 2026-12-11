@@ -8,6 +8,10 @@ export interface Item {
   fields: Record<string, string>;
   /** Treść do filtrów; nigdy nie trafia do bota ani do stanu. */
   text: string;
+  /** Treść niepełna (ucięta przy pobieraniu albo dekodowaniu). */
+  incomplete?: boolean;
+  /** Elementu nie udało się odczytać; idzie do bota bez oceny filtrów. */
+  problem?: string;
 }
 
 export interface PollResult {
@@ -18,22 +22,36 @@ export interface PollResult {
   notes: string[];
   /** Czy źródło ma jeszcze kolejne elementy ponad limit. */
   more: boolean;
+  /** Skąd są elementy, np. konto, folder, UIDVALIDITY (bez sekretów). */
+  origin?: string;
+  /** Przebieg przerwany w połowie: `items` i `cursor` obejmują ukończoną część. */
+  error?: string;
 }
 
 export interface Source {
-  /** Zmienia się, gdy zmienia się to, co źródło obserwuje (wtedy nowy punkt startowy). */
-  readonly fingerprint: string;
+  /** Opis do logu i statusu, bez sekretów, np. `poczta: konto x, folder INBOX`. */
+  readonly description: string;
+  /**
+   * Nowe elementy po kursorze. Kursor należy do źródła: źródło samo wykrywa,
+   * że nie pasuje (inna skrzynka, przerwana ciągłość), i wtedy dodaje notatkę.
+   */
   poll(cursor: unknown, limit: number): Promise<PollResult>;
   /** Ostatnie elementy, tylko do `czujka test`; nie zmienia stanu. */
   recent(count: number): Promise<Item[]>;
+  /** Pary host:port, z którymi źródło się łączy (do uprawnień usługi). */
+  endpoints(): Promise<string[]>;
 }
 
 export interface Verdict {
   pass: boolean;
   /** Krótki opis do wiadomości i logu, bez treści elementu. */
   label: string;
-  /** Filtr nie mógł ocenić elementu; element przechodzi dalej. */
-  unavailable?: boolean;
+  /** Uwaga do wiadomości, gdy element przepuszczono bez pełnej oceny. */
+  note?: string;
+  /** Ocena opierała się na treści (nie tylko na nagłówkach). */
+  usedText?: boolean;
+  /** Filtr widział tylko część treści. */
+  truncated?: boolean;
 }
 
 export interface Filter {

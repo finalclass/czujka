@@ -24,6 +24,7 @@ export function flotaSecrets(
   script: string,
   ttlMs = 5 * 60_000,
   now = () => Date.now(),
+  timeoutMs = 15_000,
 ): SecretReader {
   const cache = new Map<string, { value: string; at: number }>();
   return async (key) => {
@@ -33,16 +34,25 @@ export function flotaSecrets(
     const hit = cache.get(key);
     if (hit && now() - hit.at < ttlMs) return hit.value;
     let output: Deno.CommandOutput;
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
       output = await new Deno.Command(script, {
         args: [key],
         stdin: "null",
         stdout: "piped",
         stderr: "null",
+        signal,
       }).output();
     } catch {
       throw new Error(
-        `Nie można uruchomić skryptu config.ts Floty (${script}).`,
+        signal.aborted
+          ? `Przekroczono czas odczytu klucza ${key} z config.toml Floty.`
+          : `Nie można uruchomić skryptu config.ts Floty (${script}).`,
+      );
+    }
+    if (signal.aborted) {
+      throw new Error(
+        `Przekroczono czas odczytu klucza ${key} z config.toml Floty.`,
       );
     }
     // stderr celowo pomijamy; błąd mówi tylko o nazwie klucza.

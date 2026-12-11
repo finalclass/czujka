@@ -21,6 +21,8 @@ export interface Watch {
   source: Source;
   filters: Filter[];
   secretKeys: string[];
+  /** Zmienia się razem z konfiguracją czujki (wykrywa zmianę w trakcie przebiegu). */
+  signature: string;
 }
 
 export type Deps = SourceDeps & FilterDeps;
@@ -109,5 +111,44 @@ function parseWatch(
     source: built.source,
     filters: filterList,
     secretKeys: [...built.secretKeys, ...(usesJev ? [JEV_KEY] : [])],
+    signature: JSON.stringify(r),
   };
+}
+
+export interface BotScan {
+  bot: string;
+  path: string;
+  watches: Watch[];
+  error?: string;
+}
+
+/** Wszystkie pliki czujki.toml w katalogu botów (do instaluj, sprawdz, status). */
+export async function scanBots(dir: string, deps: Deps): Promise<BotScan[]> {
+  const out: BotScan[] = [];
+  const names: string[] = [];
+  for await (const entry of Deno.readDir(dir)) {
+    if (!entry.name.startsWith(".") && !entry.isFile) names.push(entry.name);
+  }
+  for (const bot of names.sort()) {
+    const path = `${dir}/${bot}/czujki.toml`;
+    let text: string;
+    try {
+      text = await Deno.readTextFile(path);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) continue;
+      out.push({ bot, path, watches: [], error: String(error) });
+      continue;
+    }
+    try {
+      out.push({ bot, path, watches: parseBotFile(bot, text, deps) });
+    } catch (error) {
+      out.push({
+        bot,
+        path,
+        watches: [],
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return out;
 }

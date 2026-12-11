@@ -1,5 +1,16 @@
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { MailSource, parseMailConfig } from "./mail.ts";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import {
+  type MailCursor,
+  MailSource,
+  parseMailConfig,
+  TIMEOUTS,
+} from "./mail.ts";
 import { ConfigError } from "../types.ts";
 import { FakeImap, mail } from "../testing/fakes.ts";
 
@@ -14,7 +25,11 @@ const secret = (key: string) =>
     ? Promise.resolve(values[key])
     : Promise.reject(new Error(`Brak klucza ${key}`));
 
-function source(server: FakeImap, extra: Record<string, unknown> = {}) {
+function source(
+  server: FakeImap,
+  extra: Record<string, unknown> = {},
+  timeouts = TIMEOUTS,
+) {
   const hosts: string[] = [];
   const src = new MailSource(
     parseMailConfig({ typ: "poczta", konto: "przyklad.mail", ...extra }),
@@ -23,9 +38,14 @@ function source(server: FakeImap, extra: Record<string, unknown> = {}) {
       hosts.push(`${host}:${port}`);
       return Promise.resolve(server.conn());
     },
+    timeouts,
+    () => NOW,
   );
   return { src, hosts };
 }
+
+const NOW = Date.parse("2026-12-10T12:00:00Z");
+const cursorOf = (r: { cursor: unknown }) => r.cursor as MailCursor;
 
 Deno.test("poczta: pierwszy przebieg ustawia punkt startowy, potem tylko nowe maile", async () => {
   const server = new FakeImap();
@@ -33,8 +53,16 @@ Deno.test("poczta: pierwszy przebieg ustawia punkt startowy, potem tylko nowe ma
   const { src, hosts } = source(server);
   const first = await src.poll(undefined, 50);
   assertEquals(first.items, []);
-  assertEquals(first.cursor, { uidvalidity: "100", uid: 10 });
+  assertEquals(first.notes, []);
+  const c = cursorOf(first);
+  assertEquals([c.uidvalidity, c.uid, c.checked], [
+    "100",
+    10,
+    "2026-12-10T12:00:00.000Z",
+  ]);
+  assert(/^[0-9a-f]{16}$/.test(c.mailbox), "skrót, nie jawny adres");
   assertEquals(hosts, ["imap.example.com:993"]);
+  assertEquals(await src.endpoints(), ["imap.example.com:993"]);
 
   server.add(
     11,
@@ -51,7 +79,13 @@ Deno.test("poczta: pierwszy przebieg ustawia punkt startowy, potem tylko nowe ma
   assertEquals(it.fields.temat, "Nowy");
   assertEquals(it.fields.od_adres, "biuro@parafia.example");
   assertEquals(it.text.trim(), "treść");
-  assertEquals(second.cursor, { uidvalidity: "100", uid: 11 });
+  assertEquals(it.incomplete, undefined);
+  assertEquals(
+    second.origin,
+    "poczta: konto przyklad.mail, folder INBOX, UIDVALIDITY 100",
+  );
+  assertEquals(cursorOf(second).uid, 11);
+  assertEquals(cursorOf(second).seen.length, 1);
   assertEquals((await src.poll(second.cursor, 50)).items, []);
   assert(!server.commands.some((c) => /SELECT|STORE/.test(c)), "tylko odczyt");
 });
@@ -70,16 +104,107 @@ Deno.test("poczta: start_uid, limit i more", async () => {
   assertEquals(rest.more, false);
 });
 
-Deno.test("poczta: zmiana UIDVALIDITY daje notatkę i nowy punkt startowy", async () => {
+Deno.test("poczta: nowe UIDVALIDITY – uwaga i nadrabianie bez powtórek po Message-ID", async () => {
+  const server = new FakeImap();
+  const { src } = source(server);
+  const start = await src.poll(undefined, 50);
+  server.add(1, mail({ subject: "A", id: "a" }));
+  server.add(2, mail({ subject: "B", id: "b" }));
+  const seen = await src.poll(start.cursor, 50);
+  assertEquals(seen.items.length, 2);
+  // Serwer przenumerował folder; C przyszło w czasie przerwy.
+  server.messages.clear();
+  server.uidvalidity = "200";
+  server.add(10, mail({ subject: "A", id: "a" }));
+  server.add(11, mail({ subject: "B", id: "b" }));
+  server.add(12, mail({ subject: "C", id: "c" }));
+  const result = await src.poll(seen.cursor, 50);
+  assertEquals(result.items.map((i) => i.fields.temat), ["C"]);
+  assertEquals(result.notes.length, 1);
+  assert(result.notes[0].startsWith("Ciągłość przerwana"), result.notes[0]);
+  assert(server.commands.includes("UID SEARCH SINCE 9-Dec-2026"));
+  assertEquals(cursorOf(result).uidvalidity, "200");
+  assertEquals(cursorOf(result).uid, 12);
+});
+
+Deno.test("poczta: inna skrzynka (zmiana konta lub folderu) – uwaga i nowy punkt startowy", async () => {
   const server = new FakeImap();
   server.add(3, mail({}));
-  const { src } = source(server);
-  server.uidvalidity = "200";
-  const result = await src.poll({ uidvalidity: "100", uid: 50 }, 50);
+  const { src } = source(server, { folder: "Archiwum" });
+  const old = {
+    ...(await source(server).src.poll(undefined, 5)).cursor as MailCursor,
+  };
+  const result = await src.poll(old, 50);
   assertEquals(result.items, []);
-  assertEquals(result.cursor, { uidvalidity: "200", uid: 3 });
   assertEquals(result.notes.length, 1);
-  assert(result.notes[0].startsWith("Ciągłość przerwana"));
+  assertStringIncludes(result.notes[0], "inną skrzynkę lub folder");
+  assert(cursorOf(result).mailbox !== old.mailbox);
+  assertEquals(cursorOf(result).uid, 3);
+});
+
+Deno.test("poczta: utracony albo nieczytelny kursor – uwaga i nadrabianie, nigdy cichy reset", async () => {
+  const server = new FakeImap();
+  server.add(4, mail({ subject: "W przerwie" }));
+  const { src } = source(server);
+  for (const cursor of [{ checked: "2026-12-08T10:00:00Z" }, { uid: "zły" }]) {
+    const result = await src.poll(cursor, 50);
+    assertEquals(result.items.map((i) => i.fields.temat), ["W przerwie"]);
+    assertStringIncludes(result.notes[0], "brak poprawnego zapisanego punktu");
+  }
+  assert(server.commands.includes("UID SEARCH SINCE 7-Dec-2026"));
+});
+
+Deno.test("poczta: zła encja HTML nie blokuje skrzynki", async () => {
+  const server = new FakeImap();
+  const { src } = source(server);
+  const start = await src.poll(undefined, 5);
+  server.add(
+    1,
+    mail({
+      subject: "HTML",
+      extra: "Content-Type: text/html; charset=utf-8",
+      body: "<p>a &#99999999; b &#xD800; c &#x41;</p>",
+    }),
+  );
+  const result = await src.poll(start.cursor, 5);
+  assertEquals(result.items[0].text, "a &#99999999; b &#xD800; c A");
+});
+
+Deno.test("poczta: treść ponad limit oznaczona jako niepełna", async () => {
+  const server = new FakeImap();
+  const { src } = source(server);
+  const start = await src.poll(undefined, 5);
+  server.add(1, mail({ body: "x".repeat(100_100) }));
+  const result = await src.poll(start.cursor, 5);
+  assertEquals(result.items[0].incomplete, true);
+});
+
+Deno.test("poczta: zawieszony serwer – limit czasu na mail, ukończona część porcji zatwierdzona", async () => {
+  const server = new FakeImap();
+  const fast = { connect: 200, login: 200, command: 200, mail: 200 };
+  const { src } = source(server, {}, fast);
+  const start = await src.poll(undefined, 5);
+  server.add(1, mail({ subject: "Jeden" }));
+  server.add(2, mail({ subject: "Dwa" }));
+  server.hang.add(2);
+  const result = await src.poll(start.cursor, 5);
+  assertEquals(result.items.map((i) => i.fields.temat), ["Jeden"]);
+  assertEquals(cursorOf(result).uid, 1);
+  assert(result.more);
+  assertStringIncludes(result.error!, "Przekroczono czas");
+  // Pierwszy mail porcji wisi: nic nie ukończono, więc błąd.
+  await assertRejects(
+    () => src.poll(result.cursor, 5),
+    Error,
+    "Przekroczono czas",
+  );
+  const never = new MailSource(
+    parseMailConfig({ typ: "poczta", konto: "przyklad.mail" }),
+    secret,
+    () => new Promise(() => {}),
+    fast,
+  );
+  await assertRejects(() => never.poll(undefined, 5), Error, "łączenia");
 });
 
 Deno.test("poczta: recent nie zmienia kursora, błędy nie zawierają hasła", async () => {

@@ -13,7 +13,7 @@ Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez system
     dataDir: "/home/u/.local/share/czujka",
     t3: "/home/u/.local/bin/t3",
     configScript: "/home/u/.agents/skills/config/config.ts",
-    imapHosts: ["imap.gmail.com"],
+    endpoints: ["imap.gmail.com:993", "imap.example.com:143"],
     start: false,
     exec: (cmd: string, args: string[]) => {
       calls.push([cmd, ...args]);
@@ -24,7 +24,7 @@ Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez system
   const text = await Deno.readTextFile(unit);
   assertStringIncludes(
     text,
-    "--allow-net=api.typesafe.ai:443,imap.gmail.com:993",
+    "--allow-net=api.typesafe.ai:443,imap.gmail.com:993,imap.example.com:143",
   );
   assertStringIncludes(
     text,

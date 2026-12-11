@@ -2,15 +2,23 @@
 import type { ByteConn } from "../imap.ts";
 import type { Item, PollResult, Source } from "../types.ts";
 
+let mailCounter = 0;
+
 export function mail(
-  o: { from?: string; subject?: string; body?: string; extra?: string },
+  o: {
+    from?: string;
+    subject?: string;
+    body?: string;
+    extra?: string;
+    id?: string;
+  },
 ): string {
   return [
     `From: ${o.from ?? "Nadawca <nadawca@example.com>"}`,
     "To: odbiorca@example.org",
     `Subject: ${o.subject ?? "Temat"}`,
     "Date: Thu, 10 Dec 2026 10:00:00 +0000",
-    "Message-ID: <id@example.com>",
+    `Message-ID: <${o.id ?? `m${++mailCounter}`}@example.com>`,
     "MIME-Version: 1.0",
     o.extra ?? "Content-Type: text/plain; charset=utf-8",
     "",
@@ -26,6 +34,8 @@ export class FakeImap {
   commands: string[] = [];
   /** Kawałki odczytu (sprawdza składanie literałów z wielu odczytów). */
   chunk = 7;
+  /** UID-y, przy których pobraniu serwer milknie (test limitów czasu). */
+  hang = new Set<number>();
 
   add(uid: number, raw: string): void {
     this.messages.set(uid, raw);
@@ -36,6 +46,8 @@ export class FakeImap {
     let out: Uint8Array = enc.encode("* OK fake IMAP ready\r\n");
     let pending = "";
     let closed = false;
+    let stalled = false;
+    const waiters: ((n: null) => void)[] = [];
     const push = (data: Uint8Array) => {
       const merged = new Uint8Array(out.length + data.length);
       merged.set(out);
@@ -69,6 +81,10 @@ export class FakeImap {
         (m = /^UID FETCH (\d+) \(UID BODY\.PEEK\[\]<0\.(\d+)>\)$/.exec(cmd))
       ) {
         const raw = this.messages.get(Number(m[1]));
+        if (this.hang.has(Number(m[1]))) {
+          stalled = true;
+          return;
+        }
         if (raw !== undefined) {
           const bytes = enc.encode(raw).slice(0, Number(m[2]));
           reply(`* 1 FETCH (UID ${m[1]} BODY[]<0> {${bytes.length}}\r\n`);
@@ -82,6 +98,9 @@ export class FakeImap {
     return {
       read: (buffer) => {
         if (closed) return Promise.resolve(null);
+        if (!out.length && stalled) {
+          return new Promise<null>((r) => waiters.push(r));
+        }
         if (!out.length) return Promise.resolve(null);
         const n = Math.min(buffer.length, out.length, this.chunk);
         buffer.set(out.subarray(0, n));
@@ -99,6 +118,7 @@ export class FakeImap {
       },
       close: () => {
         closed = true;
+        for (const wake of waiters.splice(0)) wake(null);
       },
     };
   }
@@ -111,7 +131,11 @@ export class FakeSource implements Source {
   error: Error | undefined;
   polls = 0;
 
-  constructor(readonly fingerprint = "atrapa") {}
+  constructor(readonly description = "atrapa") {}
+
+  endpoints(): Promise<string[]> {
+    return Promise.resolve([]);
+  }
 
   poll(cursor: unknown, limit: number): Promise<PollResult> {
     this.polls++;

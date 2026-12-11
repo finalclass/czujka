@@ -38,14 +38,47 @@ export interface ChainResult {
   verdicts: Verdict[];
 }
 
-/** Sprawdza element kolejnymi filtrami; kończy na pierwszym, który go odrzuci. */
+/**
+ * Sprawdza element kolejnymi filtrami; kończy na pierwszym, który go odrzuci.
+ * W razie wątpliwości przepuszcza: lepiej zbędne wybudzenie niż przeoczony element.
+ */
 export async function runChain(
   filters: Filter[],
   item: Item,
 ): Promise<ChainResult> {
+  if (item.problem) {
+    return {
+      pass: true,
+      verdicts: [{
+        pass: true,
+        label: "nie udało się ocenić",
+        note: `nie udało się ocenić (${item.problem}); sprawdź sam`,
+      }],
+    };
+  }
   const verdicts: Verdict[] = [];
   for (const filter of [...filters].sort((a, b) => a.cost - b.cost)) {
-    const verdict = await filter.check(item);
+    let verdict: Verdict;
+    try {
+      verdict = await filter.check(item);
+    } catch {
+      verdict = {
+        pass: true,
+        label: "błąd filtra",
+        note: "nie udało się ocenić (błąd filtra); sprawdź sam",
+      };
+    }
+    if (
+      !verdict.pass && verdict.usedText &&
+      (item.incomplete || verdict.truncated)
+    ) {
+      verdict = {
+        ...verdict,
+        pass: true,
+        label: `${verdict.label} → przepuszczony`,
+        note: "treść niepełna, filtr mógł się pomylić; sprawdź sam",
+      };
+    }
     verdicts.push(verdict);
     if (!verdict.pass) return { pass: false, verdicts };
   }

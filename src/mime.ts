@@ -4,6 +4,8 @@ export interface ParsedMail {
   headers: Map<string, string>;
   text: string;
   attachments: string[];
+  /** Tekst ucięty do limitu. */
+  truncated: boolean;
 }
 
 interface Part {
@@ -25,6 +27,7 @@ export function parseMail(bytes: Uint8Array): ParsedMail {
     headers: root.headers,
     text: text.slice(0, MAX_TEXT),
     attachments,
+    truncated: text.length > MAX_TEXT,
   };
 }
 
@@ -147,7 +150,7 @@ function transferDecode(body: string, encoding = ""): Uint8Array {
   const enc = encoding.trim().toLowerCase();
   if (enc === "base64") {
     try {
-      return latin1Bytes(atob(body.replace(/[^A-Za-z0-9+/=]/g, "")));
+      return latin1Bytes(atob(base64Tolerant(body)));
     } catch {
       return new Uint8Array();
     }
@@ -199,14 +202,30 @@ export function htmlToText(html: string): string {
     .replace(/<br\s*\/?>|<\/(p|div|li|tr|h[1-6])>/gi, "\n")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#(x[0-9a-f]+|\d+);/gi, (all, n: string) => {
+      const code = n[0].toLowerCase() === "x"
+        ? parseInt(n.slice(1), 16)
+        : Number(n);
+      const valid = code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff);
+      return valid ? String.fromCodePoint(code) : all;
+    })
+    .replace(/&amp;/gi, "&")
     .replace(/[ \t]+/g, " ")
     .replace(/\n\s*\n+/g, "\n\n")
     .trim();
+}
+
+/** Base64 z uciętego maila: dekoduje tyle pełnych znaków, ile się da. */
+export function base64Tolerant(body: string): string {
+  const clean = body.replace(/[^A-Za-z0-9+/]/g, "");
+  const usable = clean.slice(
+    0,
+    clean.length - (clean.length % 4 === 1 ? 1 : 0),
+  );
+  return usable.padEnd(Math.ceil(usable.length / 4) * 4, "=");
 }
 
 function latin1(bytes: Uint8Array): string {

@@ -37,7 +37,10 @@ Deno.test("config: przykład się wczytuje", () => {
     "przyklad.mail.imap_port",
     "fc.jev.api_key",
   ]);
-  assertEquals(w.source.fingerprint, "poczta:przyklad.mail:INBOX");
+  assertEquals(
+    w.source.description,
+    "poczta: konto przyklad.mail, folder INBOX",
+  );
 });
 
 Deno.test("config: czytelne błędy", () => {

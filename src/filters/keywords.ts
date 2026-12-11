@@ -81,6 +81,7 @@ export class KeywordFilter implements Filter {
         return Promise.resolve({
           pass: false,
           label: `slowa: brak trafienia w ${name}`,
+          usedText: name === "slowa",
         });
       }
       hits.push(`${name}: „${hit}”`);

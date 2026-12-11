@@ -1,7 +1,10 @@
-/** Stan demona w jednym pliku JSON, zapisywany atomowo (plik tymczasowy + rename). */
+/**
+ * Stan demona w jednym pliku JSON, zapisywany atomowo (plik tymczasowy + rename).
+ * Poprzednia wersja zostaje jako `stan.prev.json`; z niej demon wstaje, gdy bieżąca jest zła.
+ */
 
 export interface WatchState {
-  fingerprint: string;
+  /** Kursor źródła; jego poprawność sprawdza samo źródło. */
   cursor: unknown;
   lastRun?: string;
   lastWake?: string;
@@ -12,9 +15,10 @@ export interface WatchState {
 }
 
 export interface Delivery {
+  /** Wyliczony z treści: powtórzony przebieg daje to samo ID. */
   id: string;
   watch: string;
-  thread: string;
+  /** Już zredagowana treść wybudzenia. */
   text: string;
   created: number;
   attempts: number;
@@ -28,44 +32,145 @@ export interface State {
   deliveries: Delivery[];
   /** Błędy plików czujki.toml, klucz: katalog bota. */
   files: Record<string, string>;
+  /** Błąd odczytu katalogu botów. */
+  dirError?: string;
   heartbeat?: string;
+  /** Stan był uszkodzony i zaczęto od nowa; czas ostatniego znanego zapisu (ISO). */
+  lost?: string;
 }
 
 export function emptyState(): State {
   return { version: 1, watches: {}, deliveries: [], files: {} };
 }
 
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+const isNumber = (v: unknown) => typeof v === "number" && Number.isFinite(v);
+const optString = (v: unknown) => v === undefined || typeof v === "string";
+
+function validWatch(v: unknown): boolean {
+  return isObject(v) && "cursor" in v && isNumber(v.next) &&
+    Number.isSafeInteger(v.failures) && optString(v.lastRun) &&
+    optString(v.lastWake) && optString(v.error);
+}
+
+function validDelivery(v: unknown): boolean {
+  return isObject(v) && typeof v.id === "string" &&
+    typeof v.watch === "string" && typeof v.text === "string" &&
+    isNumber(v.created) && Number.isSafeInteger(v.attempts) &&
+    isNumber(v.next) && optString(v.error);
+}
+
+/** Pełne sprawdzenie kształtu; rzuca przy pierwszej niezgodności. */
+export function validateState(value: unknown): State {
+  if (!isObject(value) || value.version !== 1) {
+    throw new Error("nieznana wersja stanu");
+  }
+  const { watches, deliveries, files } = value;
+  if (!isObject(watches) || !Object.values(watches).every(validWatch)) {
+    throw new Error("zły kształt czujek");
+  }
+  if (!Array.isArray(deliveries) || !deliveries.every(validDelivery)) {
+    throw new Error("zły kształt kolejki wybudzeń");
+  }
+  if (
+    !isObject(files) ||
+    !Object.values(files).every((e) => typeof e === "string")
+  ) {
+    throw new Error("zły kształt błędów plików");
+  }
+  if (
+    !optString(value.heartbeat) || !optString(value.lost) ||
+    !optString(value.dirError)
+  ) {
+    throw new Error("zły kształt pól ogólnych");
+  }
+  return value as unknown as State;
+}
+
 export class StateStore {
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(readonly dir: string) {}
+  constructor(
+    readonly dir: string,
+    private readonly log: (line: string) => void = (l) => console.error(l),
+  ) {}
 
   get path(): string {
     return `${this.dir}/stan.json`;
   }
 
-  async load(): Promise<State> {
-    let text: string;
-    try {
-      text = await Deno.readTextFile(this.path);
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) return emptyState();
-      throw error;
-    }
-    const state = JSON.parse(text) as State;
-    if (state?.version !== 1) {
-      throw new Error(`Nieznana wersja stanu w ${this.path}.`);
-    }
-    return { ...emptyState(), ...state };
+  get previous(): string {
+    return `${this.dir}/stan.prev.json`;
   }
 
-  /** Zapisy idą po kolei; każdy zapisuje cały stan naraz. */
+  /**
+   * Bieżący plik, a gdy zły – poprzedni. Gdy oba złe: odkłada je na bok i zwraca
+   * pusty stan z polem `lost`, żeby demon wybudził boty z uwagą. Nigdy cichy reset.
+   */
+  async load(repair = true): Promise<State> {
+    const problems: string[] = [];
+    let missing = 0;
+    for (const path of [this.path, this.previous]) {
+      let text: string;
+      try {
+        text = await Deno.readTextFile(path);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) {
+          missing++;
+          continue;
+        }
+        throw error;
+      }
+      try {
+        const state = validateState(JSON.parse(text));
+        if (problems.length) {
+          this.log(`czujka: ${problems.join("; ")}; użyto ${path}`);
+        }
+        return state;
+      } catch (error) {
+        problems.push(
+          `zły plik stanu ${path}: ${
+            error instanceof Error ? error.message : error
+          }`,
+        );
+      }
+    }
+    if (missing === 2) return emptyState();
+    if (!repair) throw new Error(problems.join("; "));
+    let lost = 0;
+    const suffix = `zepsuty-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    for (const path of [this.path, this.previous]) {
+      try {
+        lost = Math.max(lost, (await Deno.stat(path)).mtime?.getTime() ?? 0);
+        await Deno.rename(path, `${path}.${suffix}`);
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    }
+    this.log(
+      `czujka: ${
+        problems.join("; ")
+      }; pliki odłożone jako *.${suffix}, start od nowa z uwagą o przerwanej ciągłości`,
+    );
+    return {
+      ...emptyState(),
+      lost: new Date(lost || Date.now() - 86_400_000).toISOString(),
+    };
+  }
+
+  /** Zapisy idą po kolei; każdy zapisuje cały stan naraz (treść ustalona w chwili wywołania). */
   save(state: State): Promise<void> {
     const text = JSON.stringify(state, null, 2) + "\n";
     const run = this.queue.then(async () => {
       await Deno.mkdir(this.dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.path}.tmp`;
       await Deno.writeTextFile(tmp, text, { mode: 0o600 });
+      try {
+        await Deno.rename(this.path, this.previous);
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
       await Deno.rename(tmp, this.path);
     });
     this.queue = run.catch(() => {});

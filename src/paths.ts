@@ -27,6 +27,12 @@ export function t3Path(): string {
   return env("CZUJKA_T3") ?? `${home()}/.local/bin/t3`;
 }
 
+/** Zainstalowana jednostka systemd (do sprawdzania uprawnień sieciowych). */
+export function unitPath(): string {
+  return env("CZUJKA_JEDNOSTKA") ??
+    `${home()}/.config/systemd/user/czujka.service`;
+}
+
 /** Skrypt skilla `config` Floty: pierwszy istniejący. */
 export function configScript(): string {
   const explicit = env("CZUJKA_FLOTA_CONFIG_TS");

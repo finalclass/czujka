@@ -97,7 +97,12 @@ Deno.test("jev: wysyła pola i treść z kluczem w nagłówku, ocenia progiem", 
     prog: 0.6,
   }, t.deps);
   const yes = await f.check(item(1, "Temat", "treść maila"));
-  assertEquals(yes, { pass: true, label: "jev: 0.80 (próg 0.6)" });
+  assertEquals(yes, {
+    pass: true,
+    label: "jev: 0.80 (próg 0.6)",
+    usedText: true,
+    truncated: false,
+  });
   assertEquals((await f.check(item(2, "Inny"))).pass, false);
   const req = t.requests[0];
   assertEquals(req.url, JEV_URL);
@@ -126,8 +131,8 @@ Deno.test("jev: 401 od razu niedostępny; awaria sieci po ok. 15 min; potem bez 
   );
   assertEquals(v, {
     pass: true,
-    unavailable: true,
     label: "jev: niedostępny (HTTP 401)",
+    note: "filtr był niedostępny, element przepuszczono bez pełnej oceny",
   });
   assertEquals(auth.sleeps, []);
 
@@ -137,12 +142,12 @@ Deno.test("jev: 401 od razu niedostępny; awaria sieci po ok. 15 min; potem bez 
   const net = jevDeps(Array(20).fill(failing));
   const f = buildFilter({ typ: "jev", kryteria: "x" }, net.deps);
   const down = await f.check(item(1, "a"));
-  assert(down.pass && down.unavailable);
+  assert(down.pass && down.note);
   assertEquals(down.label, "jev: niedostępny (błąd sieci)");
   const total = net.sleeps.reduce((a, b) => a + b, 0);
   assert(total >= 14 * 60_000 && total <= 16 * 60_000, `${total}`);
   const before = net.sleeps.length;
-  assert((await f.check(item(2, "b"))).unavailable);
+  assert((await f.check(item(2, "b"))).note);
   assertEquals(net.sleeps.length, before, "przez 15 min bez ponowień");
   net.advance(16 * 60_000);
   await f.check(item(3, "c"));
@@ -164,4 +169,40 @@ Deno.test("łańcuch: tani filtr pierwszy; model nie jest pytany, gdy słowa odr
     "slowa",
     "jev",
   ]);
+});
+
+Deno.test("łańcuch: nieczytelny element i błąd filtra przepuszczają z uwagą", async () => {
+  const broken = { ...item(1, ""), problem: "nie udało się odczytać maila" };
+  const throwing = {
+    cost: 1,
+    check: () => Promise.reject(new RangeError("Invalid code point")),
+  };
+  const a = await runChain([throwing], broken);
+  assert(a.pass);
+  assertStringIncludes(a.verdicts[0].note!, "nie udało się ocenić");
+  const b = await runChain([throwing], item(2, "x"));
+  assert(b.pass);
+  assertStringIncludes(b.verdicts[0].note!, "nie udało się ocenić");
+});
+
+Deno.test("łańcuch: treść niepełna – odrzucenie po treści zamienione na przepuszczenie z uwagą", async () => {
+  const f = buildFilter({ typ: "slowa", od: ["parafia"], slowa: ["zbiórka"] }, {
+    secret,
+  });
+  const incomplete = {
+    ...item(1, "x", "początek bez słowa"),
+    fields: { od: "parafia" },
+    incomplete: true,
+  };
+  const r = await runChain([f], incomplete);
+  assert(r.pass);
+  assertStringIncludes(r.verdicts[0].note!, "treść niepełna");
+  // Odrzucenie po nadawcy nie zależy od treści: zostaje.
+  const other = await runChain([f], { ...incomplete, fields: { od: "inny" } });
+  assert(!other.pass);
+  // Jev widzi tylko 16k znaków: niska ocena długiego maila też przepuszcza.
+  const net = jevDeps([score(0.1), score(0.1)]);
+  const jev = buildFilter({ typ: "jev", kryteria: "x" }, net.deps);
+  assert((await runChain([jev], item(2, "x", "y".repeat(20_000)))).pass);
+  assert(!(await runChain([jev], item(3, "x", "krótki"))).pass);
 });

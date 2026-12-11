@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { address, parseMail } from "./mime.ts";
+import { address, htmlToText, parseMail } from "./mime.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 
@@ -40,4 +40,19 @@ Deno.test("mime: multipart z base64, HTML jako zapas i nazwy załączników (RFC
   ].join("\r\n")));
   assertStringIncludes(parsed.text, "Cześć wszystkim");
   assertEquals(parsed.attachments, ["plan zajęć.pdf"]);
+});
+
+Deno.test("mime: złe encje i ucięte base64 nie rzucają, dają tyle tekstu, ile się da", () => {
+  assertEquals(
+    htmlToText("a &#99999999; b &#xD800; &#x142;"),
+    "a &#99999999; b &#xD800; ł",
+  );
+  const raw = [
+    "Content-Type: text/plain; charset=latin1",
+    "Content-Transfer-Encoding: base64",
+    "",
+    btoa("abcdefghij").slice(0, 9),
+  ].join("\r\n");
+  const mail = parseMail(new TextEncoder().encode(raw));
+  assertEquals(mail.text, "abcdef");
 });

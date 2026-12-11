@@ -89,6 +89,8 @@ export class JevFilter implements Filter {
         return {
           pass,
           label: `jev: ${score.toFixed(2)} (próg ${this.config.prog})`,
+          usedText: true,
+          truncated: item.text.length > TEXT_LIMIT,
         };
       } catch (error) {
         reason = error instanceof Error ? error.message : "nieznany błąd";
@@ -98,8 +100,8 @@ export class JevFilter implements Filter {
     this.downUntil = this.now() + 15 * 60_000;
     return {
       pass: true,
-      unavailable: true,
       label: `jev: niedostępny (${reason})`,
+      note: "filtr był niedostępny, element przepuszczono bez pełnej oceny",
     };
   }
 

@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { backoff, Daemon, ITEM_LIMIT } from "./daemon.ts";
+import { backoff, Daemon, deliveryId, ITEM_LIMIT } from "./daemon.ts";
 import { flotaSecrets } from "./secrets.ts";
-import { StateStore } from "./state.ts";
+import { type State, StateStore } from "./state.ts";
 import { fakeConfigScript, FakeImap, mail } from "./testing/fakes.ts";
 import type { Deps } from "./config.ts";
 
@@ -38,8 +38,20 @@ interface Env {
   logs: string[];
   clock: { now: number };
   wakeFails: { value: boolean };
-  jev: { status: number };
+  jev: { status: number; score?: number };
+  saveFails: { value: boolean };
+  gate: { wait?: Promise<void> };
   daemon: () => Promise<Daemon>;
+}
+
+class FlakyStore extends StateStore {
+  constructor(dir: string, private readonly fails: { value: boolean }) {
+    super(dir, () => {});
+  }
+  override save(state: State): Promise<void> {
+    if (this.fails.value) return Promise.reject(new Error("dysk pełny"));
+    return super.save(state);
+  }
 }
 
 async function setup(): Promise<Env> {
@@ -64,23 +76,29 @@ async function setup(): Promise<Env> {
     clock: { now: 1_000_000 },
     wakeFails: { value: false },
     jev: { status: 200 },
+    saveFails: { value: false },
+    gate: {},
     daemon: async () => {
       const deps: Deps = {
         secret: flotaSecrets(configTs),
-        connect: () => Promise.resolve(server.conn()),
+        connect: async () => {
+          await env.gate.wait;
+          return server.conn();
+        },
         sleep: () => Promise.resolve(),
         now: () => env.clock.now,
         fetch: () =>
           Promise.resolve(
             env.jev.status === 200
-              ? Response.json({ answers: { match: { noul: 0.9 } } })
+              ? Response.json({
+                answers: { match: { noul: env.jev.score ?? 0.9 } },
+              })
               : new Response("", { status: env.jev.status }),
           ),
       };
-      let n = 0;
       const d = new Daemon({
         botsDir: bots,
-        store: new StateStore(`${dir}/dane`),
+        store: new FlakyStore(`${dir}/dane`, env.saveFails),
         wake: (thread, text) => {
           if (env.wakeFails.value) {
             return Promise.reject(new Error("serwer T3 nie działa"));
@@ -91,7 +109,6 @@ async function setup(): Promise<Env> {
         deps,
         now: () => env.clock.now,
         log: (line) => env.logs.push(line),
-        newId: () => `id${++n}`,
       });
       await d.start();
       return d;
@@ -112,6 +129,12 @@ Deno.test("demon: punkt startowy bez budzenia, potem jedno wybudzenie na przebie
   const d = await env.daemon();
   await d.tick();
   assertEquals(env.woken, []);
+  assert(
+    env.logs.includes(
+      "czujka: alfa/maile → poczta: konto przyklad.mail, folder INBOX; wątek bot-alfa",
+    ),
+    "log z kontem i wątkiem przy wczytaniu",
+  );
   env.server.add(2, mail({ subject: "Pierwszy" }));
   env.server.add(3, mail({ subject: "Drugi" }));
   await d.tick();
@@ -121,7 +144,11 @@ Deno.test("demon: punkt startowy bez budzenia, potem jedno wybudzenie na przebie
   assertEquals(env.woken.length, 1);
   const { thread, text } = env.woken[0];
   assertEquals(thread, "bot-alfa");
-  assertStringIncludes(text, "[czujka] alfa/maile\nDostawa: id1");
+  assert(/^\[czujka\] alfa\/maile\nDostawa: [0-9a-f]{16}\n/.test(text), text);
+  assertStringIncludes(
+    text,
+    "Źródło: poczta: konto przyklad.mail, folder INBOX, UIDVALIDITY 100",
+  );
   assertStringIncludes(text, "1. UID 2");
   assertStringIncludes(text, "2. UID 3");
   later(env);
@@ -256,6 +283,14 @@ Deno.test("demon: błąd źródła z backoffem; sekrety nie trafiają do logu an
   const d = await env.daemon();
   // Serwer odrzuca logowanie i echo hasła w komunikacie byłoby wyciekiem: sprawdzamy redakcję.
   const original = env.server.conn.bind(env.server);
+  await d.tick();
+  // Mail z hasłem w temacie: wybudzenie zredagowane przed kolejką i przed t3.
+  env.server.add(1, mail({ subject: `echo ${PASSWORD}` }));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertStringIncludes(d.state.deliveries[0].text, "echo ***");
+  env.wakeFails.value = false;
   env.server.conn = () => {
     const c = original();
     return {
@@ -263,7 +298,9 @@ Deno.test("demon: błąd źródła z backoffem; sekrety nie trafiają do logu an
       read: () => Promise.reject(new Error(`zerwane przy ${PASSWORD}`)),
     };
   };
+  later(env);
   await d.tick();
+  assertStringIncludes(env.woken[0].text, "echo ***");
   const ws = d.state.watches["alfa/maile"];
   assertEquals(ws.failures, 1);
   assertEquals(ws.next, env.clock.now + backoff(1));
@@ -272,7 +309,9 @@ Deno.test("demon: błąd źródła z backoffem; sekrety nie trafiają do logu an
   await d.tick();
   assertEquals(d.state.watches["alfa/maile"].failures, 2);
   const stateText = await Deno.readTextFile(`${env.dir}/dane/stan.json`);
-  for (const text of [stateText, env.logs.join("\n")]) {
+  for (
+    const text of [stateText, env.logs.join("\n"), env.woken[0].text]
+  ) {
     assert(!text.includes(PASSWORD));
     assert(!text.includes("klucz-jev-abc"));
   }
@@ -301,4 +340,232 @@ Deno.test("backoff rośnie do 30 min", () => {
   assertEquals(backoff(1), 60_000);
   assertEquals(backoff(3), 240_000);
   assertEquals(backoff(20), 1_800_000);
+});
+
+const FILE_ALFA = () => FILE("maile", "bot-alfa");
+
+async function started(env: Env): Promise<Daemon> {
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, FILE_ALFA());
+  const d = await env.daemon();
+  await d.tick();
+  return d;
+}
+
+Deno.test("demon: wybudzenie idzie dopiero po trwałym zapisie kursora i kolejki", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({ subject: "Nowy" }));
+  env.saveFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(env.woken, [], "zapis się nie udał: nie wysyłamy");
+  assertEquals(d.state.deliveries.length, 1);
+  assertStringIncludes(env.logs.join("\n"), "nie zapisano stanu: dysk pełny");
+  env.saveFails.value = false;
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon: ID wybudzenia wynika z treści przebiegu", async () => {
+  const result = {
+    items: [{ ref: "UID 5", fields: {}, text: "" }],
+    cursor: 5,
+    notes: [],
+    more: false,
+    origin: "poczta: konto a, folder INBOX, UIDVALIDITY 1",
+  };
+  const id = await deliveryId("alfa/maile", result);
+  assertEquals(await deliveryId("alfa/maile", { ...result }), id);
+  assert(
+    await deliveryId("alfa/maile", {
+      ...result,
+      items: [{ ref: "UID 6", fields: {}, text: "" }],
+    }) !== id,
+  );
+  assert(await deliveryId("beta/maile", result) !== id);
+});
+
+Deno.test("demon: niedoręczone wybudzenie czeka bez końca (ponad 24 h), z przerwą do 30 min", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  for (let i = 0; i < 60; i++) {
+    later(env, 31 * 60_000);
+    await d.tick();
+  }
+  assertEquals(d.state.deliveries.length, 1);
+  const delivery = d.state.deliveries[0];
+  assert(delivery.attempts >= 50, String(delivery.attempts));
+  assert(delivery.next - env.clock.now <= 30 * 60_000);
+  env.wakeFails.value = false;
+  later(env, 31 * 60_000);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon: cel z aktualnej konfiguracji; usunięta czujka – wybudzenie usunięte z logiem", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-nowy-watek"),
+  );
+  env.wakeFails.value = false;
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.map((w) => w.thread), ["bot-nowy-watek"]);
+
+  env.server.add(2, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("inna", "bot-alfa"),
+  );
+  later(env);
+  await d.tick();
+  assertEquals(
+    d.state.deliveries.filter((x) => x.watch === "alfa/maile"),
+    [],
+  );
+  assertStringIncludes(
+    env.logs.join("\n"),
+    "alfa/maile: czujki już nie ma, usunięto niedoręczone wybudzenie",
+  );
+});
+
+Deno.test("demon: przebieg, którego konfiguracja zmieniła się w trakcie, nie zapisuje wyniku", async () => {
+  const env = await setup();
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, FILE_ALFA());
+  const d = await env.daemon();
+  let release!: () => void;
+  env.gate.wait = new Promise((r) => (release = r));
+  await d.reload();
+  d.startDue();
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE_ALFA().replace("Sprawdź nowe maile.", "Inna, dłuższa instrukcja."),
+  );
+  await d.reload();
+  release();
+  env.gate.wait = undefined;
+  await d.tick();
+  assertStringIncludes(env.logs.join("\n"), "wynik odrzucony");
+});
+
+Deno.test("demon: błąd dostępu do pliku albo katalogu botów nie kasuje kursora", async () => {
+  const env = await setup();
+  const d = await started(env);
+  const cursor = d.state.watches["alfa/maile"].cursor;
+  await Deno.chmod(`${env.bots}/alfa`, 0o000);
+  try {
+    later(env);
+    await d.tick();
+    assertEquals(d.state.watches["alfa/maile"]?.cursor, cursor);
+    assert(d.state.files["alfa"], "błąd widoczny w statusie");
+  } finally {
+    await Deno.chmod(`${env.bots}/alfa`, 0o755);
+  }
+  await Deno.rename(env.bots, `${env.bots}-x`);
+  later(env);
+  await d.tick();
+  assertEquals(d.state.watches["alfa/maile"]?.cursor, cursor);
+  assert(d.state.dirError);
+  await Deno.rename(`${env.bots}-x`, env.bots);
+  later(env);
+  await d.tick();
+  assertEquals(d.state.dirError, undefined);
+  assertEquals(d.state.files, {});
+});
+
+Deno.test("demon: oba pliki stanu zepsute – start z uwagą o przerwanej ciągłości i nadrobienie", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(1, mail({ subject: "Przed awarią" }));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  await Deno.writeTextFile(`${env.dir}/dane/stan.json`, "{zepsuty");
+  await Deno.writeTextFile(`${env.dir}/dane/stan.prev.json`, "[]");
+  env.server.add(2, mail({ subject: "W czasie awarii" }));
+  const again = await env.daemon();
+  await again.tick();
+  assertEquals(env.woken.length, 2);
+  const text = env.woken[1].text;
+  assertStringIncludes(text, "Ciągłość przerwana");
+  assertStringIncludes(text, "W czasie awarii");
+});
+
+Deno.test("demon: zła encja w mailu nie blokuje skrzynki", async () => {
+  const env = await setup();
+  const d = await started(env);
+  env.server.add(
+    1,
+    mail({
+      subject: "HTML",
+      extra: "Content-Type: text/html",
+      body: "&#99999999;",
+    }),
+  );
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertEquals(d.state.watches["alfa/maile"].failures, 0);
+});
+
+Deno.test("demon: pętla zdejmuje nasłuch abort po każdym tyknięciu", async () => {
+  const env = await setup();
+  const listeners = new Set<unknown>();
+  let ticks = 0;
+  let aborted = false;
+  const signal = {
+    get aborted() {
+      return aborted;
+    },
+    addEventListener: (_: string, fn: unknown) => {
+      listeners.add(fn);
+      if (++ticks >= 20) aborted = true;
+    },
+    removeEventListener: (_: string, fn: unknown) => listeners.delete(fn),
+  } as unknown as AbortSignal;
+  const d = new Daemon({
+    botsDir: env.bots,
+    store: new StateStore(`${env.dir}/dane`),
+    wake: () => Promise.resolve(),
+    deps: { secret: () => Promise.reject(new Error("brak")) },
+    log: () => {},
+    tickMs: 1,
+  });
+  await d.run(signal);
+  assertEquals(ticks, 20);
+  assertEquals(listeners.size, 0);
+});
+
+Deno.test("demon: każde odrzucenie przez Jev zapisane w dzienniku z UID i oceną", async () => {
+  const env = await setup();
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa", JEV),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  env.server.add(1, mail({ subject: "Ogłoszenia parafialne" }));
+  env.jev.score = 0.1;
+  later(env);
+  await d.tick();
+  assertEquals(env.woken, []);
+  assert(
+    env.logs.some((l) =>
+      l.startsWith("alfa/maile UID 1: pominięty") && l.includes("jev: 0.10")
+    ),
+    env.logs.join("\n"),
+  );
 });

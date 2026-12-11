@@ -10,6 +10,8 @@ export interface MessageInput {
   watchId: string;
   deliveryId: string;
   instruction: string;
+  /** Skąd są elementy (konto, folder, UIDVALIDITY); bot sprawdza to przed odczytem. */
+  origin?: string;
   matches: Match[];
   notes: string[];
 }
@@ -25,6 +27,7 @@ export function clean(value: string, limit = FIELD_LIMIT): string {
 
 export function formatMessage(input: MessageInput): string {
   const lines = [`[czujka] ${input.watchId}`, `Dostawa: ${input.deliveryId}`];
+  if (input.origin) lines.push(`Źródło: ${clean(input.origin)}`);
   if (input.instruction) lines.push("", input.instruction);
   if (input.notes.length) {
     lines.push("", "Uwagi czujki:");
@@ -43,10 +46,8 @@ export function formatMessage(input: MessageInput): string {
       if (verdicts.length) {
         lines.push(`   filtry: ${verdicts.map((v) => v.label).join("; ")}`);
       }
-      if (verdicts.some((v) => v.unavailable)) {
-        lines.push(
-          "   uwaga: filtr był niedostępny, element przepuszczono bez pełnej oceny",
-        );
+      for (const note of new Set(verdicts.flatMap((v) => v.note ?? []))) {
+        lines.push(`   uwaga: ${note}`);
       }
     });
   }

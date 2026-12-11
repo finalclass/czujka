@@ -19,8 +19,8 @@ Deno.test("wiadomość: pola oczyszczone, oznaczone jako dane, bez treści", () 
       },
       verdicts: [{ pass: true, label: "slowa: temat" }, {
         pass: true,
-        unavailable: true,
         label: "jev: niedostępny",
+        note: "filtr był niedostępny, element przepuszczono bez pełnej oceny",
       }],
     }],
   });
