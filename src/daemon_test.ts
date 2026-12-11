@@ -51,6 +51,8 @@ interface Env {
   daemon: () => Promise<Daemon>;
   /** Atrapa Zulipa: wiadomości kanału „kanal-testowy” (id rosnąco). */
   zulip: { id: number; subject: string }[];
+  /** Atrapa Zulipa chwilowo niedostępna (503). */
+  zulipDown: { value: boolean };
 }
 
 const ZULIP_KEY = "klucz-zulip-tajny-123";
@@ -124,6 +126,7 @@ async function setup(): Promise<Env> {
     saveFails: { value: false },
     gate: {},
     zulip: [],
+    zulipDown: { value: false },
     daemon: async () => {
       const deps: Deps = {
         secret: flotaSecrets(configTs),
@@ -137,7 +140,9 @@ async function setup(): Promise<Env> {
         fetch: (input) =>
           Promise.resolve(
             new URL(String(input)).hostname === "czat.example.com"
-              ? zulipReply(env, new URL(String(input)))
+              ? env.zulipDown.value
+                ? new Response("", { status: 503 })
+                : zulipReply(env, new URL(String(input)))
               : env.jev.status === 200
               ? Response.json({
                 answers: { match: { noul: env.jev.score ?? 0.9 } },
@@ -1588,6 +1593,69 @@ Deno.test("demon: punkt „od teraz” ustalany także w ciszy – wiadomości z
   assertEquals(env.woken.length, 1);
   assertStringIncludes(env.woken[0].text, "Nowe elementy: 1.");
   assertStringIncludes(env.woken[0].text, "wiadomość 2");
+});
+
+Deno.test("demon: nieudane pierwsze połączenie w ciszy ponawiane w ciszy – nocna wiadomość nie ginie (R2-2)", async () => {
+  const quiet = `strefa = "UTC"\ncisza = { godziny = "06:00-22:00" }`;
+  for (const kind of ["poczta", "zulip", "plik"]) {
+    const env = await setup();
+    env.clock.now = iso("2026-12-10T23:00:00Z");
+    env.server.add(1, mail({ subject: "stara" }));
+    env.zulip.push({ id: 1, subject: "stara" });
+    await Deno.writeTextFile(`${env.bots}/alfa/zadania.md`, "- [ ] stare\n");
+    const toml = kind === "poczta"
+      ? FILE("maile", "bot-alfa").replace('co = "1m"', `co = "1m"\n${quiet}`)
+      : kind === "zulip"
+      ? ZULIP_TIMED("", quiet).replace(
+        'strefa = "UTC"\no = ["07:00"]',
+        'co = "1m"',
+      )
+      : `[[czujka]]\nnazwa = "zadania"\nwatek = "bot-alfa"\nco = "1m"\n${quiet}\n` +
+        `[czujka.zrodlo]\ntyp = "plik"\nsciezka = "zadania.md"\n`;
+    await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, toml);
+    // Pierwsze połączenie o 23:00 kończy się błędem.
+    const original = env.server.conn.bind(env.server);
+    env.server.conn = () => {
+      throw new Error("chwilowy błąd sieci");
+    };
+    env.zulipDown.value = true;
+    const d = await env.daemon();
+    await d.tick();
+    const id = d.watches()[0].id;
+    if (kind !== "plik") {
+      assertEquals(d.state.watches[id].cursor, null, kind);
+      assertEquals(d.state.watches[id].failures, 1, kind);
+    }
+    env.server.conn = original;
+    env.zulipDown.value = false;
+    // Ponowienie w zwykłym rytmie, nadal w ciszy: punkt ustalony bez budzenia.
+    for (let i = 0; i < 3; i++) {
+      later(env);
+      await d.tick();
+    }
+    if (kind !== "plik") {
+      assert(d.state.watches[id].cursor !== null, `${kind}: punkt w ciszy`);
+    }
+    assertEquals(env.woken, [], kind);
+    // Nowa wiadomość w nocy.
+    env.clock.now = iso("2026-12-11T02:00:00Z");
+    env.server.add(2, mail({ subject: "nocna" }));
+    env.zulip.push({ id: 2, subject: "nocna" });
+    await Deno.writeTextFile(
+      `${env.bots}/alfa/zadania.md`,
+      "- [ ] stare\n- [ ] nocne\n",
+    );
+    await d.tick();
+    assertEquals(env.woken, [], kind);
+    env.clock.now = iso("2026-12-11T06:00:10Z");
+    await d.tick();
+    assertEquals(env.woken.length, 1, kind);
+    const text = env.woken[0].text;
+    if (kind === "poczta") assertStringIncludes(text, "UID 2");
+    if (kind === "zulip") assertStringIncludes(text, "wiadomość 2");
+    if (kind === "plik") assertStringIncludes(text, "nocne");
+    if (kind !== "plik") assertEquals(text.includes("stara"), false, kind);
+  }
 });
 
 Deno.test("demon: plik ponad jeden przebieg – reszta linii oceniona filtrami w kolejnym wybudzeniu (R1-2)", async () => {

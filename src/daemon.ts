@@ -544,8 +544,11 @@ export class Daemon {
     if (ws && ws.next > now) return;
     // W ciszy nie sprawdza; zaległy przebieg wykona się raz, po ciszy. Wyjątek:
     // ustalenie punktu „od teraz” (bez wybudzenia), by wiadomości z czasu
-    // ciszy nie przepadły przed punktem ustalonym dopiero po niej.
-    const establish = !ws && watch.source.startsNow === true;
+    // ciszy nie przepadły przed punktem ustalonym dopiero po niej. Dopóki
+    // punktu nie ma (np. pierwsze połączenie się nie udało), próby idą w
+    // zwykłym rytmie ponowień także w ciszy.
+    const establish = (!ws || ws.cursor === null) &&
+      watch.source.startsNow === true;
     if (!establish && this.quietUntil(watch, now)) return;
     const task = this.runWatch(watch)
       .catch((error) => this.unexpected(watch, error))
