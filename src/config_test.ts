@@ -1,5 +1,5 @@
 import { assertEquals, assertThrows } from "@std/assert";
-import { parseBotFile, parseInterval } from "./config.ts";
+import { parseBot, parseBotFile, parseInterval } from "./config.ts";
 import { ConfigError } from "./types.ts";
 
 const deps = { secret: () => Promise.resolve("x") };
@@ -56,7 +56,7 @@ Deno.test("config: czytelne błędy", () => {
   bad(EXAMPLE + EXAMPLE, "powtórzona nazwa");
   bad(
     EXAMPLE.replace('typ = "jev"', 'typ = "gpt"'),
-    "czujka #1: filtr: nieznany typ",
+    "czujka #1 (ogloszenia): filtr: nieznany typ",
   );
   bad(EXAMPLE.replace('typ = "poczta"', 'typ = "rss"'), "zrodlo: nieznany typ");
   assertEquals(parseBotFile("b", "", deps), []);
@@ -96,4 +96,44 @@ szabat = { szerokosc = 50.0, dlugosc = 20.0, margines = 20 }
   bad('co = "5m"', 'o = ["07:00"]\nstrefa = "Mars/Olympus"', "strefy IANA");
   bad('co = "5m"', 'o = ["7:00"]\nstrefa = "UTC"', "GG:MM");
   bad('co = "5m"', 'o = ["xx 07:00"]\nstrefa = "UTC"', "nieznany dzień");
+});
+
+Deno.test("config: błąd w ustawieniach jednej czujki wyłącza tylko ją (R1-1)", () => {
+  const second = EXAMPLE.replace('nazwa = "ogloszenia"', 'nazwa = "noc"');
+  const endless =
+    second.replace('co = "5m"', 'co = "5m"\nstrefa = "Europe/Berlin"') +
+    `
+[czujka.cisza]
+godziny = "10:00-12:00"
+dni = "sb"
+szabat = { szerokosc = 48.0, dlugosc = 10.0 }
+`;
+  const { watches, broken } = parseBot("b", EXAMPLE + endless, deps);
+  assertEquals(watches.map((w) => w.id), ["b/ogloszenia"]);
+  assertEquals(broken.map((b) => b.id), ["b/noc"]);
+  assertEquals(broken[0].error.startsWith("czujka #2 (noc): "), true);
+  assertEquals(broken[0].error.includes("ani chwili aktywności"), true);
+  // Ta sama klasa: inne błędy ustawień czujki też dotyczą tylko jej.
+  for (
+    const [from, to] of [
+      ['co = "5m"', 'co = "10s"'],
+      ['watek = "bot-', 'watek = "--bot-'],
+      ['typ = "jev"', 'typ = "gpt"'],
+      ['typ = "poczta"', 'typ = "rss"'],
+      ["wiadomosc =", "nieznane = 1\nwiadomosc ="],
+      ['co = "5m"', 'o = ["7:00"]\nstrefa = "UTC"'],
+    ]
+  ) {
+    const r = parseBot("b", EXAMPLE + second.replace(from, to), deps);
+    assertEquals(r.watches.map((w) => w.id), ["b/ogloszenia"], to);
+    assertEquals(r.broken.map((b) => b.id), ["b/noc"], to);
+  }
+  // Błędy, których nie da się przypisać jednej czujce, dotyczą całego pliku.
+  const whole = (text: string, message: string) =>
+    assertThrows(() => parseBot("b", text, deps), ConfigError, message);
+  whole(EXAMPLE + EXAMPLE, "powtórzona nazwa");
+  whole(EXAMPLE + second.replace('"noc"', '"Zła nazwa"'), "nazwa:");
+  whole(EXAMPLE + "[[czujka]]\n", "nazwa:");
+  whole("[[czujka]\n", "TOML");
+  whole("inne = 1\n" + EXAMPLE, "nieznane pole");
 });

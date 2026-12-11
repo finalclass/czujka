@@ -322,6 +322,49 @@ Deno.test("demon: przeładowanie, błędny plik wstrzymuje tylko swojego bota, u
   assertEquals(Object.keys(d.state.watches), ["alfa/maile"]);
 });
 
+Deno.test("demon: błędna cisza jednej czujki wstrzymuje tylko ją, pozostałe z pliku działają (R1-1)", async () => {
+  const env = await setup();
+  const both = FILE("maile", "bot-alfa") + FILE("noc", "bot-gamma");
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, both);
+  const d = await env.daemon();
+  await d.tick();
+  const nightCursor = d.state.watches["alfa/noc"].cursor;
+  assert(nightCursor);
+
+  // Czujka „noc” dostaje ciszę bez końca: błąd tylko tej czujki.
+  const endless = FILE("noc", "bot-gamma").replace(
+    'co = "1m"',
+    'co = "1m"\nstrefa = "Europe/Berlin"',
+  ) + `
+[czujka.cisza]
+godziny = "10:00-12:00"
+dni = "sb"
+szabat = { szerokosc = 48.0, dlugosc = 10.0 }
+`;
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa") + endless,
+  );
+  env.server.add(7, mail({ subject: "Nowy" }));
+  later(env);
+  await d.tick();
+  assertEquals(d.state.files, {}, "plik nie jest błędny w całości");
+  assertEquals(d.watches().map((w) => w.id), ["alfa/maile"]);
+  assertEquals(env.woken.map((w) => w.thread), ["bot-alfa"]);
+  assertEquals(
+    d.state.watches["alfa/noc"].cursor,
+    nightCursor,
+    "stan wstrzymanej czujki zostaje",
+  );
+  assert(env.logs.some((l) => l.includes("czujka #2 (noc)")));
+
+  // Po poprawce czujka nadrabia od swojego kursora.
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, both);
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.map((w) => w.thread), ["bot-alfa", "bot-gamma"]);
+});
+
 Deno.test("demon: błąd źródła z backoffem; sekrety nie trafiają do logu ani stanu", async () => {
   const env = await setup();
   await Deno.writeTextFile(

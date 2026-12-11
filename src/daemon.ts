@@ -1,5 +1,5 @@
 /** Pętla demona: wczytuje pliki botów, uruchamia należne czujki, doręcza wybudzenia. */
-import { type Deps, parseBotFile, type Watch } from "./config.ts";
+import { type BrokenWatch, type Deps, parseBot, type Watch } from "./config.ts";
 import {
   formatLocal,
   nextSlot,
@@ -37,6 +37,8 @@ export interface DaemonOptions {
 interface BotFile {
   stamp: string;
   watches: Watch[];
+  /** Czujki z błędem w ustawieniach: stoją, ich stan i wybudzenia zostają. */
+  broken: BrokenWatch[];
   error?: string;
 }
 
@@ -267,18 +269,23 @@ export class Daemon {
     }
     if (this.files.get(bot)?.stamp === stamp) return false;
     try {
-      const watches = parseBotFile(
+      const { watches, broken } = parseBot(
         bot,
         text,
         this.options.deps,
         `${this.options.botsDir}/${bot}`,
       );
-      this.files.set(bot, { stamp, watches });
+      this.files.set(bot, { stamp, watches, broken });
       delete this.state.files[bot];
       this.log(`czujka: wczytano ${path} (czujek: ${watches.length})`);
       for (const w of watches) {
         this.log(
           `czujka: ${w.id} → ${w.source.description}; wątek ${w.thread}`,
+        );
+      }
+      for (const b of broken) {
+        this.log(
+          `czujka: błąd w ${path}: ${b.error}; ta czujka wstrzymana, pozostałe działają`,
         );
       }
     } catch (error) {
@@ -315,7 +322,12 @@ export class Daemon {
   ): boolean {
     const text = message(error);
     if (this.files.get(bot)?.error === text && !stamp) return false;
-    this.files.set(bot, { stamp: stamp ?? `błąd`, watches: [], error: text });
+    this.files.set(bot, {
+      stamp: stamp ?? `błąd`,
+      watches: [],
+      broken: [],
+      error: text,
+    });
     this.state.files[bot] = text;
     this.log(`czujka: błąd w ${path}: ${text}; czujki tego bota wstrzymane`);
     return true;
@@ -350,7 +362,10 @@ export class Daemon {
   private async finishRecovery(): Promise<void> {
     if (!this.recovery || !this.listed) return;
     const files = [...this.files.values()];
-    if (files.some((f) => f.error) || Object.keys(this.state.files).length) {
+    if (
+      files.some((f) => f.error || f.broken.length) ||
+      Object.keys(this.state.files).length
+    ) {
       return;
     }
     for (const watch of this.watches()) {
@@ -470,8 +485,9 @@ export class Daemon {
   private prune(): boolean {
     const gone = (id: string) => {
       const bot = id.slice(0, id.lastIndexOf("/"));
-      return !this.current(id) && !this.files.get(bot)?.error &&
-        !this.running.has(id);
+      const file = this.files.get(bot);
+      return !this.current(id) && !file?.error &&
+        !file?.broken.some((b) => b.id === id) && !this.running.has(id);
     };
     let changed = false;
     for (const id of Object.keys(this.state.watches)) {

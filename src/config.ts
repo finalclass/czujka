@@ -55,13 +55,30 @@ export function parseInterval(value: unknown): number {
   return ms;
 }
 
-/** `botDir`: katalog bota, względem którego źródło `plik` liczy ścieżki. */
-export function parseBotFile(
+/** Czujka, której konfiguracja jest błędna; pozostałe czujki z pliku działają. */
+export interface BrokenWatch {
+  /** `<katalog-bota>/<nazwa>` */
+  id: string;
+  error: string;
+}
+
+export interface BotConfig {
+  watches: Watch[];
+  broken: BrokenWatch[];
+}
+
+/**
+ * Plik bota z błędami rozdzielonymi na czujki. Błąd całego pliku (składnia,
+ * struktura, nazwa czujki zła albo powtórzona) rzuca; błąd w ustawieniach
+ * czujki o poprawnej, niepowtórzonej nazwie wyłącza tylko tę czujkę.
+ * `botDir`: katalog bota, względem którego źródło `plik` liczy ścieżki.
+ */
+export function parseBot(
   bot: string,
   text: string,
   deps: Deps,
   botDir?: string,
-): Watch[] {
+): BotConfig {
   let doc: Record<string, unknown>;
   try {
     doc = parse(text);
@@ -73,29 +90,57 @@ export function parseBotFile(
   onlyKeys(doc, ["czujka"], "czujki.toml");
   const list = doc.czujka ?? [];
   if (!Array.isArray(list)) throw new ConfigError("czujka: użyj [[czujka]]");
-  const seen = new Set<string>();
-  return list.map((raw, index) => {
+  // Najpierw nazwy całego pliku: tylko przy jednoznacznych nazwach błąd
+  // czujki da się przypisać jej samej.
+  const names = list.map((raw, index) => {
     const where = `czujka #${index + 1}`;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new ConfigError(`${where}: oczekiwano tabeli`);
+    }
+    const name = (raw as Record<string, unknown>).nazwa;
+    if (typeof name !== "string" || !NAME.test(name)) {
+      throw new ConfigError(
+        `${where}: nazwa: małe litery, cyfry, - i _ (do 64 znaków)`,
+      );
+    }
+    return name;
+  });
+  const seen = new Set<string>();
+  names.forEach((name, index) => {
+    if (seen.has(name)) {
+      throw new ConfigError(`czujka #${index + 1}: powtórzona nazwa ${name}`);
+    }
+    seen.add(name);
+  });
+  const out: BotConfig = { watches: [], broken: [] };
+  const watchDeps = botDir ? { ...deps, botDir } : deps;
+  list.forEach((raw, index) => {
     try {
-      return parseWatch(bot, raw, botDir ? { ...deps, botDir } : deps, seen);
+      out.watches.push(parseWatch(bot, raw, watchDeps));
     } catch (error) {
-      if (error instanceof ConfigError) {
-        throw new ConfigError(`${where}: ${error.message}`);
-      }
-      throw error;
+      if (!(error instanceof ConfigError)) throw error;
+      out.broken.push({
+        id: `${bot}/${names[index]}`,
+        error: `czujka #${index + 1} (${names[index]}): ${error.message}`,
+      });
     }
   });
+  return out;
 }
 
-function parseWatch(
+/** Jak `parseBot`, ale pierwszy błąd czujki też rzuca (testy, przykłady). */
+export function parseBotFile(
   bot: string,
-  raw: unknown,
+  text: string,
   deps: Deps,
-  seen: Set<string>,
-): Watch {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ConfigError("oczekiwano tabeli");
-  }
+  botDir?: string,
+): Watch[] {
+  const { watches, broken } = parseBot(bot, text, deps, botDir);
+  if (broken.length) throw new ConfigError(broken[0].error);
+  return watches;
+}
+
+function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
   const r = raw as Record<string, unknown>;
   onlyKeys(
     r,
@@ -112,11 +157,6 @@ function parseWatch(
     ],
     "czujka",
   );
-  if (typeof r.nazwa !== "string" || !NAME.test(r.nazwa)) {
-    throw new ConfigError("nazwa: małe litery, cyfry, - i _ (do 64 znaków)");
-  }
-  if (seen.has(r.nazwa)) throw new ConfigError(`powtórzona nazwa ${r.nazwa}`);
-  seen.add(r.nazwa);
   if (typeof r.watek !== "string" || !validThread(r.watek)) {
     throw new ConfigError("watek: podaj identyfikator wątku bota");
   }
@@ -167,6 +207,8 @@ export interface BotScan {
   bot: string;
   path: string;
   watches: Watch[];
+  /** Czujki z błędem w ustawieniach (pozostałe z pliku działają). */
+  broken: BrokenWatch[];
   error?: string;
 }
 
@@ -184,20 +226,17 @@ export async function scanBots(dir: string, deps: Deps): Promise<BotScan[]> {
       text = await Deno.readTextFile(path);
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) continue;
-      out.push({ bot, path, watches: [], error: String(error) });
+      out.push({ bot, path, watches: [], broken: [], error: String(error) });
       continue;
     }
     try {
-      out.push({
-        bot,
-        path,
-        watches: parseBotFile(bot, text, deps, `${dir}/${bot}`),
-      });
+      out.push({ bot, path, ...parseBot(bot, text, deps, `${dir}/${bot}`) });
     } catch (error) {
       out.push({
         bot,
         path,
         watches: [],
+        broken: [],
         error: error instanceof Error ? error.message : String(error),
       });
     }

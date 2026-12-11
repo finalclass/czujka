@@ -207,3 +207,56 @@ Deno.test("sprawdz i status: zulip, plik, harmonogram i cisza", async () => {
     assertStringIncludes(run.out, "W CISZY (poza godzinami) do ");
   }
 });
+
+Deno.test("sprawdz, test i status: błąd jednej czujki pokazany, pozostałe z pliku działają (R1-1)", async () => {
+  const root = await Deno.makeTempDir();
+  const bot = `${root}/boty/alfa`;
+  await Deno.mkdir(bot, { recursive: true });
+  await Deno.mkdir(`${root}/dane`);
+  await Deno.writeTextFile(
+    `${bot}/czujki.toml`,
+    NEW_TOML.replace(
+      'godziny = "00:00-00:01"',
+      `godziny = "10:00-12:00"
+dni = "sb"
+szabat = { szerokosc = 48.0, dlugosc = 10.0 }`,
+    ),
+  );
+  await Deno.writeTextFile(`${root}/config.ts`, ZULIP_CONFIG, { mode: 0o755 });
+  const env = {
+    CZUJKA_JEDNOSTKA: `${root}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${root}/config.ts`,
+    CZUJKA_BOTY: `${root}/boty`,
+    CZUJKA_DANE: `${root}/dane`,
+  };
+  await Deno.writeTextFile(
+    env.CZUJKA_JEDNOSTKA,
+    unit("api.typesafe.ai:443,czat.example.com:443"),
+  );
+  let run = await captured(() =>
+    withEnv(env, () => main(["sprawdz", `${bot}/czujki.toml`, "--bez-t3"]))
+  );
+  assertEquals(run.code, 1);
+  assertStringIncludes(
+    run.out,
+    "alfa/czat: BŁĄD (czujka wstrzymana) czujka #1",
+  );
+  assertStringIncludes(run.out, "ani chwili aktywności");
+  assertStringIncludes(run.out, "alfa/zadania: plik");
+  assertStringIncludes(run.out, "Problemów: 1.");
+
+  await assertRejects(
+    () =>
+      withEnv(
+        env,
+        () => main(["test", `${bot}/czujki.toml`, "--czujka", "czat"]),
+      ),
+    Error,
+    "ani chwili aktywności",
+  );
+
+  run = await captured(() => withEnv(env, () => main(["status"])));
+  assertEquals(run.code, 0);
+  assertStringIncludes(run.out, "alfa/czat\n  BŁĄD czujki (wstrzymana): ");
+  assertStringIncludes(run.out, "alfa/zadania\n  plik");
+});

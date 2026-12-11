@@ -1,5 +1,5 @@
 /** CLI: czujka-botow demon | sprawdz | test | status | instaluj */
-import { parseBotFile, scanBots, type Watch } from "./config.ts";
+import { type BotConfig, parseBot, scanBots, type Watch } from "./config.ts";
 import {
   describeQuiet,
   describeSchedule,
@@ -97,12 +97,13 @@ function planLines(watch: Watch, now = Date.now()): string[] {
   return lines;
 }
 
-function loadFile(path: string): Watch[] {
+/** Czujki z pliku; czujki z błędem w `broken` (pozostałe działają). */
+function loadFile(path: string): BotConfig {
   const abs = absolute(path);
   const parts = abs.split("/");
   const bot = parts[parts.length - 2] || "bot";
   const secret = flotaSecrets(configScript());
-  return parseBotFile(
+  return parseBot(
     bot,
     Deno.readTextFileSync(abs),
     { secret },
@@ -113,7 +114,7 @@ function loadFile(path: string): Watch[] {
 async function check(args: string[]): Promise<number> {
   const { positional, opts } = flags(args);
   if (positional.length !== 1) throw new Error("Podaj ścieżkę do czujki.toml.");
-  const watches = loadFile(positional[0]);
+  const { watches, broken } = loadFile(positional[0]);
   const secret = flotaSecrets(configScript());
   const installed = await installedEndpoints(unitPath());
   if (!installed) {
@@ -122,6 +123,10 @@ async function check(args: string[]): Promise<number> {
     );
   }
   let problems = 0;
+  for (const b of broken) {
+    problems++;
+    console.log(`${b.id}: BŁĄD (czujka wstrzymana) ${redact(b.error)}`);
+  }
   for (const watch of watches) {
     console.log(
       `${watch.id}: ${watch.source.description}; wątek ${watch.thread}`,
@@ -157,7 +162,9 @@ async function check(args: string[]): Promise<number> {
       );
     }
   }
-  if (!watches.length) console.log("Plik nie zawiera czujek ([[czujka]]).");
+  if (!watches.length && !broken.length) {
+    console.log("Plik nie zawiera czujek ([[czujka]]).");
+  }
   console.log(problems ? `Problemów: ${problems}.` : "Wszystko w porządku.");
   return problems ? 1 : 0;
 }
@@ -220,9 +227,11 @@ async function test(args: string[]): Promise<number> {
     throw new Error("--ostatnie: 1–50");
   }
   const only = opts.get("--czujka");
-  const watches = loadFile(positional[0]).filter((w) =>
-    !only || w.id.endsWith(`/${only}`)
-  );
+  const file = loadFile(positional[0]);
+  const pick = (id: string) => !only || id.endsWith(`/${only}`);
+  const broken = file.broken.filter((b) => pick(b.id));
+  if (broken.length) throw new Error(broken.map((b) => b.error).join("\n"));
+  const watches = file.watches.filter((w) => pick(w.id));
   if (!watches.length) throw new Error("Brak pasujących czujek.");
   for (const watch of watches) {
     console.log(
@@ -286,11 +295,22 @@ async function status(): Promise<number> {
   const watches = new Map(
     scans.flatMap((s) => s.watches).map((w) => [w.id, w]),
   );
-  const ids = [...new Set([...watches.keys(), ...Object.keys(state.watches)])];
+  const broken = new Map(
+    scans.flatMap((s) => s.broken).map((b) => [b.id, b.error]),
+  );
+  const ids = [
+    ...new Set([
+      ...watches.keys(),
+      ...broken.keys(),
+      ...Object.keys(state.watches),
+    ]),
+  ];
   for (const id of ids.sort()) {
     const ws = state.watches[id];
     const watch = watches.get(id);
     console.log(id);
+    const error = broken.get(id);
+    if (error) console.log(`  BŁĄD czujki (wstrzymana): ${redact(error)}`);
     if (watch) {
       console.log(`  ${watch.source.description}; wątek ${watch.thread}`);
       for (const line of planLines(watch)) console.log(line);
@@ -407,6 +427,9 @@ async function installCmd(args: string[]): Promise<number> {
   for (const scan of await scanBots(botsDir(), { secret })) {
     if (scan.error) {
       console.log(`Pominięto ${scan.path}: ${redact(scan.error)}`);
+    }
+    for (const b of scan.broken) {
+      console.log(`Pominięto ${b.id}: ${redact(b.error)}`);
     }
     for (const watch of scan.watches) {
       try {
