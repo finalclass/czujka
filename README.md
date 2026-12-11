@@ -19,8 +19,11 @@ kilka godzin sprawdzać poczty w rutynie T3.
    przebieg (`t3 thread send`): listę elementów z polami `od`, `temat`, `data`
    itd., bez treści maili. Pola z zewnątrz są oczyszczone, przycięte i opisane
    jako dane, nie polecenia; znane wartości sekretów są maskowane przed
-   skróceniem pola. Linia `Źródło:` podaje konto (nazwę klucza), UIDVALIDITY i
-   folder, żeby bot otworzył tę samą skrzynkę.
+   skróceniem pola, także po spłaszczeniu odstępów. Linia `Źródło:` podaje konto
+   (nazwę klucza), UIDVALIDITY i folder, żeby bot otworzył tę samą skrzynkę.
+   UIDVALIDITY jest zawsze w całości; bardzo długie konto albo folder są
+   skracane osobno, z wielokropkiem (pełna wartość w `czujka status` i w
+   dzienniku).
 5. Kursor i kolejka wybudzeń są zapisywane razem w
    `~/.local/share/czujka/stan.json` (poprzednia dobra wersja w
    `stan.prev.json`, puls osobno w `puls`). Zapis przechodzi przez ten sam
@@ -29,10 +32,12 @@ kilka godzin sprawdzać poczty w rutynie T3.
    przebiegu, więc powtórzony przebieg nie dubluje wybudzenia. Gdy T3 nie
    działa, wybudzenie czeka i jest ponawiane bez końca (30 s … 30 min); widać je
    w `czujka status`, usunąć można tylko poleceniem `czujka porzuc`.
-6. Wątek docelowy jest brany z bieżącej konfiguracji w chwili wysyłki; gdy
-   katalogu botów albo pliku bota nie da się odczytać, wybudzenie czeka. Zmiany
-   pliku są wykrywane po skrócie treści. Wynik przebiegu, w czasie którego
-   zmienił się plik czujki, jest odrzucany. Wybudzenia czujki usuniętej z pliku
+6. Wątek docelowy jest brany z pliku bota czytanego ponownie tuż przed wysyłką;
+   gdy katalogu botów albo pliku bota nie da się odczytać, wybudzenie czeka.
+   Zmiany pliku są wykrywane po skrócie treści. Przed zatwierdzeniem wyniku
+   przebiegu plik też jest czytany ponownie: jeśli czujka się zmieniła albo
+   pliku nie da się odczytać, wynik jest odrzucany, kursor zostaje, a przebieg
+   powtarza się według nowej konfiguracji. Wybudzenia czujki usuniętej z pliku
    są usuwane (z wpisem w dzienniku).
 
 ### Ciągłość poczty
@@ -43,15 +48,22 @@ kilka godzin sprawdzać poczty w rutynie T3.
   wyłącznie UID: dwa maile z tym samym Message-ID przyjdą oba.
 - Zmiana UIDVALIDITY albo nieczytelny kursor: czujka najpierw ustala granicę
   (najwyższy UID), potem szuka maili `SEARCH SINCE` (data ostatniego przebiegu
-  minus 1 dzień) i dopisuje uwagę „Ciągłość przerwana”. Do granicy pomija maile
-  o Message-ID już zgłoszonym; mail bez Message-ID może przyjść drugi raz. Maile
-  powyżej granicy obsługuje zwykły przebieg.
+  minus 1 dzień) i dopisuje uwagę „Ciągłość przerwana”. Do granicy pomija tylko
+  maile o Message-ID zgłoszonym przed przerwą (lista zamrożona na starcie
+  nadrabiania); maile napotkane w trakcie nadrabiania nie wykluczają się
+  nawzajem, a mail bez Message-ID może przyjść drugi raz. Maile powyżej granicy
+  obsługuje zwykły przebieg.
 - Zmiana konta lub folderu w czujce: nowy punkt startowy i uwaga dla bota; maile
   ze starej skrzynki nie są nadrabiane.
-- Gdy oba pliki stanu są nieczytelne, są odkładane na bok
-  (`stan.json.zepsuty-…`), a każda czujka nadrabia stałe 7 dni wstecz, z uwagą
-  dla bota, że mogą się trafić maile zgłoszone już wcześniej. Nigdy nie ma
-  cichego resetu.
+- Gdy oba pliki stanu są nieczytelne, czujka najpierw trwale zapisuje znacznik
+  `odzyskiwanie.json` (data 7 dni wstecz), potem odkłada złe pliki na bok
+  (`stan.json.zepsuty-…`). Dopóki znacznik jest, każda czujka bez punktu
+  startowego – także z pliku bota chwilowo błędnego – nadrabia od tej daty, z
+  uwagą dla bota, że mogą się trafić maile zgłoszone już wcześniej. Znacznik
+  znika dopiero, gdy wszystkie pliki botów dały się wczytać, a każda czujka ma
+  trwale zapisany kursor po nadrobieniu; czujka dodana później zaczyna
+  normalnie. Przerwa w trakcie (także restart) nie gubi nadrabiania. Nigdy nie
+  ma cichego resetu.
 - Mail, którego nie da się odczytać, nie blokuje skrzynki: bot dostaje go z
   dopiskiem „nie udało się ocenić; sprawdź sam”; tak samo, gdy filtr rzuci
   wyjątek (wtedy kolejne filtry już nie oceniają). Gdy treść jest ucięta (duży
@@ -79,10 +91,11 @@ journalctl --user -u czujka -f # log: jedna linia na element
 `instaluj` przyjmuje `--katalog DIR` (katalog jednostek), `--bin DIR`,
 `--imap host:port,...` (dodatkowe serwery) i `--bez-uruchamiania`. Serwery IMAP
 są wyliczane z kont użytych w istniejących `czujki.toml`; po dodaniu czujki z
-nowym kontem trzeba ponowić `czujka instaluj` (`czujka sprawdz` to wykrywa). Gdy
-jednostka się zmieniła, `instaluj` restartuje działającą usługę. Usługa działa z
-wąskimi uprawnieniami Deno: odczyt katalogu botów i danych, zapis tylko danych,
-sieć tylko do Jev i tych serwerów, uruchamianie tylko `t3` i `config.ts`.
+nowym kontem trzeba ponowić `czujka instaluj` (`czujka sprawdz` to wykrywa).
+`instaluj` (bez `--bez-uruchamiania`) zawsze restartuje usługę, żeby działała z
+zapisaną jednostką. Usługa działa z wąskimi uprawnieniami Deno: odczyt katalogu
+botów i danych, zapis tylko danych, sieć tylko do Jev i tych serwerów,
+uruchamianie tylko `t3` i `config.ts`.
 
 Ścieżki można zmienić zmiennymi: `CZUJKA_BOTY`, `CZUJKA_DANE`, `CZUJKA_T3`,
 `CZUJKA_FLOTA_CONFIG_TS`, `CZUJKA_JEDNOSTKA` (plik jednostki systemd, z którego
