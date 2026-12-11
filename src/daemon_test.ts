@@ -4,7 +4,8 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { backoff, Daemon, deliveryId, ITEM_LIMIT } from "./daemon.ts";
+import { backoff, Daemon, deliveryId, ITEM_LIMIT, ROUNDS } from "./daemon.ts";
+import { REST_CHARS, WAKE_CHARS } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
 import { type State, StateStore } from "./state.ts";
 import { fakeConfigScript, FakeImap, mail } from "./testing/fakes.ts";
@@ -323,7 +324,7 @@ Deno.test("demon: błąd źródła z backoffem; sekrety nie trafiają do logu an
   }
 });
 
-Deno.test("demon: więcej niż limit – kolejna porcja od razu w następnym tyknięciu", async () => {
+Deno.test("demon: lawina ponad porcję – jedno wybudzenie z limitem długości, reszta po identyfikatorach", async () => {
   const env = await setup();
   await Deno.writeTextFile(
     `${env.bots}/alfa/czujki.toml`,
@@ -332,14 +333,43 @@ Deno.test("demon: więcej niż limit – kolejna porcja od razu w następnym tyk
   const d = await env.daemon();
   await d.tick();
   for (let uid = 1; uid <= ITEM_LIMIT + 3; uid++) {
-    env.server.add(uid, mail({ subject: `M${uid}` }));
+    env.server.add(uid, mail({ subject: `M${uid} ${"x".repeat(150)}` }));
   }
   later(env);
   await d.tick();
   later(env, 5_000);
   await d.tick();
+  assertEquals(env.woken.length, 1);
+  const text = env.woken[0].text;
+  assert(text.length < WAKE_CHARS + REST_CHARS + 2_000, `${text.length}`);
+  assertStringIncludes(text, `Nowe elementy: ${ITEM_LIMIT + 3}.`);
+  assertStringIncludes(text, "Pozostałe pasujące elementy bez szczegółów");
+  assertStringIncludes(text, `UID ${ITEM_LIMIT + 3}`);
+  assert(!text.includes("kolejne nowe elementy"));
+});
+
+Deno.test("demon: ponad ROUNDS porcji – reszta w następnym wybudzeniu, nic nie ginie", async () => {
+  const env = await setup();
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa"),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  const total = ITEM_LIMIT * ROUNDS + 3;
+  for (let uid = 1; uid <= total; uid++) {
+    env.server.add(uid, mail({ subject: `M${uid}` }));
+  }
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "kolejne nowe elementy");
+  assertStringIncludes(env.woken[0].text, `UID ${ITEM_LIMIT * ROUNDS}`);
+  later(env, 5_000);
+  await d.tick();
   assertEquals(env.woken.length, 2);
-  assertStringIncludes(env.woken[1].text, `UID ${ITEM_LIMIT + 3}`);
+  assertStringIncludes(env.woken[1].text, "Nowe elementy: 3.");
+  assertStringIncludes(env.woken[1].text, `UID ${total}`);
 });
 
 Deno.test("backoff rośnie do 30 min", () => {
@@ -810,7 +840,8 @@ Deno.test("demon: utrata stanu – znacznik zostaje, aż czujka nadrobi cały za
   await d.tick();
   await Deno.writeTextFile(`${env.dir}/dane/stan.json`, "{zepsuty");
   await Deno.writeTextFile(`${env.dir}/dane/stan.prev.json`, "[]");
-  for (let uid = 2; uid <= 51; uid++) {
+  // Więcej niż jeden przebieg (ROUNDS porcji po ITEM_LIMIT).
+  for (let uid = 2; uid <= ITEM_LIMIT * ROUNDS + 2; uid++) {
     env.server.add(uid, mail({ subject: `Awaria ${uid}` }));
   }
   const marker = `${env.dir}/dane/odzyskiwanie.json`;
@@ -820,10 +851,12 @@ Deno.test("demon: utrata stanu – znacznik zostaje, aż czujka nadrobi cały za
   await again.tick();
   assert(await Deno.stat(marker), "po pierwszej porcji nadrabianie trwa");
   const texts = env.woken.map((w) => w.text).join("\n");
-  assertStringIncludes(texts, "Awaria 51");
+  assertStringIncludes(texts, `Nowe elementy: ${ITEM_LIMIT * ROUNDS}.`);
   later(env);
   await again.tick();
   await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+  const last = env.woken.at(-1)!.text;
+  assertStringIncludes(last, `UID ${ITEM_LIMIT * ROUNDS + 2}`);
 });
 
 Deno.test("demon: błędny plik usunięty w czasie postoju nie blokuje końca odzyskiwania", async () => {

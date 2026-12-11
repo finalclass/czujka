@@ -9,6 +9,12 @@ import type { PollResult } from "./types.ts";
 import type { Waker } from "./wake.ts";
 
 export const ITEM_LIMIT = 50;
+/**
+ * Najwyżej tyle porcji po {@link ITEM_LIMIT} w jednym przebiegu: lawina (np.
+ * setki maili naraz albo nadrabianie po ciszy) daje jedno wybudzenie zamiast
+ * wielu; dopiero nadmiar ponad to idzie w następnym.
+ */
+export const ROUNDS = 10;
 export const TICK_MS = 5_000;
 
 export interface DaemonOptions {
@@ -67,6 +73,40 @@ function isRestore(cursor: unknown): boolean {
 function catchingUp(cursor: unknown): boolean {
   return !!cursor && typeof cursor === "object" &&
     (cursor as Record<string, unknown>).catchUp !== undefined;
+}
+
+/**
+ * Kolejne porcje źródła, dopóki ma więcej (najwyżej {@link ROUNDS}), złożone w
+ * jeden wynik. Błąd w dalszej porcji nie przekreśla wcześniejszych: wynik kończy
+ * się na ostatnim pewnym kursorze z `error`, jak przebieg przerwany w połowie.
+ */
+export async function pollRounds(
+  watch: Watch,
+  cursor: unknown,
+  rounds = ROUNDS,
+): Promise<PollResult> {
+  const first = await watch.source.poll(cursor, ITEM_LIMIT);
+  const out: PollResult = { ...first, items: [...first.items] };
+  const origin = JSON.stringify(first.origin ?? null);
+  for (let i = 1; i < rounds && out.more && !out.error; i++) {
+    let next: PollResult;
+    try {
+      next = await watch.source.poll(out.cursor, ITEM_LIMIT);
+    } catch (error) {
+      out.error = error instanceof Error ? error.message : String(error);
+      break;
+    }
+    // Inne pochodzenie (np. podmieniona skrzynka) to osobne wybudzenie.
+    if (JSON.stringify(next.origin ?? null) !== origin) break;
+    out.items.push(...next.items);
+    out.cursor = next.cursor;
+    out.more = next.more;
+    out.error = next.error;
+    for (const note of next.notes) {
+      if (!out.notes.includes(note)) out.notes = [...out.notes, note];
+    }
+  }
+  return out;
 }
 
 /** Bot, do którego należy czujka (`bot/nazwa`). */
@@ -422,7 +462,7 @@ export class Daemon {
     let result: PollResult;
     const matches: Match[] = [];
     try {
-      result = await watch.source.poll(ws.cursor, ITEM_LIMIT);
+      result = await pollRounds(watch, ws.cursor);
       for (const item of result.items) {
         const chain = await runChain(watch.filters, item);
         const labels = chain.verdicts.map((v) => v.label).join("; ") ||
@@ -484,6 +524,7 @@ export class Daemon {
             origin: result.origin,
             matches,
             notes: result.notes,
+            more: result.more,
           })),
           created: this.now(),
           attempts: 0,
