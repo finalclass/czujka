@@ -1,6 +1,7 @@
 /** Źródło „poczta”: nowe maile w folderze IMAP, wykrywane po UID. Tylko odczyt. */
 import { type ByteConn, FETCH_LIMIT, ImapClient } from "../imap.ts";
 import { digest } from "../hash.ts";
+import { redact } from "../secrets.ts";
 import { address, parseMail } from "../mime.ts";
 import { onlyKeys } from "../validate.ts";
 import {
@@ -205,7 +206,8 @@ export class MailSource implements Source {
         start = first;
       }
       const at = new Date(this.now()).toISOString();
-      const pending = notes.length ? { notes: [...notes] } : {};
+      // Uwagi trafiają do stanu: maskowane jak wszystko, co zapisywane.
+      const pending = notes.length ? { notes: notes.map(redact) } : {};
       if (start === undefined) {
         // Punkt startowy: istniejące maile nie budzą bota.
         const point: MailCursor = {

@@ -12,6 +12,7 @@ import {
   TIMEOUTS,
 } from "./mail.ts";
 import { ConfigError } from "../types.ts";
+import { rememberSecret } from "../secrets.ts";
 import { FakeImap, mail } from "../testing/fakes.ts";
 import { formatMessage, formatOrigin } from "../message.ts";
 
@@ -445,4 +446,17 @@ Deno.test("poczta: graniczny UID usunięty między porcjami – nadrabianie się
   const rest = await src.poll(page.cursor, 2);
   assertEquals(rest.items, []);
   assertEquals(cursorOf(rest).catchUp, undefined, "zakres wyczerpany");
+});
+
+Deno.test("poczta: uwagi zapisywane w kursorze (base) są maskowane", async () => {
+  const server = new FakeImap();
+  server.add(1, mail({}));
+  const { src } = source(server, { folder: "Skrzynka sekret-uwag-42" });
+  const start = await src.poll(undefined, 50);
+  rememberSecret("sekret-uwag-42");
+  server.uidvalidity = "999";
+  const result = await src.poll(start.cursor, 50);
+  const notes = (result.base as MailCursor).notes!;
+  assertStringIncludes(notes.join(), "nowe UIDVALIDITY");
+  assert(!JSON.stringify(result.base).includes("sekret-uwag-42"));
 });
