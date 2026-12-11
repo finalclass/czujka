@@ -2,15 +2,18 @@
  * Kolektory limitów: tylko odczyt danych, które już istnieją. `cache` czyta
  * pliki `<dostawca>.json` serwera T3 (pole `usageLimits`), `usage` – migawkę
  * `GET /v1/usage` usługi zbierającej zużycie. Żaden kolektor nie odpytuje
- * dostawców modeli ani nie uruchamia modelu. Z plików cache czytamy wyłącznie
- * pola stanu i limitów; pól tożsamości konta nie odczytujemy.
+ * dostawców modeli ani nie uruchamia modelu. Z plików cache czytamy pola stanu
+ * i limitów; z pól tożsamości konta liczymy tylko jednokierunkowy znacznik
+ * (skrót), który nie trafia do statusu ani do wiadomości.
  *
  * Tekst pochodzący ze źródła nigdy nie trafia do historii ani do statusu:
  * znane kody błędów zamieniamy na własne komunikaty, pozostałe na komunikat
  * ogólny. Każdy odczyt ma limit bajtów, rekordów i czasu.
  */
+import { createHash } from "node:crypto";
 import type { SecretReader } from "../types.ts";
 import type { CacheCollector, UsageCollector } from "./konfig.ts";
+import { requestKey } from "./konfig.ts";
 
 export interface Reading {
   /** `<kolektor>:<dostawca>/<okno>` */
@@ -26,7 +29,26 @@ export interface Reading {
   problem?: string;
   /** To samo okno podane w jednej migawce kilka razy z różnymi wartościami. */
   conflict?: boolean;
+  /**
+   * Znacznik konta, z którego pochodzi pomiar: jednokierunkowy skrót, nigdy
+   * dane źródłowe. Brak – źródło nie podało tożsamości konta.
+   */
+  account?: string;
 }
+
+/**
+ * Znacznik konta: skrót SHA-256 z przedrostkiem domenowym, obcięty do 128
+ * bitów. Służy tylko do porównania „to samo konto czy inne”.
+ */
+export function accountTag(kind: "cache" | "usage", parts: unknown[]): string {
+  return createHash("sha256")
+    .update(`czujka-botow/konto-${kind}/v1\n${JSON.stringify(parts)}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+const nonEmpty = (v: unknown): string | null =>
+  typeof v === "string" && v ? v : null;
 
 export interface CollectorResult {
   name: string;
@@ -156,7 +178,7 @@ export function mergeDuplicates(readings: Reading[]): Reading[] {
     if (
       prev.conflict || prev.usedPercent !== r.usedPercent ||
       prev.resetsAt !== r.resetsAt || prev.measuredAt !== r.measuredAt ||
-      prev.stale !== r.stale
+      prev.stale !== r.stale || prev.account !== r.account
     ) {
       byRef.set(r.ref, {
         ...prev,
@@ -215,7 +237,11 @@ export interface CacheDeps {
 
 const PROVIDER = /^[A-Za-z0-9_-]{1,40}$/;
 
-/** Odczyt jednego pliku cache: tylko stan i limity, bez tożsamości konta. */
+/**
+ * Odczyt jednego pliku cache: stan, limity i znacznik konta (skrót odcisku
+ * danych logowania, przestrzeni roboczej i adresu konta – samych pól nigdzie
+ * nie zapisujemy).
+ */
 export function parseCacheFile(
   collector: string,
   provider: string,
@@ -251,6 +277,15 @@ export function parseCacheFile(
     };
   }
   const measuredAt = time(limits.checkedAt);
+  const auth = isObject(doc.auth) ? doc.auth : {};
+  const who = [
+    nonEmpty(limits.credentialFingerprint),
+    nonEmpty(auth.workspaceId),
+    nonEmpty(auth.email),
+  ];
+  const account = who.some((x) => x !== null)
+    ? accountTag("cache", who)
+    : undefined;
   const windows = Array.isArray(limits.windows) ? limits.windows : [];
   const readings: Reading[] = [];
   const names: string[] = [];
@@ -267,6 +302,7 @@ export function parseCacheFile(
       resetsAt: time(w.resetsAt),
       measuredAt,
       stale: false,
+      ...(account ? { account } : {}),
     }, now));
   }
   const cut = windows.length > MAX_WINDOWS;
@@ -375,11 +411,15 @@ export interface UsageDeps {
   timeoutMs?: number;
 }
 
-/** Migawka usługi zużycia w wersji 1. */
+/**
+ * Migawka usługi zużycia w wersji 1. Usługa nie podaje konta dostawcy, więc
+ * `account` to znacznik tego, czym ją pytamy (adres i login).
+ */
 export function parseUsageSnapshot(
   collector: string,
   doc: unknown,
   now: number,
+  account?: string,
 ): { readings: Reading[]; discovered: string[] } {
   if (!isObject(doc) || doc.version !== 1 || !Array.isArray(doc.meters)) {
     throw new CollectorError("nieznany format migawki (oczekiwano version 1)");
@@ -424,6 +464,7 @@ export function parseUsageSnapshot(
         measuredAt,
         stale: problem !== undefined,
         ...(problem ? { problem } : {}),
+        ...(account ? { account } : {}),
       }, now));
     }
     const kind = names.length
@@ -516,7 +557,16 @@ export async function collectUsage(
     const text = response.body
       ? await readStream(response.body, MAX_BYTES)
       : "";
-    const parsed = parseUsageSnapshot(c.name, JSON.parse(text), now);
+    // Znacznik konta: znormalizowany adres, źródło danych logowania i login
+    // (hasło nie wchodzi do skrótu).
+    const account = accountTag("usage", [
+      requestKey(c.url),
+      c.auth.type === "flota"
+        ? `flota:${c.auth.loginKey}`
+        : `plik:${c.auth.path}`,
+      login,
+    ]);
+    const parsed = parseUsageSnapshot(c.name, JSON.parse(text), now, account);
     result.readings = parsed.readings;
     result.discovered = parsed.discovered;
   } catch (error) {

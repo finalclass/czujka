@@ -33,6 +33,13 @@ export interface WindowHistory {
   identity?: string;
   current?: Segment;
   closed: ClosedSegment[];
+  /**
+   * Znacznik konta każdego pomiaru okna (`null` – źródło nie podało konta).
+   * Inny znacznik wiarygodnego odczytu = inne konto: zimny start.
+   */
+  accounts?: Record<string, string | null>;
+  /** Licznik zimnych startów po zmianie konta (do kursora i ponownej oceny). */
+  epoch?: number;
 }
 
 export interface CollectorHealth {
@@ -103,7 +110,12 @@ export function validateHistory(value: unknown): History {
     if (
       !isObject(w) || !Array.isArray(w.closed) ||
       !w.closed.every(validClosed) ||
-      (w.identity !== undefined && typeof w.identity !== "string")
+      (w.identity !== undefined && typeof w.identity !== "string") ||
+      (w.epoch !== undefined && !finite(w.epoch)) ||
+      (w.accounts !== undefined && (!isObject(w.accounts) ||
+        !Object.values(w.accounts).every((x) =>
+          x === null || typeof x === "string"
+        )))
     ) {
       throw new Error("uszkodzona historia okna");
     }

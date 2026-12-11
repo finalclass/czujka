@@ -7,8 +7,13 @@ import {
 } from "@std/assert";
 import { parse } from "@std/toml";
 import { ConfigError, type Item } from "../types.ts";
-import { type LimitsConfig, parseLimitsConfig } from "../limity/konfig.ts";
 import {
+  type LimitsConfig,
+  parseLimitsConfig,
+  requestKey,
+} from "../limity/konfig.ts";
+import {
+  accountTag,
   collectCache,
   collectUsage,
   MAX_BYTES,
@@ -394,6 +399,32 @@ budzet = "drugie"
       '["a:dost/weekly", "a:dost/weekly"]',
     ),
     "powtórzony pomiar",
+  );
+});
+
+Deno.test("limity konfig (L1-3, runda 2): adres różniący się fragmentem albo końcowym ukośnikiem to to samo źródło", () => {
+  const second = (adres: string) =>
+    CONFIG.replace(
+      '[[kolektor]]\nnazwa = "uslugi"',
+      `[[kolektor]]\nnazwa = "uslugi-2"\ntyp = "usage"\nadres = "${adres}"\nlogin = "przyklad.usage.login"\nhaslo = "przyklad.usage.haslo"\n\n[[kolektor]]\nnazwa = "uslugi"`,
+    );
+  for (
+    const adres of [
+      "https://usage.example.test/v1/usage#drugi",
+      "https://usage.example.test/v1/usage/",
+      "https://USAGE.Example.TEST:443/v1/usage//#x",
+    ]
+  ) rejects(second(adres), "to samo źródło co uslugi-2");
+  // Inna ścieżka albo inne zapytanie to inne źródło.
+  config(second("https://usage.example.test/v2/usage"));
+  config(second("https://usage.example.test/v1/usage?konto=2"));
+  assertEquals(
+    requestKey("https://Usage.Example.Test:443/v1/usage/#f"),
+    "https://usage.example.test/v1/usage",
+  );
+  assertEquals(
+    requestKey("https://h.example.test/#f"),
+    "https://h.example.test/",
   );
 });
 
@@ -1494,6 +1525,129 @@ Deno.test("limity (L1-9): zmiana źródła okna = zimny start historii i dedupli
       "zgłoszenie dla starej tożsamości zapomniane",
     );
   }
+});
+
+Deno.test("limity (L1-9, runda 2): inne konto w tym samym oknie i resecie = zimny start, stary sygnał wycofany", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  w.account = {
+    "dostawca-alfa": {
+      fingerprint: "odcisk-pierwszy",
+      auth: { email: "pierwsze@example.com", workspaceId: "przestrzen-1" },
+    },
+  };
+  const src = source(w, { dataDir: dir });
+  const before = await run(w, src, 0, 26, (h) => linear(w, h));
+  const signal = before.items.flat().find((i) => win(i) === "alfa-tydzien")!;
+  assert(signal, "kontrola: bez zmiany konta jest sygnał");
+  // To samo okno, ten sam reset, zużycie bez spadku – ale inne konto.
+  w.account["dostawca-alfa"] = {
+    fingerprint: "odcisk-drugi",
+    auth: { email: "drugie@example.com", workspaceId: "przestrzen-1" },
+  };
+  w.now += HOUR / 2;
+  linear(w, (w.now - T0) / HOUR);
+  assertEquals(
+    await src.revalidate(signal.check!),
+    "zmieniło się konto okna alfa-tydzien",
+  );
+  const after = await run(w, src, 27, 30, (h) => linear(w, h), before.cursor);
+  assertEquals(after.items.flat().filter((i) => win(i) === "alfa-tydzien"), []);
+  assertStringIncludes(
+    await report(src),
+    "alfa-tydzien: za krótka historia",
+  );
+  const saved = await savedHistory(dir);
+  assertEquals(saved.windows["alfa-tydzien"].epoch, 1);
+  assertEquals(saved.windows["alfa-tydzien"].closed, []);
+  // Znacznik konta to skrót: żadne dane źródłowe nie trafiają do historii.
+  const raw = await Deno.readTextFile(
+    `${dir}/limity/${[...Deno.readDirSync(`${dir}/limity`)][0].name}`,
+  );
+  for (const secret of ["odcisk", "example.com", "przestrzen"]) {
+    assert(!raw.includes(secret), secret);
+  }
+  for (const tag of Object.values(saved.windows["alfa-tydzien"].accounts!)) {
+    assert(tag === null || /^[0-9a-f]{32}$/.test(tag), String(tag));
+  }
+  // Inne okna (inne konta) nie tracą historii.
+  assertEquals(saved.windows["beta-tydzien"].epoch, undefined);
+});
+
+Deno.test("limity (L1-9, runda 2): historia sprzed znaczników konta przyjęta bez zerowania, tylko raz", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir });
+  await run(w, src, 0, 20, (h) => linear(w, h));
+  // Stan zapisany przez poprzednią wersję: bez `accounts` i `epoch`.
+  const [file] = [...Deno.readDirSync(`${dir}/limity`)];
+  const path = `${dir}/limity/${file.name}`;
+  const old = JSON.parse(await Deno.readTextFile(path));
+  for (const wh of Object.values(old.windows) as Record<string, unknown>[]) {
+    delete wh.accounts;
+    delete wh.epoch;
+  }
+  await Deno.writeTextFile(path, JSON.stringify(old));
+  const fresh = source(w, { dataDir: dir });
+  const next = await run(w, fresh, 20.5, 26, (h) => linear(w, h));
+  assertEquals(next.items.flat().map(win), ["alfa-tydzien"]);
+  let saved = await savedHistory(dir);
+  assertEquals(saved.windows["alfa-tydzien"].epoch, undefined);
+  assert(saved.windows["alfa-tydzien"].current!.samples.length > 40);
+  // Po przyjęciu znaczników zmiana konta już zeruje historię.
+  w.account = { "dostawca-alfa": { fingerprint: "odcisk-inny" } };
+  await run(w, fresh, 26.5, 26.5, (h) => linear(w, h), next.cursor);
+  saved = await savedHistory(dir);
+  assertEquals(saved.windows["alfa-tydzien"].epoch, 1);
+  assertEquals(saved.windows["alfa-tydzien"].current!.samples.length, 1);
+});
+
+Deno.test("limity (L1-9, runda 2): usługa Usage – znacznik konta z adresu i loginu", async () => {
+  const dir = await Deno.makeTempDir();
+  const withFile = USAGE_ONLY.replace(
+    'login = "przyklad.usage.login"\nhaslo = "przyklad.usage.haslo"',
+    'plik_logowania = "/atrapa/logowanie.json"',
+  );
+  const w = world();
+  let username = "uzytkownik-1";
+  const src = source(w, {
+    dataDir: dir,
+    config: withFile,
+    readLoginFile: () =>
+      Promise.resolve(JSON.stringify({ username, password: "haslo-z-pliku" })),
+  });
+  await run(w, src, 0, 2, (h) => {
+    w.usage.alfa = { weekly: [20 + 0.5 * h, RESET] };
+  });
+  let saved = await savedHistory(dir);
+  assertEquals(saved.windows.tydzien.epoch, undefined);
+  assertEquals(saved.windows.tydzien.current!.samples.length, 5);
+  // Inny login w tym samym pliku: inne konto usługi – zimny start.
+  username = "uzytkownik-2";
+  await run(w, src, 2.5, 2.5, (h) => {
+    w.usage.alfa = { weekly: [20 + 0.5 * h, RESET] };
+  });
+  saved = await savedHistory(dir);
+  assertEquals(saved.windows.tydzien.epoch, 1);
+  assertEquals(saved.windows.tydzien.current!.samples.length, 1);
+  const raw = JSON.stringify(saved);
+  assert(!raw.includes("uzytkownik"));
+  assert(!raw.includes("haslo"));
+  // Ten sam znacznik dla tych samych danych, inny dla innych (unit).
+  const snap = {
+    version: 1,
+    meters: [{
+      id: "alfa",
+      updatedAt: new Date(T0).toISOString(),
+      windows: [{ label: "weekly", usedPercent: 1, resetsAt: null }],
+    }],
+  };
+  assertEquals(
+    parseUsageSnapshot("u", snap, T0, accountTag("usage", ["x", "y"]))
+      .readings[0].account,
+    accountTag("usage", ["x", "y"]),
+  );
+  assert(accountTag("usage", ["x", "y"]) !== accountTag("cache", ["x", "y"]));
 });
 
 Deno.test("limity: restart demona – historia i deduplikacja przetrwają", async () => {

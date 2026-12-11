@@ -32,6 +32,7 @@ import {
   type History,
   HistoryFile,
   RESET_TOLERANCE_MS,
+  type WindowHistory,
 } from "../limity/historia.ts";
 import {
   combine,
@@ -67,6 +68,8 @@ interface Signal {
   budget: number;
   /** Zgłoszone zakresy. */
   scopes: string[];
+  /** Licznik zmian konta okna w chwili zgłoszenia (brak – stan sprzed zmiany). */
+  epoch?: number;
 }
 
 interface Cursor {
@@ -87,7 +90,8 @@ function asCursor(value: unknown): Cursor {
     if (
       typeof sig?.identity === "string" && finite(sig.at) &&
       finite(sig.reset) && finite(sig.budget) && Array.isArray(sig.scopes) &&
-      sig.scopes.every((x) => typeof x === "string")
+      sig.scopes.every((x) => typeof x === "string") &&
+      (sig.epoch === undefined || finite(sig.epoch))
     ) {
       out.signals[key] = {
         identity: sig.identity,
@@ -95,6 +99,7 @@ function asCursor(value: unknown): Cursor {
         reset: sig.reset,
         budget: sig.budget,
         scopes: sig.scopes as string[],
+        ...(finite(sig.epoch) ? { epoch: sig.epoch } : {}),
       };
     }
   }
@@ -276,6 +281,8 @@ interface Check {
   reset: number;
   budget: number;
   scopes: string[];
+  /** Licznik zmian konta okna (brak – dostawa sprzed tej zmiany). */
+  epoch?: number;
 }
 
 function parseCheck(text: string): Check | null {
@@ -283,12 +290,36 @@ function parseCheck(text: string): Check | null {
     const c = JSON.parse(text);
     return typeof c?.window === "string" && typeof c.identity === "string" &&
         finite(c.reset) && finite(c.budget) && Array.isArray(c.scopes) &&
-        c.scopes.every((x: unknown) => typeof x === "string")
+        c.scopes.every((x: unknown) => typeof x === "string") &&
+        (c.epoch === undefined || finite(c.epoch))
       ? c
       : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Pilnuje konta okna: znacznik konta każdego wiarygodnego odczytu porównany z
+ * zapamiętanym dla tego pomiaru. Nowy pomiar (albo historia sprzed tej
+ * funkcji) – znacznik przyjęty bez zerowania. Inny znacznik (także pojawienie
+ * się albo zniknięcie znacznika) – inne konto: zimny start historii i nowy
+ * licznik `epoch`, który unieważnia wcześniejsze zgłoszenia.
+ */
+function sameAccount(wh: WindowHistory, list: Reading[]): WindowHistory {
+  const seen: Record<string, string | null> = {};
+  for (const r of list) if (!r.stale) seen[r.ref] = r.account ?? null;
+  const known = wh.accounts ?? {};
+  const changed = Object.entries(seen).some(([ref, tag]) =>
+    ref in known && known[ref] !== tag
+  );
+  if (!changed) return { ...wh, accounts: { ...known, ...seen } };
+  return {
+    ...(wh.identity !== undefined ? { identity: wh.identity } : {}),
+    closed: [],
+    accounts: { ...known, ...seen },
+    epoch: (wh.epoch ?? 0) + 1,
+  };
 }
 
 interface Assessment {
@@ -412,19 +443,22 @@ export class LimitsSource implements Source {
       if (!wh || wh.identity !== w.identity) {
         wh = history.windows[w.name] = { identity: w.identity, closed: [] };
       }
-      const m = combine(
-        w.measures.flatMap((x) =>
-          readings.get(`${x.collector}:${x.key}`) ?? []
-        ),
-        now,
-        p,
+      const list = w.measures.flatMap((x) =>
+        readings.get(`${x.collector}:${x.key}`) ?? []
       );
+      wh = history.windows[w.name] = sameAccount(wh, list);
+      const m = combine(list, now, p);
       if (!m.ok || m.measure.reset === null || m.measure.reset <= now) {
         continue;
       }
       addSample(wh, m.measure.at, m.measure.used, m.measure.reset);
     }
     return { readings, now };
+  }
+
+  /** Licznik zmian konta okna (0 – bez zmian albo stan sprzed tej funkcji). */
+  private epoch(history: History, window: string): number {
+    return history.windows[window]?.epoch ?? 0;
   }
 
   private assess(
@@ -447,7 +481,7 @@ export class LimitsSource implements Source {
     return Math.min(now + this.config.params.validityMs, ...resets);
   }
 
-  private item(o: Opportunity, now: number): Item {
+  private item(o: Opportunity, now: number, epoch: number): Item {
     const p = this.config.params;
     const w = o.window;
     const r = w.result;
@@ -483,6 +517,7 @@ export class LimitsSource implements Source {
       reset: r.reset!,
       budget: o.budget,
       scopes: o.pools.map((a) => a.pool.name),
+      epoch,
     };
     return {
       ref: `okno ${w.window.name} (reset ${
@@ -496,11 +531,17 @@ export class LimitsSource implements Source {
   }
 
   /** Czy okazja jest nowa wobec ostatniego zgłoszenia w tym oknie. */
-  private fresh(o: Opportunity, prev: Signal | undefined, now: number) {
+  private fresh(
+    o: Opportunity,
+    prev: Signal | undefined,
+    now: number,
+    epoch: number,
+  ) {
     const p = this.config.params;
     const reset = o.window.result.reset!;
     if (
       !prev || prev.identity !== o.window.window.identity ||
+      (prev.epoch ?? 0) !== epoch ||
       Math.abs(prev.reset - reset) > RESET_TOLERANCE_MS
     ) return true;
     // Ta sama okazja nie wraca; istotna zmiana (wzrost budżetu o co najmniej
@@ -516,22 +557,28 @@ export class LimitsSource implements Source {
     const { windows, pools, found } = this.assess(history, readings, now);
     const prev = asCursor(cursor);
     const next: Cursor = { signals: {} };
-    // Zapamiętane zgłoszenia tylko do resetu i tylko dla bieżącej tożsamości.
+    // Zapamiętane zgłoszenia tylko do resetu i tylko dla bieżącej tożsamości
+    // (źródła i konta okna).
     for (const [key, s] of Object.entries(prev.signals)) {
       const w = this.config.windows.find((x) => x.name === key);
-      if (s.reset > now && w?.identity === s.identity) next.signals[key] = s;
+      if (
+        s.reset > now && w?.identity === s.identity &&
+        (s.epoch ?? 0) === this.epoch(history, key)
+      ) next.signals[key] = s;
     }
     const items: Item[] = [];
     for (const o of found) {
       const key = o.window.window.name;
-      if (!this.fresh(o, next.signals[key], now)) continue;
-      items.push(this.item(o, now));
+      const epoch = this.epoch(history, key);
+      if (!this.fresh(o, next.signals[key], now, epoch)) continue;
+      items.push(this.item(o, now, epoch));
       next.signals[key] = {
         identity: o.window.window.identity,
         at: now,
         reset: o.window.result.reset!,
         budget: o.budget,
         scopes: o.pools.map((a) => a.pool.name),
+        epoch,
       };
     }
     history.assessments = { status: statusLines(windows, pools, now) };
@@ -567,6 +614,9 @@ export class LimitsSource implements Source {
     if (!w || w.window.identity !== check.identity) {
       return `zmieniło się źródło okna ${check.window}`;
     }
+    if ((check.epoch ?? 0) !== this.epoch(history, check.window)) {
+      return `zmieniło się konto okna ${check.window}`;
+    }
     const o = found.find((x) => x.window.window.name === check.window);
     if (!o) {
       return `okno ${check.window} nie ma już nadwyżki (${
@@ -597,7 +647,9 @@ export class LimitsSource implements Source {
     const { readings, now } = await this.gather(history);
     const { windows, pools, found } = this.assess(history, readings, now);
     return {
-      items: found.map((o) => this.item(o, now)),
+      items: found.map((o) =>
+        this.item(o, now, this.epoch(history, o.window.window.name))
+      ),
       lines: [
         ...this.collectorLines(history, now),
         ...statusLines(windows, pools, now),

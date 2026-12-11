@@ -300,9 +300,23 @@ function parseMeasure(
   return { collector: match[1], key: `${match[2]}/${match[3]}` };
 }
 
-/** Źródło kolektora w tożsamości okna (katalog albo adres). */
+/**
+ * Adres usługi jako klucz źródła: bez fragmentu (`#…` nie trafia do serwera) i
+ * bez końcowych ukośników ścieżki; wielkość liter hosta i domyślny port
+ * normalizuje już `URL`. Zapytanie zostaje (to może być inne źródło).
+ */
+export function requestKey(href: string): string {
+  const url = new URL(href);
+  url.hash = "";
+  if (url.pathname !== "/") {
+    url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+  }
+  return url.href;
+}
+
+/** Źródło kolektora w tożsamości okna (katalog albo znormalizowany adres). */
 function collectorSource(c: Collector): string {
-  return c.type === "cache" ? `cache:${c.dir}` : `usage:${c.url}`;
+  return c.type === "cache" ? `cache:${c.dir}` : `usage:${requestKey(c.url)}`;
 }
 
 function parseWindow(
