@@ -6,13 +6,24 @@ import {
   assertThrows,
 } from "@std/assert";
 import { ConfigError } from "../types.ts";
-import { FILE_LINES, FileSource, parseFileConfig } from "./file.ts";
+import {
+  FILE_BYTES,
+  FILE_LINES,
+  FILE_MATCHES,
+  type FileLimits,
+  FileSource,
+  parseFileConfig,
+} from "./file.ts";
 
 async function bot() {
   const root = await Deno.makeTempDir();
   const dir = `${root}/bot`;
   await Deno.mkdir(dir);
-  const source = (sciezka = "zadania.md", wzorzec?: string) =>
+  const source = (
+    sciezka = "zadania.md",
+    wzorzec?: string,
+    limits?: FileLimits,
+  ) =>
     new FileSource(
       parseFileConfig({
         typ: "plik",
@@ -20,6 +31,7 @@ async function bot() {
         ...(wzorzec ? { wzorzec } : {}),
       }),
       dir,
+      limits,
     );
   return { root, dir, source };
 }
@@ -200,4 +212,145 @@ Deno.test("plik: przekroczenie twardych limitów budzi uwagą raz na stan (R1-2)
   await Deno.writeTextFile(`${dir}/zadania.md`, "- [ ] p0\n" + "y".repeat(300));
   r = await s.poll(r.cursor, 50);
   assertStringIncludes(r.notes.join("\n"), "ponad 200 bajtów");
+});
+
+/**
+ * Czas modyfikacji w przeszłości. ctime ustawia się wtedy na „teraz”, więc
+ * takie źródło w testach dostaje zerowy próg świeżości (`SETTLED`).
+ */
+async function settle(path: string) {
+  const past = new Date(Date.now() - 60_000);
+  await Deno.utime(path, past, past);
+  await new Promise((done) => setTimeout(done, 5));
+}
+
+const SETTLED: FileLimits = {
+  bytes: FILE_BYTES,
+  matches: FILE_MATCHES,
+  racyMs: 0,
+};
+
+const tasks = (n: number) =>
+  Array.from({ length: n }, (_, i) => `- [ ] p${i + 1}`);
+
+type Change = [string, (l: string[]) => string[], boolean];
+
+// `restart`: zmienia kolejność pasujących linii (ocena od nowa); inaczej
+// seria trwa dalej. Pierwsze cztery nie zmieniają zbioru pasujących linii,
+// więc sam odcisk zbioru ich nie odróżni.
+const CHANGES: Change[] = [
+  [
+    "501 na początek",
+    (l) => [l[500], ...l.slice(0, 500), ...l.slice(501)],
+    true,
+  ],
+  [
+    "zamiana 1 i 600",
+    (l) => [l[599], ...l.slice(1, 599), l[0], ...l.slice(600)],
+    true,
+  ],
+  ["odwrócenie", (l) => [...l].reverse(), true],
+  [
+    "przesunięcie 500 na koniec",
+    (l) => [...l.slice(0, 499), ...l.slice(500), l[499]],
+    true,
+  ],
+  ["usunięcie pierwszej", (l) => l.slice(1), true],
+  ["nowa na początku", (l) => ["- [ ] nowa", ...l], true],
+  ["niepasująca na początku", (l) => ["tekst", ...l], false],
+];
+
+Deno.test("plik: zmiana pliku między porcjami – ocena od nowa na nowej migawce, każda linia oceniona przed zatwierdzeniem (R1-2)", async () => {
+  for (const [name, change, restart] of CHANGES) {
+    for (const old of [false, true]) {
+      const label = `${name}${old ? " (stary czas modyfikacji)" : ""}`;
+      const { dir, source } = await bot();
+      const path = `${dir}/zadania.md`;
+      const before = tasks(1000);
+      await Deno.writeTextFile(path, before.join("\n"));
+      if (old) await settle(path);
+      const s = old ? source("zadania.md", undefined, SETTLED) : source();
+      let r = await s.poll(null, 500);
+      assertEquals(r.items.length, 500);
+      assert(r.more);
+      const after = change(before);
+      await Deno.writeTextFile(path, after.join("\n"));
+      if (old) await settle(path);
+      // Od zmiany: wszystkie porcje aż do zatwierdzenia.
+      const evaluated: string[] = [];
+      let cursor = r.cursor;
+      let pages = 0;
+      do {
+        r = await s.poll(cursor, 500);
+        evaluated.push(...r.items.map((i) => i.text));
+        cursor = r.cursor;
+      } while (r.more && ++pages < 10);
+      assertEquals(r.more, false, label);
+      const matching = after.filter((l) => l.startsWith("- [ ]"));
+      assertEquals(evaluated, restart ? matching : matching.slice(500), label);
+      assertEquals(
+        (await s.poll(cursor, 500)).items,
+        [],
+        `${label}: zatwierdzony`,
+      );
+    }
+  }
+});
+
+Deno.test("plik: jedna migawka na serię porcji – plik czytany raz, nie przy każdej porcji (R2-4)", async () => {
+  const { dir, source } = await bot();
+  const path = `${dir}/zadania.md`;
+  const many = tasks(1000);
+  await Deno.writeTextFile(path, many.join("\n"));
+  await settle(path);
+  const s = source("zadania.md", undefined, SETTLED);
+  let cursor: unknown = null;
+  let r;
+  const seen: string[] = [];
+  do {
+    r = await s.poll(cursor, 50);
+    seen.push(...r.items.map((i) => i.text));
+    cursor = r.cursor;
+  } while (r.more);
+  assertEquals(seen, many);
+  assertEquals(s.reads, 1, "20 porcji z jednego odczytu");
+  // Sam znacznik zmieniony (ta sama treść): ponowny odczyt, seria trwa dalej.
+  r = await s.poll(null, 50);
+  const reads = s.reads;
+  await Deno.writeTextFile(path, many.join("\n"));
+  await settle(path);
+  r = await s.poll(r.cursor, 50);
+  assertEquals(r.items[0].text, "- [ ] p51", "kontynuacja od pozycji");
+  assertEquals(s.reads, reads + 1);
+  // Nowa instancja (restart demona): odczyt i kontynuacja tej samej migawki.
+  const fresh = source("zadania.md", undefined, SETTLED);
+  r = await fresh.poll(r.cursor, 50);
+  assertEquals(r.items[0].text, "- [ ] p101");
+  assertEquals(fresh.reads, 1);
+  // Rozsądne twarde limity dla pliku z listą zadań.
+  assertEquals(FILE_BYTES, 8 * 1024 * 1024);
+  assertEquals(FILE_MATCHES, 5_000);
+});
+
+Deno.test("plik: świeżo zmieniony plik czytany przy każdej porcji – zmiana w tej samej milisekundzie widoczna", async () => {
+  const { dir, source } = await bot();
+  const path = `${dir}/zadania.md`;
+  const many = tasks(200);
+  await Deno.writeTextFile(path, many.join("\n"));
+  const s = source();
+  let r = await s.poll(null, 50);
+  r = await s.poll(r.cursor, 50);
+  assertEquals(s.reads, 2, "domyślny próg: migawka sprzed chwili niepewna");
+  // Zamiana linii bez zmiany rozmiaru, z przywróconym czasem modyfikacji.
+  const info = await Deno.stat(path);
+  const swapped = [
+    many[150],
+    ...many.slice(1, 150),
+    many[0],
+    ...many.slice(151),
+  ];
+  await Deno.writeTextFile(path, swapped.join("\n"));
+  await Deno.utime(path, info.atime!, info.mtime!);
+  r = await s.poll(r.cursor, 50);
+  assertEquals(r.items[0].text, "- [ ] p151", "ocena od nowa");
 });

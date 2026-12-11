@@ -200,12 +200,16 @@ pasujące do wzorca, a ich zbiór różni się od ostatnio zgłoszonego (odcisk 
 stanie) – ten sam zbiór nie budzi drugi raz. Wybudzenie podaje liczbę linii i
 same linie (przycięte, jako niezaufane dane), nowe oznaczone „(nowa)”. Plik jest
 czytany strumieniowo w całości; każda pasująca linia przechodzi przez filtry.
-Gdy linii jest więcej, niż mieści jeden przebieg (ok. 500), reszta przychodzi w
-kolejnych wybudzeniach zaraz potem, a zbiór uznaje się za zgłoszony dopiero po
-ostatniej porcji (zmiana pliku w trakcie zaczyna od początku). Twarde limity: 64
-MB pliku i 20 000 pasujących linii; przekroczenie budzi bota uwagą (raz na
-zmianę stanu), nigdy nie przechodzi po cichu. Brak pliku to nie błąd: czujka
-czeka, aż powstanie.
+Gdy linii jest więcej, niż mieści jeden przebieg (ok. 500), reszta jest oceniana
+w kolejnych przebiegach zaraz potem, a zbiór uznaje się za zgłoszony dopiero po
+ostatniej porcji. Wszystkie porcje pochodzą z jednej migawki pliku (przed każdą
+porcją sprawdzane są tylko rozmiar i czasy modyfikacji); gdy kolejność
+pasujących linii zmieni się między porcjami, ocena zaczyna od nowa na nowej
+migawce. Uwaga o porcjach trafia tylko do wybudzenia z trafieniem – linie
+odrzucone przez filtry nie budzą. Twarde limity: 8 MiB pliku i 5000 pasujących
+linii; przekroczenie budzi bota uwagą (także samą, bez trafień; raz na zmianę
+stanu), nigdy nie przechodzi po cichu. Brak pliku to nie błąd: czujka czeka, aż
+powstanie.
 
 ### Stałe godziny i okno ciszy
 
@@ -228,17 +232,22 @@ zakresy. Przebieg `o` pominięty przez postój, ciszę albo długi poprzedni
 przebieg wykonuje się raz, nie tyle razy, ile terminów minęło (następny termin
 liczy się od chwili odczytu źródła). Nowa czujka z `o` sprawdza źródło dopiero o
 pierwszym terminie; od razu (także w ciszy, bez budzenia) ustala tylko punkt „od
-teraz” poczty i Zulipa, gdy plik nie podaje `start_uid`/`start_id`. W ciszy
-czujka nie sprawdza źródła i nie budzi; wybudzenia z kolejki czekają. Po ciszy
-jeden przebieg nadrabia wszystko jednym wybudzeniem. Szabat trwa od zachodu
-słońca w piątek (minus margines) do zachodu w sobotę (plus margines) we
-wskazanym miejscu. Wszystko jest liczone z bieżącej chwili w podanej strefie,
-więc zmiana czasu ani zmiana strefy w pliku niczego nie gubią ani nie dublują;
-zmiana `co`/`o`/`strefa` przelicza następny termin (najwyżej jeden dodatkowy
-przebieg). Ustawienia, przy których cisza nie miałaby końca (np. godziny
-aktywności w całości w szabat) albo miejsce, gdzie w niektóre dni słońce nie
-zachodzi, są błędem pliku (`sprawdz`, dziennik i status demona). Gdy końca ciszy
-nie da się wyznaczyć, demon sprawdza ją co kwadrans i odnotowuje to w dzienniku.
+teraz” poczty i Zulipa, gdy plik nie podaje `start_uid`/`start_id` (po błędzie
+połączenia ponawia to w zwykłym rytmie, także w ciszy). W ciszy czujka nie
+sprawdza źródła i nie budzi; wybudzenia z kolejki czekają. Po ciszy jeden
+przebieg nadrabia wszystko jednym wybudzeniem. Szabat trwa od zachodu słońca w
+piątek (minus margines) do zachodu w sobotę (plus margines) we wskazanym
+miejscu. Wszystko jest liczone z bieżącej chwili w podanej strefie, więc zmiana
+czasu ani zmiana strefy w pliku niczego nie gubią ani nie dublują; zmiana
+`co`/`o`/`strefa` przelicza następny termin (najwyżej jeden dodatkowy przebieg).
+Ustawienia, przy których cisza nie miałaby końca (np. godziny aktywności w
+całości w szabat) albo miejsce, gdzie w niektóre dni słońce nie zachodzi, są
+błędem tej czujki: wstrzymują tylko ją, pozostałe czujki z pliku działają, a
+błąd widać w `sprawdz`, `status` i dzienniku. Okno godzin, które w tygodniu
+zmiany czasu wypada w luce (np. `02:15-02:45` w Warszawie), jest w tym jednym
+tygodniu pominięte – to nie błąd; powtórzona jesienią godzina liczy się w obu
+wystąpieniach. Gdy końca ciszy nie da się wyznaczyć, demon sprawdza ją co
+kwadrans i odnotowuje to w dzienniku.
 
 ## Polecenia
 

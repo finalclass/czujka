@@ -16,17 +16,24 @@ import { onlyKeys } from "../validate.ts";
 
 export const DEFAULT_PATTERN = String.raw`^\s*[-*] \[ \]`;
 /**
- * Twardy limit odczytu pliku (bajty). Plik jest czytany strumieniowo w całości
- * do tej granicy; dalszej części czujka nie widzi i mówi o tym uwagą, która
- * budzi bota (raz na zmianę stanu).
+ * Twardy limit odczytu pliku (bajty), rozsądny dla listy zadań. Plik jest
+ * czytany strumieniowo w całości do tej granicy; dalszej części czujka nie
+ * widzi i mówi o tym uwagą, która budzi bota (raz, dopóki limit jest
+ * przekroczony).
  */
-export const FILE_BYTES = 64 * 1024 * 1024;
+export const FILE_BYTES = 8 * 1024 * 1024;
 /** Twardy limit pasujących linii; nadmiar liczony i zgłaszany uwagą. */
-export const FILE_MATCHES = 20_000;
+export const FILE_MATCHES = 5_000;
 /** Mniej więcej tyle pasujących linii mieści jeden przebieg demona (porcje). */
 export const FILE_LINES = 500;
 /** Skróty ostatnio zgłoszonych linii (do oznaczania nowych) – najwyżej tyle. */
 const KNOWN_LINES = 2_000;
+/**
+ * Migawka pliku zmienionego krócej niż tyle przed odczytem nie jest ponownie
+ * używana: kolejna zmiana w tej samej chwili (ta sama milisekunda w czasie
+ * modyfikacji, ten sam rozmiar) byłaby niewidoczna w znaczniku.
+ */
+const RACY_MS = 1_000;
 /** Wzorzec sprawdzany na początku linii tej długości. */
 const LINE_CHARS = 2_000;
 
@@ -39,6 +46,8 @@ export interface FileConfig {
 export interface FileLimits {
   bytes: number;
   matches: number;
+  /** Próg „świeżo zmienionego” pliku (domyślnie {@link RACY_MS}; testy). */
+  racyMs?: number;
 }
 
 interface FileCursor {
@@ -51,10 +60,12 @@ interface FileCursor {
   /** Zgłoszono już przekroczenie twardego limitu dla tego stanu pliku. */
   warn?: boolean;
   /**
-   * Zgłaszanie zbioru `fp` w porcjach: kolejna porcja od pozycji `offset`.
-   * Odcisk zatwierdza się dopiero po ostatniej porcji.
+   * Zgłaszanie zbioru w porcjach: kolejna porcja od pozycji `offset` w
+   * migawce o odcisku kolejności `order` (pasujące linie w kolejności pliku).
+   * Gdy plik zmieni się między porcjami, ocena zaczyna się od nowa na nowej
+   * migawce; odcisk zbioru zatwierdza się dopiero po jej ostatniej porcji.
    */
-  pending?: { fp: string; offset: number };
+  pending?: { order: string; offset: number };
 }
 
 export function parseFileConfig(raw: Record<string, unknown>): FileConfig {
@@ -95,11 +106,12 @@ function asCursor(value: unknown): FileCursor | null {
   const cursor: FileCursor = { fp: c.fp, lines: c.lines as string[] };
   if (c.partial === true) cursor.partial = true;
   if (c.warn === true) cursor.warn = true;
+  // Porcja bez odcisku kolejności (starszy stan) zaczyna od nowa.
   const p = c.pending as Record<string, unknown> | undefined;
   if (
-    p && typeof p === "object" && typeof p.fp === "string" &&
+    p && typeof p === "object" && typeof p.order === "string" &&
     Number.isSafeInteger(p.offset) && (p.offset as number) > 0
-  ) cursor.pending = { fp: p.fp, offset: p.offset as number };
+  ) cursor.pending = { order: p.order, offset: p.offset as number };
   return cursor;
 }
 
@@ -114,9 +126,28 @@ interface Snapshot {
   truncated: boolean;
 }
 
+/** Migawka z obliczonymi skrótami; kolejne porcje korzystają z niej bez odczytu. */
+interface Reading {
+  /**
+   * Ścieżka, rozmiar, czasy i i-węzeł pliku sprzed odczytu; `null`, gdy pliku
+   * nie ma albo zmienił się przed chwilą (migawka do jednorazowego użytku).
+   */
+  stamp: string | null;
+  snap: Snapshot;
+  hashes: string[];
+  /** Odcisk zbioru pasujących linii (bez kolejności). */
+  fp: string;
+  /** Odcisk pasujących linii w kolejności pliku (wiąże porcje z migawką). */
+  order: string;
+}
+
 export class FileSource implements Source {
   readonly description: string;
   private readonly pattern: RegExp;
+  /** Ostatnia migawka (tylko w pamięci; po restarcie demona – nowy odczyt). */
+  private last?: Reading;
+  /** Liczba pełnych odczytów pliku (diagnostyka, testy). */
+  reads = 0;
 
   constructor(
     private readonly config: FileConfig,
@@ -216,18 +247,66 @@ export class FileSource implements Source {
   }
 
   /**
-   * Pasujące linie w porcjach po `limit`: odcisk całego zbioru zatwierdza się
-   * dopiero po ostatniej porcji, więc każda linia jest oceniona przez filtry
-   * przed uznaniem zbioru za zgłoszony. Zmiana pliku w trakcie zaczyna
-   * zgłaszanie nowego zbioru od początku.
+   * Tani znacznik aktualności pliku: ścieżka rzeczywista, rozmiar, czas
+   * modyfikacji i zmiany stanu, i-węzeł; `null`, gdy pliku nie ma.
    */
-  async poll(cursor: unknown, limit = FILE_LINES): Promise<PollResult> {
-    const saved = asCursor(cursor);
+  private async stamp(): Promise<{ key: string; changed: number } | null> {
+    const real = await this.resolve();
+    if (!real) return null;
+    const info = await Deno.stat(real);
+    const mtime = info.mtime?.getTime() ?? null;
+    const ctime = info.ctime?.getTime() ?? null;
+    return {
+      key: JSON.stringify([
+        real,
+        info.size,
+        mtime,
+        ctime,
+        info.ino ?? null,
+        info.dev,
+      ]),
+      // Bez czasów pliku: jak zmieniony przed chwilą (bez ponownego użycia).
+      changed: Math.max(mtime ?? Infinity, ctime ?? Infinity),
+    };
+  }
+
+  /** Pełny odczyt pliku i skróty pasujących linii; zapamiętany jako migawka. */
+  private async read(): Promise<Reading> {
+    // Znacznik sprzed odczytu: zmiana w trakcie odczytu wymusi kolejny.
+    const before = await this.stamp();
+    const racy = this.limits.racyMs ?? RACY_MS;
+    const stamp = before && before.changed < Date.now() - racy
+      ? before.key
+      : null;
     const snap = await this.snapshot();
+    this.reads++;
     const hashes = await Promise.all(snap.matches.map((m) => digest(m.text)));
     const fp = await digest(
       JSON.stringify([[...hashes].sort(), snap.total, snap.truncated]),
     );
+    const order = await digest(
+      JSON.stringify([hashes, snap.total, snap.truncated]),
+    );
+    const reading = { stamp, snap, hashes, fp, order };
+    this.last = stamp ? reading : undefined;
+    return reading;
+  }
+
+  /**
+   * Pasujące linie w porcjach po `limit`, wszystkie z jednej migawki pliku:
+   * kolejna porcja czyta plik ponownie tylko, gdy zmienił się jego znacznik, a
+   * gdy zmieniła się treść (kolejność pasujących linii), ocena zaczyna się od
+   * nowa na nowej migawce. Odcisk zbioru zatwierdza się dopiero po ostatniej
+   * porcji, więc żadna pasująca linia nie trafia do niego bez oceny filtrami.
+   */
+  async poll(cursor: unknown, limit = FILE_LINES): Promise<PollResult> {
+    const saved = asCursor(cursor);
+    const pending = saved?.pending;
+    const reuse = pending && this.last?.order === pending.order &&
+      this.last.stamp === (await this.stamp())?.key;
+    const { snap, hashes, fp, order } = reuse && this.last
+      ? this.last
+      : await this.read();
     const over = snap.truncated || snap.total > snap.matches.length;
     const committed: FileCursor = {
       fp,
@@ -243,6 +322,8 @@ export class FileSource implements Source {
         { name: "odcisk", value: fp },
       ],
     };
+    // Przekroczenie twardego limitu budzi samo (raz na stan pliku); uwaga o
+    // porcjach – tylko przy wybudzeniu z trafieniem.
     const warnings: string[] = [];
     if (snap.truncated) {
       warnings.push(
@@ -254,7 +335,7 @@ export class FileSource implements Source {
         `Pasujących linii jest ${snap.total}; czujka śledzi tylko pierwsze ${snap.matches.length}, resztę odczytaj z pliku ${this.config.sciezka}.`,
       );
     }
-    const offset = saved?.pending?.fp === fp ? saved.pending.offset : 0;
+    const offset = pending?.order === order ? pending.offset : 0;
     if (!offset && (!snap.matches.length || saved?.fp === fp)) {
       // Nic nowego do zgłoszenia; przekroczenie limitu budzi raz na stan.
       const notes = over && !saved?.warn ? warnings : [];
@@ -271,8 +352,9 @@ export class FileSource implements Source {
       text: m.text,
     }));
     const notes = offset ? [] : [...warnings];
+    const info: string[] = [];
     if (snap.matches.length > FILE_LINES) {
-      notes.push(
+      info.push(
         `Pasujących linii jest ${snap.matches.length}; czujka zgłasza je po kolei, porcjami w kolejnych wybudzeniach.`,
       );
     }
@@ -282,13 +364,14 @@ export class FileSource implements Source {
         lines: saved?.lines ?? [],
         ...(saved?.partial ? { partial: true as const } : {}),
         ...(saved?.warn ? { warn: true as const } : {}),
-        pending: { fp, offset: end },
+        pending: { order, offset: end },
       }
       : committed;
     return {
       items,
       cursor: next,
       notes,
+      ...(info.length ? { info } : {}),
       more,
       origin,
       heading: "Pasujące linie",

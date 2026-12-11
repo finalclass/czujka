@@ -34,6 +34,11 @@ export interface PollResult {
   cursor: unknown;
   /** Zdarzenia warte wybudzenia także bez pasujących elementów. */
   notes: string[];
+  /**
+   * Uwagi dołączane tylko do wybudzenia z pasującymi elementami (same nie
+   * budzą), np. że elementy przychodzą porcjami.
+   */
+  info?: string[];
   /** Czy źródło ma jeszcze kolejne elementy ponad limit. */
   more: boolean;
   /** Skąd są elementy, np. konto, UIDVALIDITY, folder (bez sekretów). */

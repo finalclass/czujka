@@ -1774,3 +1774,50 @@ slowa = ["pytanie 6"]
     iso("2026-12-11T07:00:00Z"),
   );
 });
+
+Deno.test("demon: plik – uwaga o porcjach tylko przy wybudzeniu z trafieniem, limit budzi sam raz (R2-3)", async () => {
+  const run = async (lines: number, slowa: string) => {
+    const env = await setup();
+    env.clock.now = iso("2026-12-10T10:00:00Z");
+    const tasks = Array.from(
+      { length: lines },
+      (_, i) => `- [ ] pytanie ${i + 1}`,
+    );
+    await Deno.writeTextFile(`${env.bots}/alfa/pytania.md`, tasks.join("\n"));
+    await Deno.writeTextFile(
+      `${env.bots}/alfa/czujki.toml`,
+      TASKS + `
+[[czujka.filtr]]
+typ = "slowa"
+slowa = ["${slowa}"]
+`,
+    );
+    const d = await env.daemon();
+    await d.tick();
+    env.clock.now = iso("2026-12-10T13:00:00Z");
+    for (let i = 0; i < 40; i++) {
+      await d.tick();
+      later(env, 10_000);
+    }
+    return { env, d };
+  };
+  // 1100 linii, filtr odrzuca wszystkie: żadnego wybudzenia.
+  let { env, d } = await run(1100, "nic-takiego");
+  assertEquals(env.woken, []);
+  assertEquals(
+    d.state.watches["alfa/pytania"].next,
+    iso("2026-12-11T07:00:00Z"),
+    "seria porcji zakończona",
+  );
+  // Trafienie w drugiej porcji: uwaga o porcjach tylko przy nim.
+  ({ env } = await run(1100, "pytanie 700"));
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "pytanie 700");
+  assertStringIncludes(env.woken[0].text, "porcjami");
+  // Ponad twardy limit pasujących linii, filtr odrzuca: jedno wybudzenie z
+  // samym ostrzeżeniem.
+  ({ env } = await run(5_001, "nic-takiego"));
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "śledzi tylko pierwsze 5000");
+  assert(!env.woken[0].text.includes("porcjami"));
+});

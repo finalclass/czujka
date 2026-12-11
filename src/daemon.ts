@@ -114,6 +114,9 @@ export async function pollRounds(
     for (const note of next.notes) {
       if (!out.notes.includes(note)) out.notes = [...out.notes, note];
     }
+    for (const note of next.info ?? []) {
+      if (!out.info?.includes(note)) out.info = [...(out.info ?? []), note];
+    }
   }
   return out;
 }
@@ -677,6 +680,10 @@ export class Daemon {
       return;
     }
     for (const note of result.notes) this.log(`${watch.id}: ${note}`);
+    // Uwagi informacyjne tylko przy wybudzeniu z trafieniem; same nie budzą.
+    const notes = matches.length
+      ? [...result.notes, ...(result.info ?? [])]
+      : result.notes;
     const at = new Date(this.now()).toISOString();
     const failures = result.error ? ws.failures + 1 : 0;
     const next: WatchState = {
@@ -699,8 +706,8 @@ export class Daemon {
       next.error = `przerwano w połowie porcji: ${message(result.error)}`;
       this.log(`${watch.id}: ${next.error} (${failures}. z rzędu)`);
     }
-    if (matches.length || result.notes.length) {
-      const id = await deliveryId(watch.id, result);
+    if (matches.length || notes.length) {
+      const id = await deliveryId(watch.id, { ...result, notes });
       if (!this.state.deliveries.some((d) => d.id === id)) {
         this.state.deliveries.push({
           id,
@@ -711,7 +718,7 @@ export class Daemon {
             instruction: watch.instruction,
             origin: result.origin,
             matches,
-            notes: result.notes,
+            notes,
             more: result.more,
             heading: result.heading,
           })),
