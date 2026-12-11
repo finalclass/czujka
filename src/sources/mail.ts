@@ -36,6 +36,11 @@ export interface MailCursor {
    * następny przebieg je zgłasza.
    */
   notes?: string[];
+  /**
+   * Punkt z odrzuconego przebiegu, jeszcze niezatwierdzony: niższy `start_uid`
+   * z aktualnego pliku (ta sama skrzynka i UIDVALIDITY) ma przed nim pierwszeństwo.
+   */
+  unconfirmed?: true;
 }
 
 export interface CatchUp {
@@ -149,9 +154,15 @@ export class MailSource implements Source {
       let seen = saved?.seen ?? [];
       // Nadrabianie: tylko do granicy i tylko wobec maili sprzed przerwy.
       let catchUp = same ? saved.catchUp : undefined;
+      const first = this.config.start_uid;
+      const firstMatches = first !== undefined &&
+        (this.config.start_uidvalidity === undefined ||
+          this.config.start_uidvalidity === validity);
       if (same) {
         start = saved.uid;
         notes.push(...saved.notes ?? []);
+        // Jawny start_uid z pliku wygrywa z niezatwierdzonym punktem, gdy leży niżej.
+        if (saved.unconfirmed && firstMatches && first < start) start = first;
       } else if (saved && saved.mailbox !== mailbox) {
         notes.push(
           "Czujka obserwuje teraz inną skrzynkę lub folder (zmiana w czujki.toml albo w koncie Floty). " +
@@ -188,11 +199,8 @@ export class MailSource implements Source {
         catchUp = boundary > start
           ? { until: boundary, seen: [...seen] }
           : undefined;
-      } else {
-        const first = this.config.start_uid;
-        const matches = this.config.start_uidvalidity === undefined ||
-          this.config.start_uidvalidity === validity;
-        if (first !== undefined && matches) start = first;
+      } else if (firstMatches) {
+        start = first;
       }
       const at = new Date(this.now()).toISOString();
       const pending = notes.length ? { notes: [...notes] } : {};
@@ -211,7 +219,7 @@ export class MailSource implements Source {
           notes,
           more: false,
           origin,
-          base: { ...point, ...pending },
+          base: { ...point, ...pending, unconfirmed: true },
         };
       }
       // Nowy początek nadrabiania (granica i zamrożone `seen`) przetrwa odrzucenie
@@ -225,6 +233,7 @@ export class MailSource implements Source {
           seen,
           catchUp,
           ...pending,
+          unconfirmed: true,
         }
         : undefined;
       const uids = await step(imap.uidsAfter(start));
@@ -412,7 +421,9 @@ function asCursor(value: unknown): MailCursor | undefined {
       c.seen.every((s) => typeof s === "string") &&
       (c.catchUp === undefined || validCatchUp(c.catchUp)) &&
       (c.notes === undefined ||
-        Array.isArray(c.notes) && c.notes.every((s) => typeof s === "string"))
+        Array.isArray(c.notes) &&
+          c.notes.every((s) => typeof s === "string")) &&
+      (c.unconfirmed === undefined || c.unconfirmed === true)
     ? c
     : undefined;
 }

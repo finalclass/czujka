@@ -855,7 +855,12 @@ Deno.test("demon: błędny plik usunięty w czasie postoju nie blokuje końca od
 });
 
 /** Tyknięcie, w którym plik bota zmienia się, gdy przebieg czeka na IMAP. */
-async function tickWithEdit(env: Env, d: Daemon): Promise<void> {
+async function tickWithEdit(
+  env: Env,
+  d: Daemon,
+  edit = (text: string) =>
+    text.replace("Sprawdź nowe maile.", "Inna instrukcja."),
+): Promise<void> {
   const path = `${env.bots}/alfa/czujki.toml`;
   let release!: () => void;
   env.gate.wait = new Promise((r) => (release = r));
@@ -863,13 +868,7 @@ async function tickWithEdit(env: Env, d: Daemon): Promise<void> {
   const tick = d.tick();
   await reached;
   env.gate.reached = undefined;
-  await Deno.writeTextFile(
-    path,
-    (await Deno.readTextFile(path)).replace(
-      "Sprawdź nowe maile.",
-      "Inna instrukcja.",
-    ),
-  );
+  await Deno.writeTextFile(path, edit(await Deno.readTextFile(path)));
   release();
   env.gate.wait = undefined;
   await tick;
@@ -913,4 +912,28 @@ Deno.test("demon: początek nadrabiania przetrwa odrzucony przebieg (granica bez
   assertStringIncludes(text, "Ciągłość przerwana");
   assertStringIncludes(text, "W czasie awarii");
   assertStringIncludes(text, "W oknie");
+});
+
+Deno.test("demon: niższy start_uid dodany w trakcie pierwszego przebiegu wygrywa z punktem z odrzuconego przebiegu", async () => {
+  const env = await setup();
+  env.server.add(1, mail({ subject: "Pierwszy" }));
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, FILE_ALFA());
+  const d = await env.daemon();
+  await tickWithEdit(
+    env,
+    d,
+    (text) =>
+      text.replace(
+        'konto = "przyklad.mail"',
+        'konto = "przyklad.mail"\nstart_uid = 0',
+      ),
+  );
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "Pierwszy");
+  // Zatwierdzony kursor nie wraca już do start_uid.
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
 });
