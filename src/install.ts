@@ -1,0 +1,133 @@
+/** `czujka instaluj`: jednostka systemd użytkownika z wąskimi uprawnieniami Deno. */
+
+export interface InstallOptions {
+  repo: string;
+  unitDir: string;
+  binDir: string;
+  deno: string;
+  botsDir: string;
+  dataDir: string;
+  t3: string;
+  configScript: string;
+  imapHosts: string[];
+  start: boolean;
+  /** Uruchamia polecenie; domyślnie Deno.Command, w testach atrapa. */
+  exec?: (command: string, args: string[]) => Promise<void>;
+}
+
+export const DEFAULT_IMAP = ["imap.gmail.com", "imappro.zoho.eu"];
+const ENV = [
+  "HOME",
+  "XDG_DATA_HOME",
+  "CZUJKA_BOTY",
+  "CZUJKA_DANE",
+  "CZUJKA_T3",
+  "CZUJKA_FLOTA_CONFIG_TS",
+];
+
+/** Cytowanie argumentu dla ExecStart/Environment w systemd. */
+export function systemdQuote(arg: string): string {
+  if (/\p{Cc}/u.test(arg)) {
+    throw new Error("Niedozwolony znak w ścieżce.");
+  }
+  const escaped = arg.replaceAll("%", "%%");
+  if (/^[A-Za-z0-9_@+=:,./-]+$/.test(escaped)) return escaped;
+  return `"${escaped.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+export function denoArgs(o: InstallOptions): string[] {
+  const hosts = o.imapHosts.map((h) => {
+    if (!/^[A-Za-z0-9.-]+$/.test(h)) {
+      throw new Error(`Nieprawidłowy host IMAP: ${h}`);
+    }
+    return `${h}:993`;
+  });
+  return [
+    "run",
+    "--no-prompt",
+    "--cached-only",
+    "--frozen",
+    `--config=${o.repo}/deno.json`,
+    `--allow-read=${o.botsDir},${o.dataDir}`,
+    `--allow-write=${o.dataDir}`,
+    `--allow-net=api.typesafe.ai:443,${hosts.join(",")}`,
+    `--allow-run=${o.t3},${o.configScript}`,
+    `--allow-env=${ENV.join(",")}`,
+    `${o.repo}/src/main.ts`,
+    "demon",
+  ];
+}
+
+export function unitText(o: InstallOptions): string {
+  const denoDir = o.deno.slice(0, o.deno.lastIndexOf("/"));
+  const env = {
+    PATH: `${denoDir}:/usr/local/bin:/usr/bin:/bin`,
+    CZUJKA_BOTY: o.botsDir,
+    CZUJKA_DANE: o.dataDir,
+    CZUJKA_T3: o.t3,
+    CZUJKA_FLOTA_CONFIG_TS: o.configScript,
+  };
+  return [
+    "[Unit]",
+    "Description=czujka: demon budzący boty T3",
+    "",
+    "[Service]",
+    "Type=simple",
+    `WorkingDirectory=${systemdQuote(o.repo)}`,
+    ...Object.entries(env).map(([k, v]) =>
+      `Environment=${systemdQuote(`${k}=${v}`)}`
+    ),
+    `ExecStart=${[o.deno, ...denoArgs(o)].map(systemdQuote).join(" ")}`,
+    "Restart=on-failure",
+    "RestartSec=10",
+    "RestartPreventExitStatus=2",
+    "NoNewPrivileges=yes",
+    "",
+    "[Install]",
+    "WantedBy=default.target",
+    "",
+  ].join("\n");
+}
+
+async function defaultExec(command: string, args: string[]): Promise<void> {
+  const result = await new Deno.Command(command, { args, stdin: "null" })
+    .output();
+  if (!result.success) {
+    throw new Error(
+      `${command} ${args[0]} zakończył się kodem ${result.code}.`,
+    );
+  }
+}
+
+/** Zwraca ścieżkę zapisanej jednostki. */
+export async function install(o: InstallOptions): Promise<string> {
+  const exec = o.exec ?? defaultExec;
+  await exec(o.deno, [
+    "cache",
+    "--frozen",
+    `--config=${o.repo}/deno.json`,
+    `${o.repo}/src/main.ts`,
+  ]);
+  await Deno.mkdir(o.unitDir, { recursive: true });
+  const unit = `${o.unitDir}/czujka.service`;
+  await Deno.writeTextFile(unit, unitText(o));
+  await Deno.mkdir(o.binDir, { recursive: true });
+  const link = `${o.binDir}/czujka`;
+  try {
+    const info = await Deno.lstat(link);
+    if (!info.isSymlink) {
+      throw new Error(
+        `${link} istnieje i nie jest dowiązaniem; usuń go ręcznie.`,
+      );
+    }
+    await Deno.remove(link);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  await Deno.symlink(`${o.repo}/bin/czujka`, link);
+  if (o.start) {
+    await exec("systemctl", ["--user", "daemon-reload"]);
+    await exec("systemctl", ["--user", "enable", "--now", "czujka.service"]);
+  }
+  return unit;
+}

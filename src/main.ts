@@ -1,6 +1,284 @@
-import { run } from "./cli.ts";
+/** CLI: czujka demon | sprawdz | test | status | instaluj */
+import { parseBotFile, type Watch } from "./config.ts";
+import { Daemon } from "./daemon.ts";
+import { runChain } from "./filters/filter.ts";
+import { DEFAULT_IMAP, install } from "./install.ts";
+import { clean, formatMessage } from "./message.ts";
+import { botsDir, configScript, dataDir, home, t3Path } from "./paths.ts";
+import { flotaSecrets, redact } from "./secrets.ts";
+import { StateStore } from "./state.ts";
+import { t3Waker } from "./wake.ts";
+
+const USAGE =
+  `czujka – demon, który budzi boty T3, gdy w źródle pojawi się coś nowego.
+
+Polecenia:
+  czujka sprawdz <czujki.toml> [--bez-t3]          sprawdza plik, klucze Floty i wątek
+  czujka test <czujki.toml> [--ostatnie N] [--czujka NAZWA]
+                                                  ocenia ostatnie elementy; nikogo nie budzi
+  czujka status                                   stan demona, czujek i kolejki wybudzeń
+  czujka demon                                    uruchamia demona (zwykle przez systemd)
+  czujka instaluj [--katalog DIR] [--bin DIR] [--imap HOST,HOST] [--bez-uruchamiania]
+                                                  zapisuje usługę systemd użytkownika
+`;
+
+function flags(
+  args: string[],
+): { positional: string[]; opts: Map<string, string | true> } {
+  const positional: string[] = [];
+  const opts = new Map<string, string | true>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith("--")) {
+      positional.push(arg);
+      continue;
+    }
+    const takesValue = [
+      "--ostatnie",
+      "--czujka",
+      "--katalog",
+      "--bin",
+      "--imap",
+    ].includes(arg);
+    if (takesValue) {
+      if (i + 1 >= args.length) throw new Error(`${arg}: brak wartości`);
+      opts.set(arg, args[++i]);
+    } else opts.set(arg, true);
+  }
+  return { positional, opts };
+}
+
+function absolute(path: string): string {
+  return path.startsWith("/") ? path : `${Deno.cwd()}/${path}`;
+}
+
+function loadFile(path: string): Watch[] {
+  const abs = absolute(path);
+  const parts = abs.split("/");
+  const bot = parts[parts.length - 2] || "bot";
+  const secret = flotaSecrets(configScript());
+  return parseBotFile(bot, Deno.readTextFileSync(abs), { secret });
+}
+
+async function check(args: string[]): Promise<number> {
+  const { positional, opts } = flags(args);
+  if (positional.length !== 1) throw new Error("Podaj ścieżkę do czujki.toml.");
+  const watches = loadFile(positional[0]);
+  const secret = flotaSecrets(configScript());
+  let problems = 0;
+  for (const watch of watches) {
+    console.log(
+      `${watch.id}: ${watch.source.fingerprint}, co ${
+        watch.intervalMs / 1000
+      }s`,
+    );
+    for (const key of watch.secretKeys) {
+      try {
+        await secret(key);
+        console.log(`  ok    klucz ${key}`);
+      } catch (error) {
+        problems++;
+        console.log(
+          `  BŁĄD  ${
+            redact(error instanceof Error ? error.message : String(error))
+          }`,
+        );
+      }
+    }
+    if (opts.has("--bez-t3")) continue;
+    const result = await new Deno.Command(t3Path(), {
+      args: ["thread", "show", watch.thread, "--messages", "1"],
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output().catch(() => undefined);
+    if (result?.success) console.log(`  ok    wątek ${watch.thread}`);
+    else {
+      problems++;
+      console.log(
+        `  BŁĄD  nie znaleziono wątku ${watch.thread} (t3 thread show)`,
+      );
+    }
+  }
+  if (!watches.length) console.log("Plik nie zawiera czujek ([[czujka]]).");
+  console.log(problems ? `Problemów: ${problems}.` : "Wszystko w porządku.");
+  return problems ? 1 : 0;
+}
+
+async function test(args: string[]): Promise<number> {
+  const { positional, opts } = flags(args);
+  if (positional.length !== 1) throw new Error("Podaj ścieżkę do czujki.toml.");
+  const count = Number(opts.get("--ostatnie") ?? 5);
+  if (!Number.isInteger(count) || count < 1 || count > 50) {
+    throw new Error("--ostatnie: 1–50");
+  }
+  const only = opts.get("--czujka");
+  const watches = loadFile(positional[0]).filter((w) =>
+    !only || w.id.endsWith(`/${only}`)
+  );
+  if (!watches.length) throw new Error("Brak pasujących czujek.");
+  for (const watch of watches) {
+    console.log(
+      `== ${watch.id} (ostatnie ${count}, bez budzenia i bez zmiany stanu)`,
+    );
+    const matches = [];
+    for (const item of await watch.source.recent(count)) {
+      const chain = await runChain(watch.filters, item);
+      console.log(
+        `${chain.pass ? "PASUJE   " : "pominięty"} ${item.ref} «${
+          clean(item.fields.temat ?? "", 80)
+        }»`,
+      );
+      console.log(
+        `          ${
+          chain.verdicts.map((v) => v.label).join("; ") || "bez filtrów"
+        }`,
+      );
+      if (chain.pass) matches.push({ item, verdicts: chain.verdicts });
+    }
+    if (matches.length) {
+      console.log("\n-- wiadomość, którą dostałby bot:\n");
+      console.log(formatMessage({
+        watchId: watch.id,
+        deliveryId: "test",
+        instruction: watch.instruction,
+        matches,
+        notes: [],
+      }));
+    }
+  }
+  return 0;
+}
+
+async function status(): Promise<number> {
+  const store = new StateStore(dataDir());
+  const state = await store.load();
+  const beat = state.heartbeat ? Date.parse(state.heartbeat) : 0;
+  const alive = Date.now() - beat < 3 * 60_000;
+  console.log(
+    `Demon: ${alive ? "działa" : "nie działa lub nie odpowiada"} (puls: ${
+      state.heartbeat ?? "brak"
+    })`,
+  );
+  for (const [bot, error] of Object.entries(state.files)) {
+    console.log(`BŁĄD pliku ${bot}/czujki.toml: ${error}`);
+  }
+  for (const [id, ws] of Object.entries(state.watches)) {
+    console.log(`${id}`);
+    console.log(
+      `  ostatni przebieg: ${ws.lastRun ?? "—"}, ostatnie wybudzenie: ${
+        ws.lastWake ?? "—"
+      }`,
+    );
+    console.log(
+      `  następny: ${ws.next ? new Date(ws.next).toISOString() : "zaraz"}`,
+    );
+    if (ws.error) console.log(`  błąd (${ws.failures}× z rzędu): ${ws.error}`);
+  }
+  for (const d of state.deliveries) {
+    console.log(
+      `Wybudzenie ${d.id} dla ${d.watch} czeka (prób: ${d.attempts})${
+        d.error ? `: ${d.error}` : ""
+      }`,
+    );
+  }
+  if (!Object.keys(state.watches).length && !Object.keys(state.files).length) {
+    console.log("Brak czujek.");
+  }
+  return 0;
+}
+
+async function daemon(): Promise<number> {
+  const dir = dataDir();
+  await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
+  const lock = await Deno.open(`${dir}/czujka.lock`, {
+    create: true,
+    write: true,
+  });
+  const locked = await Promise.race([
+    lock.lock(true).then(() => true),
+    new Promise<boolean>((r) => setTimeout(() => r(false), 3_000)),
+  ]);
+  if (!locked) {
+    console.error("Czujka już działa (blokada zajęta).");
+    return 2;
+  }
+  const controller = new AbortController();
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    Deno.addSignalListener(signal, () => {
+      console.log(`czujka: ${signal}, koniec`);
+      Deno.exit(0);
+    });
+  }
+  const secret = flotaSecrets(configScript());
+  await new Daemon({
+    botsDir: botsDir(),
+    store: new StateStore(dir),
+    wake: t3Waker(t3Path()),
+    deps: { secret },
+  }).run(controller.signal);
+  return 0;
+}
+
+async function installCmd(args: string[]): Promise<number> {
+  const { opts } = flags(args);
+  const repo = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
+  const imap = opts.get("--imap");
+  const unit = await install({
+    repo,
+    unitDir: String(opts.get("--katalog") ?? `${home()}/.config/systemd/user`),
+    binDir: String(opts.get("--bin") ?? `${home()}/.local/bin`),
+    deno: Deno.execPath(),
+    botsDir: botsDir(),
+    dataDir: dataDir(),
+    t3: t3Path(),
+    configScript: configScript(),
+    imapHosts: typeof imap === "string"
+      ? imap.split(",").filter(Boolean)
+      : DEFAULT_IMAP,
+    start: !opts.has("--bez-uruchamiania"),
+  });
+  console.log(`Zapisano ${unit}.`);
+  if (opts.has("--bez-uruchamiania")) {
+    console.log("Usługi nie uruchomiono (--bez-uruchamiania).");
+  }
+  return 0;
+}
+
+export async function main(args: string[]): Promise<number> {
+  const [command, ...rest] = args;
+  switch (command) {
+    case "demon":
+      return await daemon();
+    case "sprawdz":
+      return await check(rest);
+    case "test":
+      return await test(rest);
+    case "status":
+      return await status();
+    case "instaluj":
+      return await installCmd(rest);
+    case undefined:
+    case "pomoc":
+    case "--help":
+    case "-h":
+      console.log(USAGE);
+      return command === undefined ? 1 : 0;
+    default:
+      console.error(`Nieznane polecenie: ${command}\n\n${USAGE}`);
+      return 1;
+  }
+}
 
 if (import.meta.main) {
-  const code = await run(Deno.args);
-  Deno.exit(code);
+  try {
+    Deno.exit(await main(Deno.args));
+  } catch (error) {
+    console.error(
+      `czujka: ${
+        redact(error instanceof Error ? error.message : String(error))
+      }`,
+    );
+    Deno.exit(1);
+  }
 }

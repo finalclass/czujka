@@ -1,97 +1,46 @@
-import { UserError } from "./errors.ts";
+/** Ścieżki demona; wszystkie da się zmienić zmiennymi CZUJKA_*. */
 
-export type Paths = {
-  configDir: string;
-  configFile: string;
-  dataDir: string;
-  database: string;
-  socket: string;
-  lock: string;
-  token: string;
-};
-
-export type T3Paths = {
-  database: string;
-  runtime: string;
-};
-
-function absoluteOverride(
-  value: string | undefined,
-  fallback: string,
-  label: string,
-): string {
-  if (!value) return fallback;
-  if (!value.startsWith("/")) {
-    throw new UserError(`${label} musi być ścieżką bezwzględną.`);
+function env(name: string): string | undefined {
+  try {
+    return Deno.env.get(name) || undefined;
+  } catch {
+    return undefined;
   }
-  return value.replace(/\/$/, "");
 }
 
-function xdgDir(
-  configured: string | undefined,
-  fallbackBase: string,
-  name: string,
-): string {
-  if (configured && configured.startsWith("/")) {
-    return `${configured.replace(/\/$/, "")}/${name}`;
-  }
-  return `${fallbackBase}/${name}`;
+export function home(): string {
+  const value = env("HOME");
+  if (!value) throw new Error("Brak zmiennej HOME.");
+  return value;
 }
 
-export function resolvePaths(
-  env: Record<string, string | undefined>,
-): Paths {
-  const home = env.HOME;
-  if (!home || !home.startsWith("/")) {
-    throw new UserError(
-      "Brak katalogu domowego (HOME). Nie można ustalić ścieżek XDG.",
-    );
-  }
-  const configDir = absoluteOverride(
-    env.CZUJKA_CONFIG_DIR,
-    xdgDir(env.XDG_CONFIG_HOME, `${home}/.config`, "czujka"),
-    "CZUJKA_CONFIG_DIR",
-  );
-  const dataDir = absoluteOverride(
-    env.CZUJKA_DATA_DIR,
-    xdgDir(env.XDG_DATA_HOME, `${home}/.local/share`, "czujka"),
-    "CZUJKA_DATA_DIR",
-  );
-  return {
-    configDir,
-    configFile: `${configDir}/config.json`,
-    dataDir,
-    database: `${dataDir}/state.sqlite`,
-    socket: `${dataDir}/daemon.sock`,
-    lock: `${dataDir}/daemon.lock`,
-    token: `${dataDir}/t3.token`,
-  };
+export function botsDir(): string {
+  return env("CZUJKA_BOTY") ?? `${home()}/.t3/boty`;
 }
 
-export function resolveT3Paths(
-  env: Record<string, string | undefined>,
-): T3Paths {
-  const home = env.HOME;
-  if (!home || !home.startsWith("/")) {
-    throw new UserError(
-      "Brak katalogu domowego (HOME). Nie można odnaleźć stanu T3.",
-    );
-  }
-  return {
-    database: absoluteOverride(
-      env.CZUJKA_T3_DB,
-      `${home}/.t3/userdata/state.sqlite`,
-      "CZUJKA_T3_DB",
-    ),
-    runtime: absoluteOverride(
-      env.CZUJKA_T3_RUNTIME,
-      `${home}/.t3/userdata/server-runtime.json`,
-      "CZUJKA_T3_RUNTIME",
-    ),
-  };
+export function dataDir(): string {
+  return env("CZUJKA_DANE") ??
+    `${env("XDG_DATA_HOME") ?? `${home()}/.local/share`}/czujka`;
 }
 
-export async function ensureDir(path: string): Promise<void> {
-  await Deno.mkdir(path, { recursive: true, mode: 0o700 });
-  await Deno.chmod(path, 0o700);
+export function t3Path(): string {
+  return env("CZUJKA_T3") ?? `${home()}/.local/bin/t3`;
+}
+
+/** Skrypt skilla `config` Floty: pierwszy istniejący. */
+export function configScript(): string {
+  const explicit = env("CZUJKA_FLOTA_CONFIG_TS");
+  if (explicit) return explicit;
+  const candidates = [
+    `${home()}/.agents/skills/config/config.ts`,
+    `${home()}/.claude/skills/config/config.ts`,
+  ];
+  for (const path of candidates) {
+    try {
+      if (Deno.statSync(path).isFile) return path;
+    } catch {
+      // następny
+    }
+  }
+  return candidates[0];
 }

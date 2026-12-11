@@ -1,0 +1,169 @@
+/** Atrapy do testów: serwer IMAP w pamięci, źródło, skrypt config.ts i t3. */
+import type { ByteConn } from "../imap.ts";
+import type { Item, PollResult, Source } from "../types.ts";
+
+export function mail(
+  o: { from?: string; subject?: string; body?: string; extra?: string },
+): string {
+  return [
+    `From: ${o.from ?? "Nadawca <nadawca@example.com>"}`,
+    "To: odbiorca@example.org",
+    `Subject: ${o.subject ?? "Temat"}`,
+    "Date: Thu, 10 Dec 2026 10:00:00 +0000",
+    "Message-ID: <id@example.com>",
+    "MIME-Version: 1.0",
+    o.extra ?? "Content-Type: text/plain; charset=utf-8",
+    "",
+    o.body ?? "Treść.",
+    "",
+  ].join("\r\n");
+}
+
+/** Serwer IMAP w pamięci; rozumie tylko polecenia, których używa klient. */
+export class FakeImap {
+  uidvalidity = "100";
+  messages = new Map<number, string>();
+  commands: string[] = [];
+  /** Kawałki odczytu (sprawdza składanie literałów z wielu odczytów). */
+  chunk = 7;
+
+  add(uid: number, raw: string): void {
+    this.messages.set(uid, raw);
+  }
+
+  conn(): ByteConn {
+    const enc = new TextEncoder();
+    let out: Uint8Array = enc.encode("* OK fake IMAP ready\r\n");
+    let pending = "";
+    let closed = false;
+    const push = (data: Uint8Array) => {
+      const merged = new Uint8Array(out.length + data.length);
+      merged.set(out);
+      merged.set(data, out.length);
+      out = merged;
+    };
+    const reply = (text: string) => push(enc.encode(text));
+    const handle = (line: string) => {
+      const [tag, ...rest] = line.split(" ");
+      const cmd = rest.join(" ");
+      this.commands.push(cmd.startsWith("LOGIN") ? "LOGIN ***" : cmd);
+      const uids = [...this.messages.keys()].sort((a, b) => a - b);
+      let m: RegExpExecArray | null;
+      if (cmd.startsWith("LOGIN")) reply(`${tag} OK logged in\r\n`);
+      else if (cmd === 'EXAMINE "Brak"') reply(`${tag} NO no such mailbox\r\n`);
+      else if (cmd.startsWith("EXAMINE")) {
+        reply(
+          `* ${uids.length} EXISTS\r\n* OK [UIDVALIDITY ${this.uidvalidity}] ok\r\n`,
+        );
+        reply(`${tag} OK [READ-ONLY] done\r\n`);
+      } else if ((m = /^UID SEARCH UID (\d+):\*$/.exec(cmd))) {
+        const from = Number(m[1]);
+        let found = uids.filter((u) => u >= from);
+        if (!found.length && uids.length) found = [uids[uids.length - 1]];
+        reply(`* SEARCH ${found.join(" ")}\r\n${tag} OK done\r\n`);
+      } else if (cmd === "UID SEARCH UID *") {
+        reply(`* SEARCH ${uids.slice(-1).join(" ")}\r\n${tag} OK done\r\n`);
+      } else if (cmd.startsWith("UID SEARCH SINCE")) {
+        reply(`* SEARCH ${uids.join(" ")}\r\n${tag} OK done\r\n`);
+      } else if (
+        (m = /^UID FETCH (\d+) \(UID BODY\.PEEK\[\]<0\.(\d+)>\)$/.exec(cmd))
+      ) {
+        const raw = this.messages.get(Number(m[1]));
+        if (raw !== undefined) {
+          const bytes = enc.encode(raw).slice(0, Number(m[2]));
+          reply(`* 1 FETCH (UID ${m[1]} BODY[]<0> {${bytes.length}}\r\n`);
+          push(bytes);
+          reply(")\r\n");
+        }
+        reply(`${tag} OK done\r\n`);
+      } else if (cmd === "LOGOUT") reply(`* BYE\r\n${tag} OK bye\r\n`);
+      else reply(`${tag} BAD unsupported\r\n`);
+    };
+    return {
+      read: (buffer) => {
+        if (closed) return Promise.resolve(null);
+        if (!out.length) return Promise.resolve(null);
+        const n = Math.min(buffer.length, out.length, this.chunk);
+        buffer.set(out.subarray(0, n));
+        out = out.slice(n);
+        return Promise.resolve(n);
+      },
+      write: (data) => {
+        pending += new TextDecoder().decode(data);
+        let nl: number;
+        while ((nl = pending.indexOf("\r\n")) >= 0) {
+          handle(pending.slice(0, nl));
+          pending = pending.slice(nl + 2);
+        }
+        return Promise.resolve(data.length);
+      },
+      close: () => {
+        closed = true;
+      },
+    };
+  }
+}
+
+/** Źródło w pamięci: kolejne elementy po numerze. */
+export class FakeSource implements Source {
+  items: Item[] = [];
+  notes: string[] = [];
+  error: Error | undefined;
+  polls = 0;
+
+  constructor(readonly fingerprint = "atrapa") {}
+
+  poll(cursor: unknown, limit: number): Promise<PollResult> {
+    this.polls++;
+    if (this.error) return Promise.reject(this.error);
+    const after = typeof cursor === "number" ? cursor : -1;
+    const fresh = this.items.filter((_, i) => i > after);
+    const taken = fresh.slice(0, limit);
+    const notes = this.notes;
+    this.notes = [];
+    return Promise.resolve({
+      items: taken,
+      cursor: after + taken.length,
+      notes,
+      more: fresh.length > limit,
+    });
+  }
+
+  recent(count: number): Promise<Item[]> {
+    return Promise.resolve(this.items.slice(-count));
+  }
+}
+
+export function item(n: number, subject: string, text = ""): Item {
+  return {
+    ref: `UID ${n}`,
+    fields: { od: "Nadawca <n@example.com>", temat: subject },
+    text,
+  };
+}
+
+/** Plik wykonywalny w katalogu tymczasowym. */
+export async function script(
+  dir: string,
+  name: string,
+  body: string,
+): Promise<string> {
+  const path = `${dir}/${name}`;
+  await Deno.writeTextFile(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return path;
+}
+
+/** Atrapa config.ts Floty: zna podane klucze, inne kończą się kodem 1. */
+export function fakeConfigScript(
+  dir: string,
+  values: Record<string, string>,
+): Promise<string> {
+  const cases = Object.entries(values)
+    .map(([k, v]) => `  ${k}) printf '%s\\n' '${v}' ;;`)
+    .join("\n");
+  return script(
+    dir,
+    "config.ts",
+    `case "$1" in\n${cases}\n  *) echo "missing $1" >&2; exit 1 ;;\nesac`,
+  );
+}

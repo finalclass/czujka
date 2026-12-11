@@ -1,24 +1,36 @@
-import assert from "node:assert/strict";
-import { UserError } from "./errors.ts";
-import { ArcheaSecrets, CachingSecrets } from "./secrets.ts";
-import { ManualClock, MemorySecrets } from "./testing.ts";
+import { assertEquals, assertRejects } from "@std/assert";
+import { flotaSecrets, redact } from "./secrets.ts";
+import { fakeConfigScript } from "./testing/fakes.ts";
 
-Deno.test("cache sekretów honoruje czas życia i unieważnienie", async () => {
-  const inner = new MemorySecrets([{ TOKEN: "pierwszy" }, { TOKEN: "drugi" }]);
-  const clock = new ManualClock(0);
-  const cache = new CachingSecrets(inner, clock, 1_000);
-  assert.equal((await cache.load("forgejo", ["TOKEN"])).TOKEN, "pierwszy");
-  assert.equal((await cache.load("forgejo", ["TOKEN"])).TOKEN, "pierwszy");
-  assert.equal(inner.loads, 1);
-  clock.current = 1_000;
-  assert.equal((await cache.load("forgejo", ["TOKEN"])).TOKEN, "drugi");
-  assert.equal(inner.loads, 2);
-  cache.invalidate("forgejo");
-  assert.equal((await cache.load("forgejo", ["TOKEN"])).TOKEN, "drugi");
-  assert.equal(inner.loads, 3);
-});
-
-Deno.test("zła nazwa profilu nie uruchamia archea-secrets", async () => {
-  const secrets = new ArcheaSecrets();
-  await assert.rejects(() => secrets.load("../profil", ["TOKEN"]), UserError);
+Deno.test("secrets: czyta przez skrypt config.ts, błąd nie zawiera wartości, cache z TTL", async () => {
+  const dir = await Deno.makeTempDir();
+  const path = await fakeConfigScript(dir, {
+    "przyklad.mail.user": "wartosc-tajna-1",
+  });
+  let now = 0;
+  const secret = flotaSecrets(path, 1_000, () => now);
+  assertEquals(await secret("przyklad.mail.user"), "wartosc-tajna-1");
+  const error = await assertRejects(() => secret("przyklad.mail.brak"));
+  assertEquals(
+    (error as Error).message,
+    "Brak klucza przyklad.mail.brak w config.toml Floty.",
+  );
+  await assertRejects(
+    () => secret("zly klucz; rm"),
+    Error,
+    "Nieprawidłowy klucz",
+  );
+  assertEquals(redact("x wartosc-tajna-1 y"), "x *** y");
+  await Deno.remove(path);
+  assertEquals(
+    await secret("przyklad.mail.user"),
+    "wartosc-tajna-1",
+    "z pamięci podręcznej",
+  );
+  now = 2_000;
+  await assertRejects(
+    () => secret("przyklad.mail.user"),
+    Error,
+    "Nie można uruchomić",
+  );
 });

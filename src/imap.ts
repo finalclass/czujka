@@ -1,4 +1,7 @@
-import { UserError } from "./errors.ts";
+/**
+ * Minimalny klient IMAP tylko do odczytu: EXAMINE, UID SEARCH, UID FETCH BODY.PEEK[].
+ * Nigdy nie wysyła STORE ani SELECT, więc nie zmienia flag (np. „przeczytane”).
+ */
 
 export interface ByteConn {
   read(buffer: Uint8Array): Promise<number | null>;
@@ -6,253 +9,193 @@ export interface ByteConn {
   close(): void;
 }
 
-export type MailboxInfo = {
-  uidValidity: string;
-  uidNext: number;
-};
-
-export type MailHeader = {
-  uid: number;
-  from: string;
-  subject: string;
-  messageId: string;
-};
-
-export function quoteImap(value: string): string {
-  if (hasControl(value)) {
-    throw new UserError("Nazwa folderu IMAP zawiera niedozwolony znak.");
-  }
-  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+/** Odpowiedź serwera: linie tekstowe i literały (surowe bajty) w kolejności. */
+interface Response {
+  lines: string[];
+  literals: Uint8Array[];
 }
 
-export function decodeMimeWords(value: string): string {
-  const folded = value.replace(/\?=\s+=\?/g, "?==?");
-  return folded.replace(
-    /=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g,
-    (_all, charset: string, encoding: string, data: string) => {
-      const bytes = encoding.toUpperCase() === "B"
-        ? base64Bytes(data)
-        : qBytes(data);
-      const label = charset.toLowerCase();
-      const decoder = label === "iso-8859-1" || label === "latin1"
-        ? "iso-8859-1"
-        : "utf-8";
-      try {
-        return new TextDecoder(decoder, { fatal: false }).decode(bytes);
-      } catch {
-        return "";
-      }
-    },
-  );
-}
+const MAX_LITERAL = 20_000_000;
+/** Z dużych maili pobieramy tylko początek; wystarcza na nagłówki i tekst. */
+export const FETCH_LIMIT = 10_000_000;
 
-export function emailAddress(from: string): string {
-  const decoded = decodeMimeWords(from);
-  const angle = /<([^>]+)>/.exec(decoded);
-  const raw = (angle?.[1] ?? decoded).trim();
-  const match = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.exec(raw);
-  return match ? match[0].toLowerCase() : "";
-}
-
-function base64Bytes(data: string): Uint8Array {
-  const binary = atob(data);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function qBytes(data: string): Uint8Array {
-  const bytes: number[] = [];
-  for (let i = 0; i < data.length; i++) {
-    const char = data[i];
-    if (char === "_") bytes.push(0x20);
-    else if (
-      char === "=" && /^[0-9A-Fa-f]{2}$/.test(data.slice(i + 1, i + 3))
-    ) {
-      bytes.push(Number.parseInt(data.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else bytes.push(char.charCodeAt(0));
-  }
-  return new Uint8Array(bytes);
-}
+export class ImapError extends Error {}
 
 export class ImapClient {
   private tag = 0;
   private buffer = new Uint8Array(0);
   private readonly decoder = new TextDecoder("utf-8", { fatal: false });
-  private readonly encoder = new TextEncoder();
 
   constructor(private readonly conn: ByteConn) {}
 
-  async readGreeting(): Promise<void> {
-    const line = await this.readLogicalLine();
-    if (!/\bOK\b/i.test(line)) {
-      throw new UserError("Serwer IMAP nie przywitał połączenia.");
+  async greeting(): Promise<void> {
+    const line = await this.readLine();
+    if (!/^\* (OK|PREAUTH)\b/i.test(line)) {
+      throw new ImapError("Serwer IMAP nie przywitał połączenia.");
     }
   }
 
   async login(user: string, password: string): Promise<void> {
     await this.command(
-      `LOGIN ${quoteImap(user)} ${quoteImap(password)}`,
+      `LOGIN ${quote(user)} ${quote(password)}`,
       "Logowanie IMAP nie powiodło się.",
     );
   }
 
-  async examine(folder: string): Promise<MailboxInfo> {
-    const lines = await this.command(
-      `EXAMINE ${quoteImap(folder)}`,
+  /** Otwiera folder tylko do odczytu; zwraca UIDVALIDITY. */
+  async examine(folder: string): Promise<string> {
+    const { lines } = await this.command(
+      `EXAMINE ${quote(folder)}`,
       "Nie można otworzyć folderu IMAP.",
     );
-    const validity = lines.join("\n").match(/\[UIDVALIDITY ([0-9]+)\]/);
-    const next = lines.join("\n").match(/\[UIDNEXT ([0-9]+)\]/);
-    if (!validity || !next) {
-      throw new UserError("Serwer IMAP nie podał UIDVALIDITY albo UIDNEXT.");
-    }
-    const uidNext = Number(next[1]);
-    if (!Number.isSafeInteger(uidNext) || uidNext < 1) {
-      throw new UserError("Serwer IMAP podał nieprawidłowy UIDNEXT.");
-    }
-    return { uidValidity: validity[1], uidNext };
+    const match = /\[UIDVALIDITY ([0-9]+)\]/i.exec(lines.join("\n"));
+    if (!match) throw new ImapError("Serwer IMAP nie podał UIDVALIDITY.");
+    return match[1];
   }
 
-  async searchUids(afterUid: number): Promise<number[]> {
-    const lines = await this.command(
-      `UID SEARCH UID ${afterUid + 1}:*`,
-      "Odczyt IMAP nie powiódł się.",
+  /** UID-y większe niż `after`, rosnąco. */
+  async uidsAfter(after: number): Promise<number[]> {
+    const { lines } = await this.command(
+      `UID SEARCH UID ${after + 1}:*`,
+      "Wyszukiwanie IMAP nie powiodło się.",
     );
-    const uids: number[] = [];
-    for (const line of lines) {
-      if (!/^\* SEARCH\b/i.test(line)) continue;
-      for (const token of line.replace(/^\* SEARCH\s*/i, "").split(/\s+/)) {
-        if (!/^[0-9]+$/.test(token)) continue;
-        const uid = Number(token);
-        if (Number.isSafeInteger(uid) && uid > afterUid) uids.push(uid);
-      }
-    }
-    return [...new Set(uids)].sort((a, b) => a - b);
+    return parseSearch(lines, after);
   }
 
-  async fetchHeaders(uids: number[]): Promise<MailHeader[]> {
-    if (uids.length === 0) return [];
-    const lines = await this.command(
-      `UID FETCH ${
-        uids.join(",")
-      } (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])`,
-      "Odczyt IMAP nie powiódł się.",
+  /** Najwyższy UID w folderze albo 0, gdy folder jest pusty. */
+  async lastUid(): Promise<number> {
+    return Math.max(0, ...(await this.search("UID *")));
+  }
+
+  /** UID-y wiadomości od podanego dnia, rosnąco. */
+  async uidsSince(date: Date): Promise<number[]> {
+    const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+    const day = `${date.getUTCDate()}-${
+      months[date.getUTCMonth()]
+    }-${date.getUTCFullYear()}`;
+    return await this.search(`SINCE ${day}`);
+  }
+
+  private async search(criteria: string): Promise<number[]> {
+    const { lines } = await this.command(
+      `UID SEARCH ${criteria}`,
+      "Wyszukiwanie IMAP nie powiodło się.",
     );
-    const headers: MailHeader[] = [];
-    for (const line of lines) {
-      if (!/\bFETCH\b/.test(line)) continue;
-      const uidMatch = /\bUID ([0-9]+)/.exec(line);
-      if (!uidMatch) continue;
-      const uid = Number(uidMatch[1]);
-      headers.push({
-        uid,
-        from: headerValue(line, "from"),
-        subject: decodeMimeWords(headerValue(line, "subject")),
-        messageId: headerValue(line, "message-id").replace(/^<|>$/g, ""),
-      });
-    }
-    headers.sort((a, b) => a.uid - b.uid);
-    return headers;
+    return parseSearch(lines, 0);
+  }
+
+  /** Wiadomość (najwyżej FETCH_LIMIT bajtów) bez zmiany flag; `null`, gdy UID zniknął. Zawsze po jednym UID. */
+  async fetch(uid: number): Promise<Uint8Array | null> {
+    const { literals } = await this.command(
+      `UID FETCH ${uid} (UID BODY.PEEK[]<0.${FETCH_LIMIT}>)`,
+      "Pobranie wiadomości IMAP nie powiodło się.",
+    );
+    return literals[0] ?? null;
   }
 
   async logout(): Promise<void> {
     try {
-      await this.command("LOGOUT", "Odczyt IMAP nie powiódł się.");
+      await this.command("LOGOUT", "");
     } catch {
-      /* the server may close first */
+      // Serwer może zamknąć połączenie pierwszy.
     }
   }
 
-  private async command(body: string, failure: string): Promise<string[]> {
-    const tag = `C${(++this.tag).toString().padStart(4, "0")}`;
-    await this.send(`${tag} ${body}`);
-    const lines: string[] = [];
+  private async command(body: string, failure: string): Promise<Response> {
+    const tag = `C${++this.tag}`;
+    await this.write(`${tag} ${body}\r\n`);
+    const res: Response = { lines: [], literals: [] };
     while (true) {
-      const line = await this.readLogicalLine();
-      if (line.startsWith("+")) continue;
-      if (line.startsWith(`${tag} `)) {
-        if (line.slice(tag.length + 1).toUpperCase().startsWith("OK")) {
-          return lines;
-        }
-        throw new UserError(failure);
+      let line = await this.readLine();
+      // Literał {n} na końcu linii: następne n bajtów to dane, potem ciąg dalszy linii.
+      let lit = /\{(\d+)\}$/.exec(line);
+      while (lit) {
+        const size = Number(lit[1]);
+        if (size > MAX_LITERAL) throw new ImapError("Za duża wiadomość IMAP.");
+        res.literals.push(await this.readBytes(size));
+        line = line.slice(0, lit.index) + (await this.readLine());
+        lit = /\{(\d+)\}$/.exec(line);
       }
-      lines.push(line);
+      if (line.startsWith(`${tag} `)) {
+        if (/^OK\b/i.test(line.slice(tag.length + 1))) return res;
+        throw new ImapError(failure);
+      }
+      res.lines.push(line);
     }
   }
 
-  private async send(line: string): Promise<void> {
-    const data = this.encoder.encode(`${line}\r\n`);
+  private async write(text: string): Promise<void> {
+    const data = new TextEncoder().encode(text);
     let offset = 0;
     while (offset < data.length) {
-      const wrote = await this.conn.write(data.subarray(offset));
-      if (wrote <= 0) throw new UserError("Połączenie IMAP zostało zamknięte.");
-      offset += wrote;
+      const n = await this.conn.write(data.subarray(offset));
+      if (n <= 0) throw new ImapError("Połączenie IMAP zostało zamknięte.");
+      offset += n;
     }
   }
 
-  private async readLogicalLine(): Promise<string> {
-    let line = await this.readRawLine();
-    while (true) {
-      const match = /\{(\d+)\}$/.exec(line);
-      if (!match) return line;
-      const count = Number(match[1]);
-      if (!Number.isSafeInteger(count) || count < 0 || count > 1_000_000) {
-        throw new UserError("Odczyt IMAP nie powiódł się.");
-      }
-      const literal = await this.readExact(count);
-      line = line.slice(0, match.index) + "\n" + literal +
-        await this.readRawLine();
-    }
-  }
-
-  private async readRawLine(): Promise<string> {
+  private async readLine(): Promise<string> {
     while (true) {
       const nl = this.buffer.indexOf(0x0a);
-      if (nl < 0) {
-        await this.pull(this.buffer.length + 1);
-        continue;
+      if (nl >= 0) {
+        const line = this.buffer.subarray(0, nl);
+        this.buffer = this.buffer.slice(nl + 1);
+        return this.decoder.decode(line).replace(/\r$/, "");
       }
-      const slice = this.buffer.subarray(0, nl + 1);
-      this.buffer = this.buffer.slice(nl + 1);
-      return this.decoder.decode(slice).replace(/\r?\n$/, "");
+      if (this.buffer.length > 1_000_000) {
+        throw new ImapError("Za długa linia IMAP.");
+      }
+      await this.fill();
     }
   }
 
-  private async readExact(count: number): Promise<string> {
-    await this.pull(count);
-    const slice = this.buffer.subarray(0, count);
-    this.buffer = this.buffer.slice(count);
-    return this.decoder.decode(slice);
-  }
-
-  private async pull(min: number): Promise<void> {
-    while (this.buffer.length < min) {
-      const chunk = new Uint8Array(8192);
-      const n = await this.conn.read(chunk);
+  /** Czyta literał wprost do bufora docelowego (bez kopiowania przy każdym kawałku). */
+  private async readBytes(count: number): Promise<Uint8Array> {
+    const out = new Uint8Array(count);
+    let filled = Math.min(count, this.buffer.length);
+    out.set(this.buffer.subarray(0, filled));
+    this.buffer = this.buffer.slice(filled);
+    while (filled < count) {
+      const n = await this.conn.read(out.subarray(filled));
       if (n === null || n <= 0) {
-        throw new UserError("Połączenie IMAP zostało zamknięte.");
+        throw new ImapError("Połączenie IMAP zostało zamknięte.");
       }
-      const piece = chunk.subarray(0, n);
-      const merged = new Uint8Array(this.buffer.length + piece.length);
-      merged.set(this.buffer);
-      merged.set(piece, this.buffer.length);
-      this.buffer = merged;
+      filled += n;
+    }
+    return out;
+  }
+
+  private async fill(): Promise<void> {
+    const chunk = new Uint8Array(65536);
+    const n = await this.conn.read(chunk);
+    if (n === null || n <= 0) {
+      throw new ImapError("Połączenie IMAP zostało zamknięte.");
+    }
+    const merged = new Uint8Array(this.buffer.length + n);
+    merged.set(this.buffer);
+    merged.set(chunk.subarray(0, n), this.buffer.length);
+    this.buffer = merged;
+  }
+}
+
+export function quote(value: string): string {
+  if (/\p{Cc}/u.test(value)) {
+    throw new ImapError("Wartość IMAP zawiera znak sterujący.");
+  }
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+/** Liczby z odpowiedzi `* SEARCH`, większe niż `after`, rosnąco. */
+function parseSearch(lines: string[], after: number): number[] {
+  const uids = new Set<number>();
+  for (const line of lines) {
+    const m = /^\* SEARCH\b(.*)$/i.exec(line);
+    if (!m) continue;
+    for (const token of m[1].trim().split(/\s+/)) {
+      const uid = Number(token);
+      // `n:*` zwraca ostatni UID nawet wtedy, gdy jest mniejszy niż n.
+      if (token && Number.isSafeInteger(uid) && uid > after) uids.add(uid);
     }
   }
-}
-
-function hasControl(value: string): boolean {
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function headerValue(block: string, name: string): string {
-  const match = new RegExp(`(?:^|[\\r\\n])${name}:[ \\t]*([^\\r\\n]*)`, "i")
-    .exec(block);
-  return match?.[1]?.trim() ?? "";
+  return [...uids].sort((a, b) => a - b);
 }
