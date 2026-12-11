@@ -3362,7 +3362,7 @@ Deno.test("demon (C1-1, C2-1, runda 4): brak pliku w nowszym odczycie unieważni
   await Deno.writeTextFile(path, base);
   const d = await env.daemon();
   await d.tick();
-  const inner = d as unknown as { fresh(bot: string): Promise<boolean> };
+  const inner = d as unknown as { fresh(bot: string): Promise<number | null> };
   // Sprawdzenie przed wysyłką odczytuje starą treść, ale kończy później.
   const read = Deno.readTextFile;
   let release!: () => void;
@@ -3386,21 +3386,21 @@ Deno.test("demon (C1-1, C2-1, runda 4): brak pliku w nowszym odczycie unieważni
     // Równoległy odczyt zastaje chwilowy brak pliku, potem pojawia się nowy
     // (inny wątek, trwające okno ciszy).
     await Deno.remove(path);
-    assertEquals(await inner.fresh("alfa"), false);
+    assertEquals(await inner.fresh("alfa"), null);
     await Deno.writeTextFile(
       path,
       THURSDAY_PAUSE("00:00", "23:00") +
         base.replace('watek = "bot-limity"', 'watek = "bot-limity-2"'),
     );
     release();
-    ok = await slow;
+    ok = (await slow) !== null;
   } finally {
     // deno-lint-ignore no-explicit-any
     (Deno as any).readTextFile = read;
   }
   assertEquals(ok, false, "starszy odczyt niczego nie potwierdza");
   // Nowszy poprawny odczyt: nowa konfiguracja.
-  assertEquals(await inner.fresh("alfa"), true);
+  assert((await inner.fresh("alfa")) !== null);
   assertEquals(d.current(LIMITS_ID)!.thread, "bot-limity-2");
   assert(d.pausedUntil(d.current(LIMITS_ID)!));
 });
@@ -3438,4 +3438,50 @@ Deno.test("demon (C4-1): należny sygnał czekający na zapis nowej wersji wstrz
     order,
     env.logs.join("\n"),
   );
+});
+
+Deno.test("demon (C5-1): nowszy odczyt w trakcie zapisu stanu po starszym – sprawdzenie przed wysyłką nie przechodzi", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache);
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await d.tick();
+  const inner = d as unknown as {
+    fresh(bot: string): Promise<number | null>;
+    options: { store: { save(state: State): Promise<void> } };
+  };
+  // Starszy odczyt kończy się (zmieniona treść), ale zapis stanu po nim trwa.
+  await Deno.writeTextFile(path, base + "\n# zmiana\n");
+  const store = inner.options.store;
+  const save = store.save.bind(store);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  store.save = async (state) => {
+    store.save = save;
+    entered();
+    await gate;
+    return save(state);
+  };
+  // Sprawdzenie przeszło: numer odczytu (wcześniej `true`).
+  const passed = (x: unknown) => x !== null && x !== false;
+  const slow = inner.fresh("alfa");
+  await reached;
+  // W tym czasie plik znika (równoległy odczyt to stwierdza), potem pojawia
+  // się nowy: inny wątek, trwające okno ciszy.
+  await Deno.remove(path);
+  assert(!passed(await inner.fresh("alfa")));
+  await Deno.writeTextFile(
+    path,
+    THURSDAY_PAUSE("00:00", "23:00") +
+      base.replace('watek = "bot-limity"', 'watek = "bot-limity-2"'),
+  );
+  release();
+  assert(!passed(await slow), "starszy odczyt niczego nie potwierdza");
+  assert(passed(await inner.fresh("alfa")));
+  assertEquals(d.current(LIMITS_ID)!.thread, "bot-limity-2");
 });

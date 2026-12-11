@@ -386,13 +386,15 @@ export class Daemon {
    * `null`, gdy pliku nie ma, albo `"stale"`, gdy w trakcie odczytu przyjęto
    * wynik nowszego (wtedy ten odczyt niczego nie zmienia ani nie potwierdza).
    */
-  private async loadBot(bot: string): Promise<boolean | null | "stale"> {
+  private async loadBot(
+    bot: string,
+    seq = ++this.readSeq,
+  ): Promise<boolean | null | "stale"> {
     const path = `${this.options.botsDir}/${bot}/czujki.toml`;
     // Odczyty jednego pliku mogą się nakładać (przeładowanie i sprawdzenie
     // przed wysyłką): wynik starszego nie zastępuje już przyjętego nowszego.
     // Każdy przyjęty wynik – treść, błąd składni, błąd odczytu, brak pliku –
     // unieważnia starsze odczyty.
-    const seq = ++this.readSeq;
     const stale = () => (this.readApplied.get(bot) ?? 0) > seq;
     let stamp: string;
     let text: string;
@@ -436,24 +438,32 @@ export class Daemon {
 
   /**
    * Ponowny odczyt pliku bota tuż przed zatwierdzeniem wyniku albo doręczeniem.
-   * `true`, gdy plik jest czytelny i poprawny; konfiguracja w pamięci jest wtedy
-   * aktualna (po zmianie – wczytana na nowo).
+   * Numer odczytu, gdy plik jest czytelny i poprawny (konfiguracja w pamięci
+   * jest wtedy aktualna – po zmianie wczytana na nowo), inaczej `null`. Po
+   * każdym dalszym oczekiwaniu ważność potwierdza {@link confirmed}.
    */
-  private async fresh(bot: string): Promise<boolean> {
+  private async fresh(bot: string): Promise<number | null> {
+    const seq = ++this.readSeq;
     let result: boolean | null | "stale";
     try {
-      result = await this.loadBot(bot);
+      result = await this.loadBot(bot, seq);
     } catch (error) {
       this.log(
         `czujka: nie można sprawdzić pliku bota ${bot}: ${message(error)}`,
       );
-      return false;
+      return null;
     }
     if (result === true) await this.persist();
-    // Odczyt wyprzedzony przez nowszy niczego nie potwierdza (nowszy mógł
-    // zastać brak pliku albo inną treść): wysyłka czeka na następny odczyt.
-    if (result === "stale") return false;
-    return result !== null && !this.files.get(bot)?.error;
+    // Odczyt wyprzedzony przez nowszy (także w trakcie zapisu stanu) niczego
+    // nie potwierdza – nowszy mógł zastać brak pliku albo inną treść: wysyłka
+    // czeka na następny odczyt.
+    if (result === null || !this.confirmed(bot, seq)) return null;
+    return this.files.get(bot)?.error ? null : seq;
+  }
+
+  /** Odczyt `seq` jest nadal ostatnim przyjętym wynikiem odczytu pliku bota. */
+  private confirmed(bot: string, seq: number): boolean {
+    return this.readApplied.get(bot) === seq;
   }
 
   /** Zapisuje błąd pliku bota; jego czujki stoją, a ich stan zostaje. */
@@ -774,7 +784,9 @@ export class Daemon {
    */
   private async stale(watch: Watch): Promise<boolean> {
     const fresh = await this.fresh(botOf(watch.id));
-    if (fresh && this.current(watch.id)?.signature === watch.signature) {
+    if (
+      fresh !== null && this.current(watch.id)?.signature === watch.signature
+    ) {
       return false;
     }
     this.log(
@@ -1137,7 +1149,9 @@ export class Daemon {
       if (before && (this.quietUntil(before) || this.pausedUntil(before))) {
         return;
       }
-      if (!(await this.fresh(botOf(delivery.watch)))) return;
+      const bot = botOf(delivery.watch);
+      let read = await this.fresh(bot);
+      if (read === null) return;
       if (!this.live(delivery)) return;
       const watch = this.current(delivery.watch);
       if (!watch || this.quietUntil(watch) || this.pausedUntil(watch)) {
@@ -1154,7 +1168,8 @@ export class Daemon {
         // Ocena wiąże się z konfiguracją, według której ją wykonano: plik
         // czytany ponownie; po zmianie czujki (np. okno ciszy, historia,
         // wątek) wynik przepada, a wpis oceni się według nowej.
-        if (!(await this.fresh(botOf(delivery.watch)))) return;
+        read = await this.fresh(bot);
+        if (read === null) return;
         if (this.current(delivery.watch)?.signature !== watch.signature) {
           this.log(
             `${delivery.watch}: konfiguracja zmieniła się w trakcie ponownej oceny ${delivery.id}; ocena powtórzy się według nowej`,
@@ -1190,6 +1205,13 @@ export class Daemon {
       // Cisza i okno ciszy sprawdzane po przygotowaniu treści, tuż przed
       // wysyłką: granica mogła minąć w trakcie oceny albo składania porcji.
       if (this.quietUntil(target) || this.pausedUntil(target)) {
+        batch = [delivery];
+        return;
+      }
+      // Konfiguracja, według której wysyłamy, nadal jest ostatnim przyjętym
+      // odczytem pliku (po każdym oczekiwaniu od odczytu nowszy mógł zastać
+      // brak pliku albo inną treść).
+      if (!this.confirmed(bot, read)) {
         batch = [delivery];
         return;
       }
