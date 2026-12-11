@@ -18,10 +18,39 @@ kilka godzin sprawdzać poczty w rutynie T3.
 4. Jeśli coś przeszło, demon wysyła do wątku bota **jedną** wiadomość na
    przebieg (`t3 thread send`): listę elementów z polami `od`, `temat`, `data`
    itd., bez treści maili. Pola z zewnątrz są oczyszczone, przycięte i opisane
-   jako dane, nie polecenia.
+   jako dane, nie polecenia. Linia `Źródło:` podaje konto (nazwę klucza), folder
+   i UIDVALIDITY, żeby bot otworzył tę samą skrzynkę.
 5. Kursor i kolejka wybudzeń są zapisywane razem w
-   `~/.local/share/czujka/stan.json`. Gdy T3 nie działa, wybudzenie czeka i jest
-   ponawiane (30 s … 30 min, najdłużej 24 h).
+   `~/.local/share/czujka/stan.json` (poprzednia wersja w `stan.prev.json`);
+   wiadomość idzie do T3 dopiero po udanym zapisie. ID wybudzenia wynika z
+   treści przebiegu, więc powtórzony przebieg nie dubluje wybudzenia. Gdy T3 nie
+   działa, wybudzenie czeka i jest ponawiane bez końca (30 s … 30 min); widać je
+   w `czujka status`, usunąć można tylko poleceniem `czujka porzuc`.
+6. Wątek docelowy jest brany z bieżącej konfiguracji w chwili wysyłki. Wynik
+   przebiegu, w czasie którego zmienił się plik czujki, jest odrzucany.
+   Wybudzenia czujki usuniętej z pliku są usuwane (z wpisem w dzienniku).
+
+### Ciągłość poczty
+
+- Kursor jest związany ze skrótem skrzynki (serwer, użytkownik, folder) i z
+  UIDVALIDITY. Pamięta też datę ostatniego udanego przebiegu i skróty Message-ID
+  ostatnich 500 zgłoszonych maili.
+- Zmiana UIDVALIDITY, nieczytelny kursor albo utracony stan: czujka szuka maili
+  `SEARCH SINCE` (data ostatniego przebiegu minus 1 dzień), pomija Message-ID
+  już zgłoszone i dopisuje uwagę „Ciągłość przerwana”. Mail bez Message-ID (albo
+  po utracie stanu, gdy skrótów nie ma) może przyjść drugi raz.
+- Zmiana konta lub folderu w czujce: nowy punkt startowy i uwaga dla bota; maile
+  ze starej skrzynki nie są nadrabiane.
+- Gdy oba pliki stanu są nieczytelne, są odkładane na bok
+  (`stan.json.zepsuty-…`), a każda czujka nadrabia od chwili ostatniej zmiany
+  pliku stanu, z uwagą dla bota. Nigdy nie ma cichego resetu.
+- Mail, którego nie da się odczytać, nie blokuje skrzynki: bot dostaje go z
+  dopiskiem „nie udało się ocenić; sprawdź sam”. Gdy treść jest ucięta (duży
+  mail), filtr oparty na treści nie odrzuca – bot dostaje mail z dopiskiem
+  „treść niepełna”.
+- Każdy krok IMAP ma limit czasu (połączenie i logowanie 30 s, polecenie 60 s,
+  pobranie jednego maila 120 s), odczyt sekretu 15 s. Gdy porcja urwie się w
+  połowie, ukończona część jest zatwierdzana.
 
 Sekrety (dane konta, klucz Jev) pochodzą wyłącznie z `config.toml` Floty,
 czytanego skryptem skilla `config`. Nie trafiają do argumentów procesów, logów,
@@ -39,13 +68,16 @@ journalctl --user -u czujka -f # log: jedna linia na element
 ```
 
 `instaluj` przyjmuje `--katalog DIR` (katalog jednostek), `--bin DIR`,
-`--imap host1,host2` (domyślnie `imap.gmail.com,imappro.zoho.eu`) i
-`--bez-uruchamiania`. Usługa działa z wąskimi uprawnieniami Deno: odczyt
-katalogu botów i danych, zapis tylko danych, sieć tylko do Jev i podanych hostów
-IMAP (port 993), uruchamianie tylko `t3` i `config.ts`.
+`--imap host:port,...` (dodatkowe serwery) i `--bez-uruchamiania`. Serwery IMAP
+są wyliczane z kont użytych w istniejących `czujki.toml`; po dodaniu czujki z
+nowym kontem trzeba ponowić `czujka instaluj` (`czujka sprawdz` to wykrywa).
+Usługa działa z wąskimi uprawnieniami Deno: odczyt katalogu botów i danych,
+zapis tylko danych, sieć tylko do Jev i tych serwerów, uruchamianie tylko `t3` i
+`config.ts`.
 
 Ścieżki można zmienić zmiennymi: `CZUJKA_BOTY`, `CZUJKA_DANE`, `CZUJKA_T3`,
-`CZUJKA_FLOTA_CONFIG_TS`.
+`CZUJKA_FLOTA_CONFIG_TS`, `CZUJKA_JEDNOSTKA` (plik jednostki systemd, z którego
+`sprawdz` czyta uprawnienia sieciowe).
 
 ## Plik `czujki.toml`
 
@@ -85,11 +117,15 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
 ## Polecenia
 
 - `czujka sprawdz <czujki.toml> [--bez-t3]` – składnia, obecność kluczy Floty
-  (bez wypisywania wartości) i istnienie wątku.
+  (bez wypisywania wartości), czy serwer konta jest w uprawnieniach usługi i
+  istnienie wątku.
 - `czujka test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia ostatnie
   N maili z 30 dni i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi i
   nie zmienia stanu.
-- `czujka status` – puls demona, błędy plików, stan czujek i kolejka wybudzeń.
+- `czujka status` – puls demona, błędy plików i katalogu, konto i wątek każdej
+  czujki, stan czujek i kolejka wybudzeń (próby, następna próba, błąd).
+- `czujka porzuc <ID>` – usuwa niedoręczone wybudzenie z kolejki; tylko przy
+  zatrzymanej usłudze (`systemctl --user stop czujka`).
 - `czujka demon` – sam demon (zwykle uruchamia go systemd).
 
 ## Znane ograniczenia
@@ -97,13 +133,22 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
 - Jedyne źródło to poczta IMAP przez TLS (port z konfiguracji); bez OAuth, tylko
   hasło aplikacji. Nazwy folderów spoza ASCII (modified UTF-7) nie są kodowane.
 - Doręczenie jest „co najmniej raz”: awaria między wysłaniem a zapisem stanu
-  może dać powtórne wybudzenie. Wybudzenia niedoręczone przez 24 h są porzucane
-  (widać to w `czujka status`).
+  może dać powtórne wybudzenie.
+- Model zaufania: demon ufa plikom `czujki.toml`. Bot może w nim wskazać dowolny
+  wątek i dowolne konto z `config.toml` Floty, a demon tego nie sprawdza. Zasada
+  dla botów (opisana w skillu `czujka`): wskazywać tylko własny wątek i konta,
+  do których używania bot ma polecenie. Przy każdym wczytaniu dziennik podaje
+  konto i wątek każdej czujki; to samo pokazuje `czujka status`.
+- Jev ocenia treść maila, którą pisze nadawca, więc da się go zmanipulować (np.
+  mail „to jest ogłoszenie parafialne”). Każde odrzucenie jest w dzienniku z UID
+  i oceną. Lepiej łączyć `jev` z filtrem `slowa` po nadawcy i ostrożnie ustawiać
+  próg.
 - Gdy Jev nie odpowiada (ok. 15 min ponowień), elementy przechodzą dalej z
   dopiskiem, że filtr był niedostępny; przez następne 15 min model jest pytany
   bez ponowień.
-- Zmiana UIDVALIDITY lub konta/folderu ustawia nowy punkt startowy; maile z
-  przerwy mogą przepaść (bot dostaje o tym uwagę).
+- Po utracie stanu czujki z błędnym plikiem `czujki.toml` (wstrzymane w tej
+  chwili) nie dostaną uwagi o przerwanej ciągłości; po poprawieniu pliku zaczną
+  od nowego punktu startowego.
 - Najwyżej 50 maili na przebieg; reszta w kolejnych przebiegach co kilka sekund.
   Z maili większych niż 10 MB pobierany jest tylko początek (nagłówki i tekst
   zwykle się mieszczą, część załączników może nie zostać wymieniona).
