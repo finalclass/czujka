@@ -35,6 +35,8 @@ import {
 import { combine, forecast, limit, vet } from "../limity/prognoza.ts";
 import { LimitsSource, opportunities } from "./limity.ts";
 import { buildSource } from "./source.ts";
+import { formatMessage } from "../message.ts";
+import { formatLocal } from "../czas.ts";
 import type { PauseWindow } from "../okna_ciszy.ts";
 
 const HOUR = 3_600_000;
@@ -2681,13 +2683,31 @@ Deno.test("limity (cisza): w oknie żadnych sygnałów, po oknie sygnał z czase
   assertEquals(first, 54, "pierwszy sygnał po 24 h historii poza ciszą");
   const alfa = items[first][0];
   assertEquals(win(alfa), "alfa-tydzien");
-  assertStringIncludes(
-    alfa.fields.okno,
-    "; czas użyteczny do resetu 27 h (bez okien ciszy); cisza od ",
+  assertEquals(
+    alfa.fields.czas_uzyteczny,
+    "27 h do resetu (bez okien ciszy)",
   );
   assertStringIncludes(
-    alfa.fields.okno,
+    alfa.fields.cisza_od,
     "– twardy stop: nie zaczynaj pracy, która nie skończy się przed nią",
+  );
+  // C1-4: w gotowej wiadomości (formatter skraca długie pola) zostaje i czas
+  // użyteczny, i początek ciszy z twardym stopem.
+  const text = formatMessage({
+    watchId: "limity",
+    deliveryId: "d1",
+    instruction: "",
+    matches: [{ item: alfa, verdicts: [] }],
+    notes: [],
+  });
+  assertStringIncludes(
+    text,
+    "czas_uzyteczny: «27 h do resetu (bez okien ciszy)»",
+  );
+  const stop = formatLocal(T0 + 44 * HOUR, "UTC");
+  assertStringIncludes(
+    text,
+    `cisza_od: «${stop} – twardy stop: nie zaczynaj pracy, która nie skończy się przed nią»`,
   );
   assertStringIncludes(
     await report(src),
@@ -2703,6 +2723,8 @@ Deno.test("limity (cisza): bez okien i z pustą listą treść sygnału jak dawn
     const { items } = await run(w, src, 0, 24, (h) => linear(w, h));
     const alfa = items[48][0];
     assert(!alfa.fields.okno.includes("cisz"));
+    assertEquals(alfa.fields.czas_uzyteczny, undefined);
+    assertEquals(alfa.fields.cisza_od, undefined);
     assert(alfa.fields.okno.endsWith("ponad bufor 10 pp"));
     assert(!(await report(src)).includes("cisz"));
   }

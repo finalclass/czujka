@@ -187,19 +187,22 @@ function worstState(windows: WindowAssessment[]): WindowState {
 }
 
 /**
- * Dopisek do treści sygnału przy oknach ciszy: czas poza ciszą do resetu i
- * początek najbliższej ciszy przed nim (twardy stop). Bez okien pusty.
+ * Osobne, krótkie pola sygnału przy oknach ciszy: czas poza ciszą do resetu i
+ * początek najbliższej ciszy przed nim (twardy stop). Osobno, bo długie pole
+ * `okno` formatter skraca. Bez okien puste.
  */
-function pauseText(r: Forecast, p: Params): string {
-  if (r.usefulMs === undefined) return "";
+function pauseFields(r: Forecast, p: Params): Record<string, string> {
+  if (r.usefulMs === undefined) return {};
   const zone = p.pauses?.[0]?.zone ?? "UTC";
-  return `; czas użyteczny do resetu ${hours(r.usefulMs)} h (bez okien ciszy)${
-    r.pauseStart
-      ? `; cisza od ${
-        formatLocal(r.pauseStart, zone)
-      } – twardy stop: nie zaczynaj pracy, która nie skończy się przed nią`
-      : ""
-  }`;
+  const out: Record<string, string> = {
+    czas_uzyteczny: `${hours(r.usefulMs)} h do resetu (bez okien ciszy)`,
+  };
+  if (r.pauseStart) {
+    out.cisza_od = `${
+      formatLocal(r.pauseStart, zone)
+    } – twardy stop: nie zaczynaj pracy, która nie skończy się przed nią`;
+  }
+  return out;
 }
 
 /** Ocena każdego fizycznego okna (raz, niezależnie od liczby zakresów). */
@@ -661,9 +664,8 @@ export class LimitsSource implements Source {
     const fields: Record<string, string> = {
       okno: `${w.window.name}: zużyte ${r.used}%, reset ${iso(r.reset!)} (za ${
         hours(r.reset! - now)
-      } h), tempo ${r.ratePerDay} pp/dobę (z zapasem ×${p.margin}), prognoza przy resecie ${r.projected}%, rezerwa ${r.reserve} pp ponad bufor ${p.buffer} pp${
-        pauseText(r, p)
-      }`,
+      } h), tempo ${r.ratePerDay} pp/dobę (z zapasem ×${p.margin}), prognoza przy resecie ${r.projected}%, rezerwa ${r.reserve} pp ponad bufor ${p.buffer} pp`,
+      ...pauseFields(r, p),
       budzet:
         `najwyżej ${o.budget} pp okna ${w.window.name} do resetu – łącznie dla wszystkich zakresów poniżej (budżetu nie mnoży się przez liczbę zakresów)`,
     };

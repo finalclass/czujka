@@ -526,9 +526,11 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   liczą się tylko za czas poza oknami (historia obejmująca ciszę nie zaniża
   tempa, a cisza przed resetem nie zawyża prognozy). Czas użyteczny to czas do
   resetu minus cisza; sygnał powstaje tylko, gdy wynosi co najmniej
-  `min_czas_uzyteczny` (domyślnie `"2h"`) i jest realna nadwyżka. Treść sygnału
-  podaje czas użyteczny i początek najbliższej ciszy przed resetem (twardy stop:
-  nie zaczynać pracy, która nie skończy się przed nią).
+  `min_czas_uzyteczny` (domyślnie `"2h"`) i jest realna nadwyżka. Wymagana
+  historia (`historia`) to czas poza ciszą: odcinki w całości w ciszy nie dają
+  tempa. Sygnał podaje w osobnych polach czas użyteczny (`czas_uzyteczny`) i
+  początek najbliższej ciszy przed resetem (`cisza_od`, twardy stop: nie
+  zaczynać pracy, która nie skończy się przed nią).
 - Bez okien wszystko działa i brzmi dokładnie jak wcześniej. Starsza
   `[czujka.cisza]` (godziny aktywności i szabat) działa niezależnie: w niej
   czujka w ogóle nie sprawdza źródła.
