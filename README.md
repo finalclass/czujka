@@ -1,17 +1,19 @@
 # czujka
 
-Demon dla botów T3. Pilnuje źródeł (na razie skrzynki pocztowej IMAP) i budzi
-wątek bota dopiero wtedy, gdy pojawi się coś, co go dotyczy. Bot nie musi co
-kilka godzin sprawdzać poczty w rutynie T3.
+Demon dla botów T3. Pilnuje źródeł (skrzynka pocztowa IMAP, kanał albo
+wiadomości bezpośrednie w Zulipie, plik w katalogu bota) i budzi wątek bota
+dopiero wtedy, gdy pojawi się coś, co go dotyczy. Bot nie musi co kilka godzin
+sprawdzać tego w rutynie T3.
 
 ## Jak działa
 
 1. Demon co kilka sekund przegląda `~/.t3/boty/*/czujki.toml` i sam wczytuje
    zmiany. Niczego w katalogach botów nie zapisuje.
-2. Każda czujka co `co` (domyślnie 2 min) pyta źródło o nowe elementy. Przy
-   poczcie są to maile o UID większym niż ostatnio widziany; folder jest
-   otwierany tylko do odczytu (`EXAMINE`, `BODY.PEEK`), więc nic nie zostaje
-   oznaczone jako przeczytane. Pierwszy przebieg tylko ustawia punkt startowy.
+2. Każda czujka co `co` (domyślnie 2 min) albo o stałych godzinach `o` pyta
+   źródło o nowe elementy (poza oknem ciszy, jeśli je ustawiono). Przy poczcie
+   są to maile o UID większym niż ostatnio widziany; folder jest otwierany tylko
+   do odczytu (`EXAMINE`, `BODY.PEEK`), więc nic nie zostaje oznaczone jako
+   przeczytane. Pierwszy przebieg tylko ustawia punkt startowy.
 3. Każdy nowy element przechodzi przez filtry po kolei, od najtańszego: `slowa`
    (słowa kluczowe), potem `jev` (model TypeSafe Jev). Element musi przejść
    wszystkie filtry.
@@ -82,6 +84,15 @@ Sekrety (dane konta, klucz Jev) pochodzą wyłącznie z `config.toml` Floty,
 czytanego skryptem skilla `config`. Nie trafiają do argumentów procesów, logów,
 stanu ani komunikatów błędów.
 
+### Lawina
+
+Jeden przebieg zbiera do 500 elementów (10 porcji po 50); dalsze przyjdą w
+następnym przebiegu kilka sekund później. Wybudzenie zawiera szczegóły najwyżej
+20 elementów i ok. 8 tys. znaków; o reszcie mówi wprost: ile ich łącznie,
+odnośniki (UID, id wiadomości, numery linii) albo zakres „do … włącznie” i jak
+do nich dotrzeć w źródle. Nic nie jest pomijane po cichu. Dotyczy to też
+nadrabiania po ciszy i po przerwie.
+
 ## Instalacja
 
 Wymaga Deno 2, T3 (`~/.local/bin/t3`) i zainstalowanego skilla `config` Floty.
@@ -99,13 +110,14 @@ Program instaluje się pod nazwą `czujka-botow` (polecenie, jednostka
 pod tymi nazwami leży jednostka albo dowiązanie, których sam nie zapisał.
 
 `instaluj` przyjmuje `--katalog DIR` (katalog jednostek), `--bin DIR`,
-`--imap host:port,...` (dodatkowe serwery) i `--bez-uruchamiania`. Serwery IMAP
-są wyliczane z kont użytych w istniejących `czujki.toml`; po dodaniu czujki z
-nowym kontem trzeba ponowić `czujka-botow instaluj` (`czujka-botow sprawdz` to
-wykrywa). `instaluj` (bez `--bez-uruchamiania`) zawsze restartuje usługę, żeby
-działała z zapisaną jednostką. Usługa działa z wąskimi uprawnieniami Deno:
-odczyt katalogu botów i danych, zapis tylko danych, sieć tylko do Jev i tych
-serwerów, uruchamianie tylko `t3` i `config.ts`.
+`--imap host:port,...` (dodatkowe serwery) i `--bez-uruchamiania`. Serwery (IMAP
+i Zulip) są wyliczane z kont użytych w istniejących `czujki.toml`; po dodaniu
+czujki z nowym kontem trzeba ponowić `czujka-botow instaluj`
+(`czujka-botow sprawdz` to wykrywa). `instaluj` (bez `--bez-uruchamiania`)
+zawsze restartuje usługę, żeby działała z zapisaną jednostką. Usługa działa z
+wąskimi uprawnieniami Deno: odczyt katalogu botów i danych, zapis tylko danych,
+sieć tylko do Jev i tych serwerów, uruchamianie tylko `t3` i `config.ts`. Pliki
+źródła `plik` leżą w katalogu bota, więc obejmuje je odczyt katalogu botów.
 
 Ścieżki można zmienić zmiennymi: `CZUJKA_BOTY`, `CZUJKA_DANE`, `CZUJKA_T3`,
 `CZUJKA_FLOTA_CONFIG_TS`, `CZUJKA_JEDNOSTKA` (plik jednostki systemd, z którego
@@ -144,26 +156,104 @@ prog = 0.5                           # domyślnie 0.5
 
 Konto poczty potrzebuje w `config.toml` Floty kluczy `<konto>.user`,
 `.app_password`, `.imap_host`, `.imap_port`. Filtr `jev` używa `fc.jev.api_key`
-i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
+i wysyła do modelu pola elementu oraz do 16 tys. znaków treści.
+
+### Źródło `zulip`
+
+```toml
+[czujka.zrodlo]
+typ = "zulip"
+konto = "przyklad.zulip"             # klucze <konto>.site, .email, .api_key
+kanal = "wdrozenia"                  # nazwa kanału…
+# temat = "serwer testowy"           #   …opcjonalnie jeden temat
+# prywatne_od = [101, 102]           # albo zamiast kanału: DM od tych user_id
+# pomin_tematy = ["rutyna"]          # tylko z kanałem; bez wielkości liter i „✔ ”
+# pomin_nadawcow = ["bot@example.com", 103]   # adres albo user_id
+# start_id = 123456                  # opcjonalnie: zacznij po tej wiadomości
+```
+
+Tylko odczyt (`GET /api/v1/messages`), tylko `https://`, bez podążania za
+przekierowaniami; klucz idzie wyłącznie w nagłówku. Kursorem jest id ostatniej
+wiadomości; pierwszy przebieg ustawia punkt „od teraz” (albo `start_id`). Własne
+wiadomości konta i wykluczenia nie budzą, ale przesuwają kursor. Zmiana serwera,
+konta, kanału, tematu albo listy nadawców daje nowy punkt startowy z uwagą w
+wybudzeniu. Po utracie stanu czujka nadrabia według znacznika czasu (najwyżej
+2000 wiadomości wstecz). Filtry widzą pola `od`, `od_adres`, `temat` i treść;
+wybudzenie, jak przy poczcie, zawiera tylko nadawcę, kanał, temat, datę i
+odnośnik do wiadomości – treść bot czyta sam (skill `zulip`).
+
+### Źródło `plik`
+
+```toml
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "zadania/pytania.md"       # względem katalogu bota
+# wzorzec = '^\s*[-*] \[ \]'      # wyrażenie regularne; domyślnie otwarte „- [ ]”
+```
+
+Ścieżka musi być względna, bez `..`; także po rozwinięciu dowiązań musi zostać w
+katalogu bota (inaczej błąd i brak wybudzenia). Czujka budzi, gdy są linie
+pasujące do wzorca, a ich zbiór różni się od ostatnio zgłoszonego (odcisk w
+stanie) – ten sam zbiór nie budzi drugi raz. Wybudzenie podaje liczbę linii i
+same linie (przycięte, jako niezaufane dane), nowe oznaczone „(nowa)”. Czyta
+najwyżej 1 MB i 500 pasujących linii (o nadmiarze mówi uwaga). Brak pliku to nie
+błąd: czujka czeka, aż powstanie.
+
+### Stałe godziny i okno ciszy
+
+```toml
+[[czujka]]
+nazwa = "pytania"
+watek = "bot-0000-przyklad"
+o = ["pn-pt 09:00", "13:00"]         # zamiast `co`; dni opcjonalne
+strefa = "Europe/Warsaw"             # strefa IANA; wymagana przy `o` i `cisza`
+wiadomosc = "Odpowiedz na otwarte pytania."
+
+[czujka.cisza]                       # opcjonalnie, dla każdego źródła
+godziny = "07:00-22:00"              # godziny aktywności (bez przejścia przez północ)
+dni = "pn-pt"                        # albo ["pn-czw", "nd"]
+szabat = { szerokosc = 48.0, dlugosc = 10.0, margines = 10 }   # minuty
+```
+
+Dni: `pn wt sr cz pt sb nd` (także z polskimi znakami), listy po przecinku i
+zakresy. Przebieg `o` pominięty przez postój albo ciszę wykonuje się raz, nie
+tyle razy, ile terminów minęło. W ciszy czujka nie sprawdza źródła i nie budzi;
+wybudzenia z kolejki czekają. Po ciszy jeden przebieg nadrabia wszystko jednym
+wybudzeniem. Szabat trwa od zachodu słońca w piątek (minus margines) do zachodu
+w sobotę (plus margines) we wskazanym miejscu. Wszystko jest liczone z bieżącej
+chwili w podanej strefie, więc zmiana czasu ani zmiana strefy w pliku niczego
+nie gubią ani nie dublują; zmiana `co`/`o`/`strefa` przelicza następny termin
+(najwyżej jeden dodatkowy przebieg).
 
 ## Polecenia
 
-- `czujka-botow sprawdz <czujki.toml> [--bez-t3]` – składnia, obecność kluczy
-  Floty (bez wypisywania wartości), czy serwer konta jest w uprawnieniach usługi
-  i istnienie wątku.
+- `czujka-botow sprawdz <czujki.toml> [--bez-t3]` – składnia, plan przebiegów i
+  okno ciszy, obecność kluczy Floty (bez wypisywania wartości), czy serwer konta
+  jest w uprawnieniach usługi, czy obserwowany plik leży w katalogu bota, i
+  istnienie wątku.
 - `czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia
-  ostatnie N maili z 30 dni i pokazuje wiadomość, którą dostałby bot. Nikogo nie
-  budzi i nie zmienia stanu.
+  ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, pasujące linie
+  pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi, nie zmienia
+  stanu i nie patrzy na okno ciszy.
 - `czujka-botow status` – puls demona, błędy plików i katalogu, konto i wątek
-  każdej czujki, stan czujek i kolejka wybudzeń (próby, następna próba, błąd).
+  każdej czujki, plan i okno ciszy (czy czujka jest w ciszy i do kiedy), stan
+  czujek i kolejka wybudzeń (próby, następna próba, błąd).
 - `czujka-botow porzuc <ID>` – usuwa niedoręczone wybudzenie z kolejki; tylko
   przy zatrzymanej usłudze (`systemctl --user stop czujka-botow`).
 - `czujka-botow demon` – sam demon (zwykle uruchamia go systemd).
 
 ## Znane ograniczenia
 
-- Jedyne źródło to poczta IMAP przez TLS (port z konfiguracji); bez OAuth, tylko
-  hasło aplikacji. Nazwy folderów spoza ASCII (modified UTF-7) nie są kodowane.
+- Poczta tylko przez IMAP z TLS (port z konfiguracji); bez OAuth, tylko hasło
+  aplikacji. Nazwy folderów spoza ASCII (modified UTF-7) nie są kodowane.
+- Zulip: kanał po nazwie – zmiana nazwy kanału na serwerze wymaga zmiany pliku.
+  Bez wzmianek (`@`) i bez kilku kanałów w jednej czujce.
+- Plik budzi przy każdej zmianie niepustego zbioru pasujących linii, także gdy
+  linii ubywa. Dowiązania są sprawdzane przed odczytem i po nim; podmiana
+  dowiązania dokładnie w tej chwili nie jest wykluczona (odczyt i tak tylko w
+  granicach uprawnień usługi).
+- Godziny ciszy nie przechodzą przez północ (`22:00-06:00` trzeba zapisać jako
+  aktywność `06:00-22:00`).
 - Doręczenie jest „co najmniej raz”: awaria między wysłaniem a zapisem stanu
   może dać powtórne wybudzenie.
 - Model zaufania: demon ufa plikom `czujki.toml`. Bot może w nim wskazać dowolny
@@ -182,9 +272,9 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
 - Po utracie stanu czujki z błędnym plikiem `czujki.toml` (wstrzymane w tej
   chwili) nie dostaną uwagi o przerwanej ciągłości; po poprawieniu pliku zaczną
   od nowego punktu startowego.
-- Najwyżej 50 maili na przebieg; reszta w kolejnych przebiegach co kilka sekund.
-  Z maili większych niż 10 MB pobierany jest tylko początek (nagłówki i tekst
-  zwykle się mieszczą, część załączników może nie zostać wymieniona).
+- Najwyżej 500 elementów na przebieg; reszta w kolejnych przebiegach co kilka
+  sekund. Z maili większych niż 10 MB pobierany jest tylko początek (nagłówki i
+  tekst zwykle się mieszczą, część załączników może nie zostać wymieniona).
 - Stan zawiera treść oczekujących wybudzeń (pola maili); plik ma prawa 0600.
 - `--allow-run` dla `config.ts` i `t3` oznacza, że te programy działają poza
   piaskownicą Deno.
@@ -197,5 +287,5 @@ i wysyła do modelu pola maila oraz do 16 tys. znaków treści.
 deno task check && deno lint && deno fmt --check && deno task test
 ```
 
-Testy używają atrap serwera IMAP, Jev, `t3`, `config.ts` i zegara; nie łączą się
-z prawdziwymi usługami.
+Testy używają atrap serwera IMAP, Zulipa, Jev, `t3`, `config.ts` i zegara; nie
+łączą się z prawdziwymi usługami.
