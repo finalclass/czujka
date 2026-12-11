@@ -14,6 +14,8 @@ export interface InstallOptions {
   botsDir: string;
   dataDir: string;
   t3: string;
+  /** Osobne polecenie T3 z `--environment` (CZUJKA_T3_SRODOWISKA), opcjonalne. */
+  t3Environments?: string;
   configScript: string;
   /** Pary host:port skrzynek (z kont w czujki.toml i z flagi --imap). */
   endpoints: string[];
@@ -32,6 +34,7 @@ const ENV = [
   "CZUJKA_BOTY",
   "CZUJKA_DANE",
   "CZUJKA_T3",
+  "CZUJKA_T3_SRODOWISKA",
   "CZUJKA_FLOTA_CONFIG_TS",
 ];
 
@@ -55,6 +58,15 @@ function readPaths(o: InstallOptions): string[] {
   return out;
 }
 
+function environmentsCommand(o: InstallOptions): string[] {
+  const path = o.t3Environments;
+  if (path === undefined) return [];
+  if (!path.startsWith("/") || /[,\p{Cc}]/u.test(path)) {
+    throw new Error(`Nieprawidłowa ścieżka CZUJKA_T3_SRODOWISKA: ${path}`);
+  }
+  return [path];
+}
+
 export function denoArgs(o: InstallOptions): string[] {
   for (const e of o.endpoints) {
     if (!ENDPOINT.test(e)) {
@@ -71,7 +83,9 @@ export function denoArgs(o: InstallOptions): string[] {
     `--allow-read=${[o.botsDir, o.dataDir, ...readPaths(o)].join(",")}`,
     `--allow-write=${o.dataDir}`,
     `--allow-net=${net.join(",")}`,
-    `--allow-run=${o.t3},${o.configScript}`,
+    `--allow-run=${
+      [o.t3, ...environmentsCommand(o), o.configScript].join(",")
+    }`,
     `--allow-env=${ENV.join(",")}`,
     `${o.repo}/src/main.ts`,
     "demon",
@@ -85,6 +99,7 @@ export function unitText(o: InstallOptions): string {
     CZUJKA_BOTY: o.botsDir,
     CZUJKA_DANE: o.dataDir,
     CZUJKA_T3: o.t3,
+    ...(o.t3Environments ? { CZUJKA_T3_SRODOWISKA: o.t3Environments } : {}),
     CZUJKA_FLOTA_CONFIG_TS: o.configScript,
   };
   return [
@@ -206,4 +221,19 @@ export async function installedEndpoints(
   }
   const match = /--allow-net=([^\s"]+)/.exec(text);
   return match ? match[1].split(",") : [];
+}
+
+/** CZUJKA_T3_SRODOWISKA zapisana w zainstalowanej jednostce (albo brak). */
+export async function installedEnvironmentsCommand(
+  unit: string,
+): Promise<string | undefined> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(unit);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
+  const match = /^Environment="?CZUJKA_T3_SRODOWISKA=([^"\n]+)"?$/m.exec(text);
+  return match ? match[1].replaceAll("%%", "%") : undefined;
 }

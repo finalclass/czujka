@@ -1,4 +1,9 @@
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { installedEndpoints } from "./install.ts";
 import { main } from "./main.ts";
 import { StateStore } from "./state.ts";
@@ -259,4 +264,80 @@ szabat = { szerokosc = 48.0, dlugosc = 10.0 }`,
   assertEquals(run.code, 0);
   assertStringIncludes(run.out, "alfa/czat\n  BŁĄD czujki (wstrzymana): ");
   assertStringIncludes(run.out, "alfa/zadania\n  plik");
+});
+
+Deno.test("sprawdz (U-2): czujka ze srodowisko wymaga osobnego polecenia T3 z --environment", async () => {
+  const dir = await Deno.makeTempDir();
+  await Deno.writeTextFile(
+    `${dir}/czujki.toml`,
+    TOML.replace(
+      'watek = "bot-alfa"',
+      'watek = "bot-alfa"\nsrodowisko = "srodowisko-1"',
+    ),
+  );
+  await Deno.writeTextFile(`${dir}/config.ts`, CONFIG, { mode: 0o755 });
+  const calls = `${dir}/wywolania`;
+  const fake = async (name: string, body: string) => {
+    await Deno.writeTextFile(
+      `${dir}/${name}`,
+      `#!/bin/sh\necho "${name} $*" >> "${calls}"\n${body}\n`,
+      { mode: 0o755 },
+    );
+    return `${dir}/${name}`;
+  };
+  const local = await fake("t3", "exit 0");
+  const remote = (help: string) =>
+    fake(
+      "t3-srodowiska",
+      `case "$1 $2" in
+  "environment list") echo '[{"environmentId":"srodowisko-1"}]' ;;
+  "thread send") echo '${help}' ;;
+esac`,
+    );
+  await remote("Usage: t3 thread send <thread> <text>");
+  const env = {
+    CZUJKA_JEDNOSTKA: `${dir}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${dir}/config.ts`,
+    CZUJKA_T3: local,
+    CZUJKA_T3_SRODOWISKA: "",
+  };
+  const service = (extra = "") =>
+    Deno.writeTextFile(
+      env.CZUJKA_JEDNOSTKA,
+      `[Service]\n${extra}ExecStart=/opt/deno run --allow-net=api.typesafe.ai:443,imap.example.com:993 main.ts demon\n`,
+    );
+  await service();
+  const file = `${dir}/czujki.toml`;
+  const sprawdz = (vars: Record<string, string>, ...extra: string[]) =>
+    captured(() =>
+      withEnv({ ...env, ...vars }, () => main(["sprawdz", file, ...extra]))
+    );
+  // Brak zmiennej: czytelny błąd (nawet z --bez-t3).
+  let run = await sprawdz({}, "--bez-t3");
+  assertEquals(run.code, 1);
+  assertStringIncludes(run.out, "nie ustawiono CZUJKA_T3_SRODOWISKA");
+  // Zmienna ustawiona, ale usługa jej nie ma i polecenie nie zna flagi.
+  run = await sprawdz({ CZUJKA_T3_SRODOWISKA: `${dir}/t3-srodowiska` });
+  assertEquals(run.code, 1);
+  assertStringIncludes(
+    run.out,
+    "zainstalowana usługa nie ma CZUJKA_T3_SRODOWISKA",
+  );
+  assertStringIncludes(run.out, "thread send nie zna --environment");
+  // Usługa z tym poleceniem, flaga jest: w porządku – także gdy zmienną
+  // zna tylko usługa.
+  await remote("Usage: t3 thread send [--environment <id>] <thread> <text>");
+  await service(`Environment=CZUJKA_T3_SRODOWISKA=${dir}/t3-srodowiska\n`);
+  for (const value of [`${dir}/t3-srodowiska`, ""]) {
+    run = await sprawdz({ CZUJKA_T3_SRODOWISKA: value });
+    assertEquals(run.code, 0, run.out);
+    assertStringIncludes(run.out, "ok    środowisko srodowisko-1 połączone");
+    assertStringIncludes(
+      run.out,
+      "ok    CZUJKA_T3_SRODOWISKA: thread send zna --environment",
+    );
+  }
+  const log = await Deno.readTextFile(calls);
+  assert(!log.includes(`t3 `), `zwykłe polecenie T3 wołane: ${log}`);
+  assert(!log.includes("thread send bot-alfa"), "nic nie wysłano");
 });

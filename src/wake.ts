@@ -1,4 +1,9 @@
-/** Budzenie bota: `t3 thread send <wątek> - --json`, treść przez stdin. */
+/**
+ * Budzenie bota: `t3 thread send <wątek> - --json`, treść przez stdin.
+ * Wątek w połączonym środowisku idzie osobnym poleceniem (`environments`)
+ * z `--environment <id>`; bez niego wybudzenie się nie udaje (i czeka w
+ * kolejce), a nigdy nie trafia do lokalnego wątku o tym samym identyfikatorze.
+ */
 import { redact } from "./secrets.ts";
 
 export type Waker = (
@@ -19,7 +24,14 @@ export function validEnvironment(id: unknown): id is string {
   return typeof id === "string" && ENVIRONMENT.test(id);
 }
 
-export function t3Waker(t3Path: string, timeoutMs = 60_000): Waker {
+export const NO_ENVIRONMENTS_COMMAND =
+  "brak CZUJKA_T3_SRODOWISKA: wątku w połączonym środowisku nie budzę (zwykłe polecenie T3 nie zna --environment)";
+
+export function t3Waker(
+  t3Path: string,
+  environmentsPath?: string,
+  timeoutMs = 60_000,
+): Waker {
   return async (thread, text, environment) => {
     if (!validThread(thread)) {
       throw new Error("Nieprawidłowy identyfikator wątku.");
@@ -27,8 +39,12 @@ export function t3Waker(t3Path: string, timeoutMs = 60_000): Waker {
     if (environment !== undefined && !validEnvironment(environment)) {
       throw new Error("Nieprawidłowy identyfikator środowiska.");
     }
-    const child = new Deno.Command(t3Path, {
-      // Wątek w połączonym środowisku: `--environment` (wymaga T3 CLI, które go zna).
+    if (environment !== undefined && !environmentsPath) {
+      throw new Error(NO_ENVIRONMENTS_COMMAND);
+    }
+    // Odmowy połączonego środowiska (`Linked environment <id>: …`) przychodzą
+    // z niezerowym kodem: zwykły błąd dostawy, ponawiany jak każdy inny.
+    const child = new Deno.Command(environment ? environmentsPath! : t3Path, {
       args: [
         "thread",
         "send",

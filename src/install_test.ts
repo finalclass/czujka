@@ -1,6 +1,11 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { assertRejects } from "@std/assert";
-import { install, systemdQuote, UNIT_MARKER } from "./install.ts";
+import {
+  install,
+  installedEnvironmentsCommand,
+  systemdQuote,
+  UNIT_MARKER,
+} from "./install.ts";
 import { dataDir, unitPath } from "./paths.ts";
 
 Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez systemctl przy --bez-uruchamiania", async () => {
@@ -107,6 +112,60 @@ Deno.test("instaluj: katalogi cache źródła limitów tylko do odczytu", async 
     () => install({ ...options, readPaths: ["/a,/b"] }),
     Error,
     "ścieżka do odczytu",
+  );
+});
+
+Deno.test("instaluj (U-2): osobne polecenie T3 dla połączonych środowisk", async () => {
+  const dir = await Deno.makeTempDir();
+  const options = {
+    repo: "/opt/czujka",
+    unitDir: `${dir}/systemd`,
+    binDir: `${dir}/bin`,
+    deno: "/opt/deno/bin/deno",
+    botsDir: "/home/u/.t3/boty",
+    dataDir: "/home/u/.local/share/czujka-botow",
+    t3: "/home/u/.local/bin/t3",
+    configScript: "/home/u/.agents/skills/config/config.ts",
+    endpoints: [],
+    start: false,
+    exec: () => Promise.resolve(),
+  };
+  // Bez zmiennej: jednostka jak dotąd, bez drugiego polecenia.
+  const plain = await install(options);
+  let text = await Deno.readTextFile(plain);
+  assert(!text.includes("Environment=CZUJKA_T3_SRODOWISKA"));
+  assertStringIncludes(
+    text,
+    "--allow-run=/home/u/.local/bin/t3,/home/u/.agents/skills/config/config.ts ",
+  );
+  assertEquals(await installedEnvironmentsCommand(plain), undefined);
+  // Ze zmienną: w środowisku usługi i w --allow-run.
+  const unit = await install({
+    ...options,
+    t3Environments: "/opt/t3-srodowiska/bin/t3",
+  });
+  text = await Deno.readTextFile(unit);
+  assertStringIncludes(
+    text,
+    "Environment=CZUJKA_T3_SRODOWISKA=/opt/t3-srodowiska/bin/t3\n",
+  );
+  assertStringIncludes(
+    text,
+    "--allow-run=/home/u/.local/bin/t3,/opt/t3-srodowiska/bin/t3,/home/u/.agents/skills/config/config.ts ",
+  );
+  assertStringIncludes(text, "CZUJKA_T3,CZUJKA_T3_SRODOWISKA,");
+  assertEquals(
+    await installedEnvironmentsCommand(unit),
+    "/opt/t3-srodowiska/bin/t3",
+  );
+  await assertRejects(
+    () => install({ ...options, t3Environments: "t3-wzgledne" }),
+    Error,
+    "CZUJKA_T3_SRODOWISKA",
+  );
+  assertEquals(
+    await installedEnvironmentsCommand(`${dir}/brak.service`),
+    undefined,
   );
 });
 

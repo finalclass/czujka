@@ -8,7 +8,8 @@ import { backoff, Daemon, deliveryId, ITEM_LIMIT, ROUNDS } from "./daemon.ts";
 import { REST_CHARS, WAKE_CHARS, WAKE_LIMIT } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
 import { type State, StateStore } from "./state.ts";
-import { fakeConfigScript, FakeImap, mail } from "./testing/fakes.ts";
+import { fakeConfigScript, FakeImap, mail, script } from "./testing/fakes.ts";
+import { t3Waker, type Waker } from "./wake.ts";
 import type { Deps } from "./config.ts";
 import type { Quiet } from "./czas.ts";
 
@@ -53,6 +54,8 @@ interface Env {
   zulip: { id: number; subject: string }[];
   /** Atrapa Zulipa chwilowo niedostępna (503). */
   zulipDown: { value: boolean };
+  /** Własne budzenie (np. prawdziwy t3Waker na skryptach-atrapach). */
+  wake?: Waker;
 }
 
 const ZULIP_KEY = "klucz-zulip-tajny-123";
@@ -154,6 +157,7 @@ async function setup(): Promise<Env> {
         botsDir: bots,
         store: new FlakyStore(`${dir}/dane`, env.saveFails),
         wake: (thread, text, environment) => {
+          if (env.wake) return env.wake(thread, text, environment);
           if (env.wakeFails.value) {
             return Promise.reject(new Error("serwer T3 nie działa"));
           }
@@ -2063,4 +2067,71 @@ Deno.test("demon (L1-11): każde okno to osobne wybudzenie z własnym terminem w
   assertStringIncludes(beta, "zakres beta");
   assert(!beta.includes("zakres alfa"));
   assert(!alfa.includes("zakres beta"));
+});
+
+Deno.test("demon (U-2): wątek w połączonym środowisku tylko osobnym poleceniem; bez niego nic nie idzie lokalnie", async () => {
+  const env = await setup();
+  const calls = `${env.dir}/wywolania`;
+  const record = (name: string, tail: string) =>
+    script(
+      env.dir,
+      name,
+      `echo "${name} $*" >> "${calls}"; cat >/dev/null; ${tail}`,
+    );
+  const local = await record("t3-lokalne", `echo '{"ok":true}'`);
+  const remote = await record(
+    "t3-srodowiska",
+    `echo 'Linked environment srodowisko-1: thread not found' >&2; exit 1`,
+  );
+  env.server.add(1, mail({ subject: "Stary" }));
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa").replace(
+      'watek = "bot-alfa"',
+      'watek = "bot-alfa"\nsrodowisko = "srodowisko-1"',
+    ),
+  );
+  // Bez CZUJKA_T3_SRODOWISKA: zwykłe polecenie nie jest wołane wcale.
+  env.wake = t3Waker(local);
+  const d = await env.daemon();
+  await d.tick();
+  env.server.add(2, mail({ subject: "Nowy" }));
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1, "wybudzenie czeka w kolejce");
+  assert(
+    env.logs.some((l) => l.includes("brak CZUJKA_T3_SRODOWISKA")),
+    env.logs.join("\n"),
+  );
+  assertEquals(
+    await Deno.readTextFile(calls).catch(() => ""),
+    "",
+    "lokalny wątek o tym samym identyfikatorze nie dostał nic",
+  );
+  // Z osobnym poleceniem: odmowa środowiska to zwykły błąd do ponowienia.
+  env.wake = t3Waker(local, remote);
+  later(env, 10 * 60_000);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  assert(
+    env.logs.some((l) =>
+      l.includes("Linked environment srodowisko-1: thread not found")
+    ),
+    env.logs.join("\n"),
+  );
+  // Środowisko przyjmuje: doręczone osobnym poleceniem z --environment.
+  await script(
+    env.dir,
+    "t3-srodowiska",
+    `echo "t3-srodowiska $*" >> "${calls}"; cat >/dev/null; echo '{"ok":true}'`,
+  );
+  later(env, 60 * 60_000);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 0);
+  const lines = (await Deno.readTextFile(calls)).trim().split("\n");
+  assert(lines.every((l) => l.startsWith("t3-srodowiska ")), lines.join("\n"));
+  assertEquals(
+    lines.at(-1),
+    "t3-srodowiska thread send --environment srodowisko-1 bot-alfa - --json",
+  );
 });

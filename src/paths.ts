@@ -33,6 +33,16 @@ export function t3Path(): string {
   return env("CZUJKA_T3") ?? `${home()}/.local/bin/t3`;
 }
 
+/**
+ * Osobne, opcjonalne polecenie T3 do wątków w połączonych środowiskach
+ * (`t3 thread send --environment`). Bez domyślnej wartości: gdy nie ustawiono,
+ * czujki ze `srodowisko` nie budzą nikogo (zwykłe `CZUJKA_T3` nie dostaje
+ * `--environment`).
+ */
+export function t3EnvironmentsPath(): string | undefined {
+  return env("CZUJKA_T3_SRODOWISKA");
+}
+
 /** Zainstalowana jednostka systemd (do sprawdzania uprawnień sieciowych). */
 export function unitPath(): string {
   return env("CZUJKA_JEDNOSTKA") ??
