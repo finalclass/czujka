@@ -72,7 +72,8 @@ export function validZone(zone: unknown): zone is string {
 
 export function dayName(raw: string, where: string): number {
   const key = raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
-  const day = DAY_NAMES[key];
+  // Tylko własne klucze: `constructor` czy `toString` to nie dni tygodnia.
+  const day = Object.hasOwn(DAY_NAMES, key) ? DAY_NAMES[key] : undefined;
   if (day === undefined) {
     throw new ConfigError(
       `${where}: nieznany dzień „${raw}” (pn wt sr cz pt sb nd)`,
@@ -530,6 +531,33 @@ function zonedTimes(
   minuteOfDay: number,
   zone: string,
 ): number[] {
+  const { exact, candidates } = zonedSearch(date, minuteOfDay, zone);
+  return exact.length ? exact : [Math.max(...candidates)];
+}
+
+/**
+ * Pierwsze i ostatnie wystąpienie lokalnej daty i minuty doby. Przy godzinie
+ * powtórzonej (cofnięcie zegara) to dwie różne chwile, zwykle ta sama. Przy
+ * godzinie nieistniejącej (luka przy przestawieniu naprzód) obie to chwila
+ * przestawienia: lokalny termin z luki „mija” właśnie wtedy.
+ */
+export function zonedRange(
+  date: LocalDate,
+  minuteOfDay: number,
+  zone: string,
+): { first: number; last: number } {
+  const { exact, candidates } = zonedSearch(date, minuteOfDay, zone);
+  if (exact.length) return { first: exact[0], last: exact.at(-1)! };
+  const change = nextOffsetChange(Math.min(...candidates), zone) ??
+    Math.max(...candidates);
+  return { first: change, last: change };
+}
+
+function zonedSearch(
+  date: LocalDate,
+  minuteOfDay: number,
+  zone: string,
+): { exact: number[]; candidates: number[] } {
   const guess = Date.UTC(date.year, date.month - 1, date.day, 0, minuteOfDay);
   // Szukana chwila leży w [guess − 14 h, guess + 12 h] (skrajne przesunięcia
   // stref). Przesunięcia sprawdzane co 3 h w szerszym przedziale ±18 h, więc
@@ -540,7 +568,7 @@ function zonedTimes(
     candidates.add(guess - offsetMs(guess + h * 3_600_000, zone));
   }
   const exact = [...candidates].filter((t) => t + offsetMs(t, zone) === guess);
-  return exact.length ? exact.sort((a, b) => a - b) : [Math.max(...candidates)];
+  return { exact: exact.sort((a, b) => a - b), candidates: [...candidates] };
 }
 
 /**

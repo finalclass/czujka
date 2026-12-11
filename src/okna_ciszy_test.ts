@@ -16,8 +16,8 @@ const at = (iso: string) => Date.parse(iso);
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 
-/** Neutralny punkt odniesienia: obserwatorium w Greenwich. */
-const GREENWICH = { latitude: 51.4769, longitude: 0 };
+/** Fikcyjny punkt na południku zerowym (strefa Europe/London). */
+const MERIDIAN = { latitude: 51.5, longitude: 0 };
 /** Fikcyjne miejsce do testów stref ze zmianą czasu. */
 const PLACE = { latitude: 50, longitude: 10 };
 
@@ -34,26 +34,29 @@ function fixed(
   };
 }
 
-Deno.test("okna ciszy: zachód w Greenwich zgodny z almanachem (±3 min)", () => {
-  // Wartości referencyjne (UTC) z tablic astronomicznych dla Greenwich.
+Deno.test("okna ciszy: zachód zgodny z niezależnym obliczeniem (±1 min)", () => {
+  // Wartości referencyjne (UTC) policzone osobno, inną metodą niż kod:
+  // pozycja Słońca według Meeusa („Astronomical Algorithms”, rozdz. 25, niska
+  // precyzja) i szukanie bisekcją chwili, gdy wysokość Słońca spada poniżej
+  // −0,833°. To nie są dane z tablic astronomicznych.
   const cases: [number, number, number, string][] = [
-    [2026, 3, 20, "2026-03-20T18:13:00Z"],
-    [2026, 6, 21, "2026-06-21T20:21:00Z"],
-    [2026, 9, 23, "2026-09-23T17:56:00Z"],
-    [2026, 12, 21, "2026-12-21T15:53:00Z"],
+    [2026, 3, 20, "2026-03-20T18:13:02Z"],
+    [2026, 6, 21, "2026-06-21T20:21:02Z"],
+    [2026, 9, 23, "2026-09-23T17:56:11Z"],
+    [2026, 12, 21, "2026-12-21T15:52:56Z"],
   ];
   for (const [year, month, day, expected] of cases) {
     const t = localSunset(
       { year, month, day, weekday: 0 },
-      GREENWICH,
+      MERIDIAN,
       "Europe/London",
     );
     const diff = Math.abs(t - at(expected)) / MIN;
-    assert(diff <= 3, `${expected}: różnica ${diff.toFixed(1)} min`);
+    assert(diff <= 1, `${expected}: różnica ${diff.toFixed(1)} min`);
   }
 });
 
-Deno.test("okna ciszy: zachód dla daty lokalnej daleko od Greenwich", () => {
+Deno.test("okna ciszy: zachód dla daty lokalnej daleko od południka zerowego", () => {
   // Strefa UTC+12 i długość 175°E: zachód lokalnie ok. 21:00, czyli rano
   // UTC tej samej daty; ma wyjść data lokalna, nie data UTC.
   const t = localSunset(
@@ -89,18 +92,18 @@ Deno.test("okna ciszy: granice okna o stałych godzinach – minuta przed i po",
 Deno.test("okna ciszy: zachód z przesunięciem – minuta przed i po", () => {
   const w: PauseWindow[] = [{
     zone: "Europe/London",
-    place: GREENWICH,
+    place: MERIDIAN,
     from: { day: 5, sunset: -20 },
     to: { day: 6, sunset: 60 },
   }];
   const fri = localSunset(
     { year: 2026, month: 12, day: 11, weekday: 5 },
-    GREENWICH,
+    MERIDIAN,
     "Europe/London",
   );
   const sat = localSunset(
     { year: 2026, month: 12, day: 12, weekday: 6 },
-    GREENWICH,
+    MERIDIAN,
     "Europe/London",
   );
   const start = fri - 20 * MIN;
@@ -152,6 +155,73 @@ Deno.test("okna ciszy: zmiana czasu – godzina lokalna zachowana po obu stronac
   });
   assertEquals(pausedAt(w, at("2026-10-25T08:59:00Z"))?.end, autumn.end);
   assertEquals(pausedAt(w, at("2026-10-25T09:00:00Z")), null);
+});
+
+Deno.test("okna ciszy (C1-7): godzina powtórzona jesienią – koniec przy drugim wystąpieniu", () => {
+  // Europe/Berlin, 2026-10-25: 03:00 CEST → 02:00 CET, 02:30 jest dwa razy
+  // (00:30Z i 01:30Z). Okno sb 22:00 → nd 02:30 kończy się przy drugim.
+  const w = [fixed("Europe/Berlin", [6, "22:00"], [0, "02:30"])];
+  const autumn = {
+    start: at("2026-10-24T20:00:00Z"),
+    end: at("2026-10-25T01:30:00Z"),
+  };
+  assertEquals(pausedAt(w, at("2026-10-25T00:45:00Z")), autumn);
+  assertEquals(pausedAt(w, at("2026-10-25T01:29:00Z")), autumn);
+  assertEquals(pausedAt(w, at("2026-10-25T01:30:00Z")), null);
+  // Godzina powtórzona na początku okna: pierwsze wystąpienie.
+  const early = [fixed("Europe/Berlin", [0, "02:30"], [0, "05:00"])];
+  assertEquals(pausedAt(early, at("2026-10-25T00:30:00Z")), {
+    start: at("2026-10-25T00:30:00Z"),
+    end: at("2026-10-25T04:00:00Z"),
+  });
+  assertEquals(pausedAt(early, at("2026-10-25T00:29:00Z")), null);
+  assertEquals(pauseProblem(w, 2026), null);
+  assertEquals(pauseProblem(early, 2026), null);
+});
+
+Deno.test("okna ciszy (C1-7): luka wiosną – okno z luki znika na tę noc, nie rośnie do tygodnia", () => {
+  // Europe/Berlin, 2026-03-29: 02:00 CET → 03:00 CEST (01:00Z); 02:30 nie ma.
+  const w = [fixed("Europe/Berlin", [0, "02:30"], [0, "03:00"])];
+  assertEquals(pauseProblem(w, 2026), null);
+  parsePauses(
+    [{
+      strefa: "Europe/Berlin",
+      od: { dzien: "nd", godzina: "02:30" },
+      do: { dzien: "nd", godzina: "03:00" },
+    }],
+    "okno_ciszy",
+    2026,
+  );
+  for (
+    const iso of [
+      "2026-03-29T00:59:00Z",
+      "2026-03-29T01:00:00Z",
+      "2026-03-30T12:00:00Z",
+    ]
+  ) {
+    assertEquals(pausedAt(w, at(iso)), null, iso);
+  }
+  assertEquals(nextPause(w, at("2026-03-28T12:00:00Z")), {
+    start: at("2026-04-05T00:30:00Z"),
+    end: at("2026-04-05T01:00:00Z"),
+  });
+  assertEquals(
+    activeMs(w, at("2026-03-23T00:00:00Z"), at("2026-03-30T00:00:00Z")),
+    7 * 24 * HOUR,
+  );
+  // Tydzień wcześniej zwykłe pół godziny.
+  assertEquals(pausedAt(w, at("2026-03-22T01:45:00Z")), {
+    start: at("2026-03-22T01:30:00Z"),
+    end: at("2026-03-22T02:00:00Z"),
+  });
+  // Koniec w luce: okno kończy się w chwili przestawienia.
+  const late = [fixed("Europe/Berlin", [6, "23:00"], [0, "02:30"])];
+  assertEquals(pausedAt(late, at("2026-03-29T00:59:00Z")), {
+    start: at("2026-03-28T22:00:00Z"),
+    end: at("2026-03-29T01:00:00Z"),
+  });
+  assertEquals(pausedAt(late, at("2026-03-29T01:00:00Z")), null);
+  assertEquals(pauseProblem(late, 2026), null);
 });
 
 Deno.test("okna ciszy: zachód przy zmianie czasu w strefie z DST", () => {
@@ -214,6 +284,10 @@ Deno.test("okna ciszy: konfiguracja – składnia i walidacja", () => {
     [{ ...base, strefa: undefined }],
     [{ ...base, strefa: "Mars/Olympus" }],
     [{ ...base, od: { dzien: "piątek", godzina: "18:00" } }],
+    // Klucze odziedziczone po Object to nie dni (wcześniej RangeError).
+    [{ ...base, od: { dzien: "constructor", godzina: "18:00" } }],
+    [{ ...base, do: { dzien: "toString", godzina: "20:00" } }],
+    [{ ...base, od: { dzien: "__proto__", godzina: "18:00" } }],
     [{ ...base, od: { dzien: "pt", godzina: "25:00" } }],
     [{ ...base, od: { dzien: "pt", godzina: "18:60" } }],
     [{ ...base, od: { dzien: "pt" } }],
@@ -253,8 +327,8 @@ Deno.test("okna ciszy: konfiguracja – składnia i walidacja", () => {
 Deno.test("okna ciszy: brak zachodu – czytelny błąd konfiguracji, a obliczenia dają ciszę", () => {
   const polar = {
     strefa: "UTC",
-    szerokosc: 78,
-    dlugosc: 15,
+    szerokosc: 80,
+    dlugosc: 20,
     od: { dzien: "pt", zachod: 0 },
     do: { dzien: "sb", zachod: 0 },
   };
@@ -265,7 +339,7 @@ Deno.test("okna ciszy: brak zachodu – czytelny błąd konfiguracji, a obliczen
   assert(err.message.includes("nie zawsze zachodzi"), err.message);
   const w: PauseWindow[] = [{
     zone: "UTC",
-    place: { latitude: 78, longitude: 15 },
+    place: { latitude: 80, longitude: 20 },
     from: { day: 5, sunset: 0 },
     to: { day: 6, sunset: 0 },
   }];
@@ -275,4 +349,24 @@ Deno.test("okna ciszy: brak zachodu – czytelny błąd konfiguracji, a obliczen
     end: at("2026-06-21T00:00:00Z"),
   });
   assert(pauseProblem(w, 2026));
+});
+
+Deno.test("okna ciszy (C1-8): brak zachodu – przesunięcia liczone od skrajnych chwil doby", () => {
+  // pt zachód−12 h → sb zachód+12 h w dniu polarnym: zachód „gdzieś” w
+  // piątek, więc najwcześniejszy początek to czwartek 12:00, a najpóźniejszy
+  // koniec – niedziela 12:00.
+  const w: PauseWindow[] = [{
+    zone: "UTC",
+    place: { latitude: 80, longitude: 20 },
+    from: { day: 5, sunset: -720 },
+    to: { day: 6, sunset: 720 },
+  }];
+  const expected = {
+    start: at("2026-06-18T12:00:00Z"),
+    end: at("2026-06-21T12:00:00Z"),
+  };
+  assertEquals(pausedAt(w, at("2026-06-18T18:00:00Z")), expected);
+  assertEquals(pausedAt(w, at("2026-06-21T06:00:00Z")), expected);
+  assertEquals(pausedAt(w, at("2026-06-18T11:59:00Z")), null);
+  assertEquals(pausedAt(w, at("2026-06-21T12:00:00Z")), null);
 });

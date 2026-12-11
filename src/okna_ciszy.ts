@@ -15,7 +15,7 @@ import {
   shiftDate,
   sunsetUtc,
   validZone,
-  zonedTime,
+  zonedRange,
 } from "./czas.ts";
 import { ConfigError } from "./types.ts";
 import { onlyKeys } from "./validate.ts";
@@ -244,9 +244,14 @@ export function localSunset(
 }
 
 /**
- * Chwila granicy okna w lokalnej dacie. Gdy zachodu nie ma (konfiguracja tego
- * nie przepuszcza, ale demon nie może stanąć), okno się wydłuża: początek to
- * północ tej daty, koniec – północ następnej. Lepiej cisza niż wybudzenie.
+ * Chwila granicy okna w lokalnej dacie. Godzina powtórzona przy cofnięciu
+ * zegara: początek to jej pierwsze wystąpienie, koniec – ostatnie (cisza
+ * raczej dłuższa niż krótsza). Godzina z luki przy przestawieniu naprzód to
+ * chwila przestawienia. Gdy zachodu nie ma (konfiguracja tego nie przepuszcza,
+ * ale demon nie może stanąć), okno się wydłuża: zachód leży gdzieś w tej
+ * dobie, więc początek to najwcześniejsza możliwa chwila (północ tej daty plus
+ * przesunięcie), a koniec – najpóźniejsza (północ następnej daty plus
+ * przesunięcie). Lepiej cisza niż wybudzenie.
  */
 function edgeAt(
   w: PauseWindow,
@@ -254,32 +259,44 @@ function edgeAt(
   date: LocalDate,
   kind: "start" | "end",
 ): number {
-  if (edge.minute !== undefined) return zonedTime(date, edge.minute, w.zone);
+  if (edge.minute !== undefined) {
+    const range = zonedRange(date, edge.minute, w.zone);
+    return kind === "start" ? range.first : range.last;
+  }
+  const shift = edge.sunset! * 60_000;
   try {
-    return localSunset(date, w.place!, w.zone) + edge.sunset! * 60_000;
+    return localSunset(date, w.place!, w.zone) + shift;
   } catch {
     return kind === "start"
-      ? zonedTime(date, 0, w.zone)
-      : zonedTime(shiftDate(date, 1), 0, w.zone);
+      ? zonedRange(date, 0, w.zone).first + shift
+      : zonedRange(shiftDate(date, 1), 0, w.zone).last + shift;
   }
 }
 
 /**
  * Wystąpienia jednego okna, których początek wypada w lokalnych datach
  * od 8 dni przed `from` do `to`: każdy dzień `od` daje początek, a koniec to
- * pierwszy dzień `do` (w ciągu tygodnia) z chwilą po początku.
+ * pierwszy dzień `do` (w ciągu tygodnia) po początku. Przy dwóch stałych
+ * godzinach „po” rozstrzyga lokalny zapis (dzień i godzina), nie wyliczone
+ * chwile, więc zmiana czasu nie przenosi końca o tydzień; wystąpienie, które
+ * przez lukę przy zmianie czasu skurczyło się do zera, odpada.
  */
 function instances(w: PauseWindow, from: number, to: number): Interval[] {
   const out: Interval[] = [];
   const first = localParts(from - 8 * DAY_MS, w.zone);
   let date = shiftDate(first, (w.from.day - first.weekday + 7) % 7);
   const gap = (w.to.day - w.from.day + 7) % 7;
+  const nominal = w.from.minute !== undefined && w.to.minute !== undefined
+    ? gap * 1440 + w.to.minute - w.from.minute
+    : null;
   for (;;) {
     const start = edgeAt(w, w.from, date, "start");
     if (start >= to) break;
     let end = edgeAt(w, w.to, shiftDate(date, gap), "end");
-    if (end <= start) end = edgeAt(w, w.to, shiftDate(date, gap + 7), "end");
-    out.push({ start, end });
+    if (nominal === null ? end <= start : nominal <= 0) {
+      end = edgeAt(w, w.to, shiftDate(date, gap + 7), "end");
+    }
+    if (end > start) out.push({ start, end });
     date = shiftDate(date, 7);
   }
   return out;
