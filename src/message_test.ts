@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { clean, formatMessage } from "./message.ts";
+import { rememberSecret } from "./secrets.ts";
 
 Deno.test("wiadomość: pola oczyszczone, oznaczone jako dane, bez treści", () => {
   const text = formatMessage({
@@ -40,4 +41,22 @@ Deno.test("wiadomość: pola oczyszczone, oznaczone jako dane, bez treści", () 
 Deno.test("clean: skraca i usuwa znaki sterujące", () => {
   assertEquals(clean("a\u0000b\tc", 10), "a b c");
   assertEquals(clean("x".repeat(300)).length, 200);
+});
+
+Deno.test("wiadomość: sekret na granicy skrócenia pola zamaskowany w całości", () => {
+  const secret = "Tajne-Haslo-Pola-1234";
+  rememberSecret(secret);
+  const value = "x".repeat(190) + secret;
+  const text = formatMessage({
+    watchId: "a/b",
+    deliveryId: "x",
+    instruction: "",
+    matches: [{
+      item: { ref: "UID 1", fields: { temat: value }, text: "" },
+      verdicts: [],
+    }],
+    notes: [],
+  });
+  assertStringIncludes(text, "***");
+  assert(!text.includes("Tajne"), text);
 });

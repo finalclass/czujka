@@ -57,30 +57,37 @@ export async function runChain(
     };
   }
   const verdicts: Verdict[] = [];
+  const incomplete = "treść niepełna, filtr mógł się pomylić; sprawdź sam";
   for (const filter of [...filters].sort((a, b) => a.cost - b.cost)) {
     let verdict: Verdict;
     try {
       verdict = await filter.check(item);
     } catch {
-      verdict = {
+      // Wyjątek kończy łańcuch: kolejny filtr nie może po cichu odrzucić maila.
+      verdicts.push({
         pass: true,
         label: "błąd filtra",
         note: "nie udało się ocenić (błąd filtra); sprawdź sam",
-      };
+      });
+      return { pass: true, verdicts };
     }
-    if (
-      !verdict.pass && verdict.usedText &&
-      (item.incomplete || verdict.truncated)
-    ) {
-      verdict = {
+    if (verdict.usedText && (item.incomplete || verdict.truncated)) {
+      verdict = verdict.pass ? { ...verdict, note: incomplete } : {
         ...verdict,
         pass: true,
         label: `${verdict.label} → przepuszczony`,
-        note: "treść niepełna, filtr mógł się pomylić; sprawdź sam",
+        note: incomplete,
       };
     }
     verdicts.push(verdict);
     if (!verdict.pass) return { pass: false, verdicts };
+  }
+  if (item.incomplete && !verdicts.some((v) => v.note === incomplete)) {
+    verdicts.push({
+      pass: true,
+      label: "treść niepełna",
+      note: "treść niepełna (duży mail); sprawdź sam",
+    });
   }
   return { pass: true, verdicts };
 }

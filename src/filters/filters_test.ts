@@ -206,3 +206,34 @@ Deno.test("łańcuch: treść niepełna – odrzucenie po treści zamienione na 
   assert((await runChain([jev], item(2, "x", "y".repeat(20_000)))).pass);
   assert(!(await runChain([jev], item(3, "x", "krótki"))).pass);
 });
+
+Deno.test("łańcuch: wyjątek filtra kończy łańcuch – następny filtr nie odrzuca po cichu", async () => {
+  const throwing = {
+    cost: 1,
+    check: () => Promise.reject(new Error("zepsuty")),
+  };
+  const rejecting = {
+    cost: 2,
+    check: () => Promise.resolve({ pass: false, label: "nie" }),
+  };
+  const r = await runChain([throwing, rejecting], item(1, "x"));
+  assert(r.pass);
+  assertEquals(r.verdicts.map((v) => v.label), ["błąd filtra"]);
+});
+
+Deno.test("łańcuch: uwaga o niepełnej treści także przy pozytywnej ocenie i bez filtrów treści", async () => {
+  const f = buildFilter({ typ: "slowa", slowa: ["zbiórka"] }, { secret });
+  const incomplete = { ...item(1, "x", "zbiórka"), incomplete: true };
+  const hit = await runChain([f], incomplete);
+  assert(hit.pass);
+  assert(hit.verdicts.some((v) => v.note?.includes("treść niepełna")));
+  const bySender = buildFilter({ typ: "slowa", od: ["parafia"] }, { secret });
+  const sender = await runChain([bySender], {
+    ...incomplete,
+    fields: { od: "parafia" },
+  });
+  assert(sender.pass);
+  assert(sender.verdicts.some((v) => v.note?.includes("treść niepełna")));
+  const none = await runChain([], incomplete);
+  assert(none.verdicts.some((v) => v.note?.includes("treść niepełna")));
+});

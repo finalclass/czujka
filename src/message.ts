@@ -1,4 +1,5 @@
 /** Treść jednego wybudzenia bota: lista elementów, bez treści maili. */
+import { redact } from "./secrets.ts";
 import type { Item, Verdict } from "./types.ts";
 
 export interface Match {
@@ -18,9 +19,13 @@ export interface MessageInput {
 
 const FIELD_LIMIT = 200;
 
-/** Usuwa znaki sterujące i formatujące oraz cudzysłowy «», skraca. */
+/** Maskuje sekrety, usuwa znaki sterujące i formatujące oraz cudzysłowy «», skraca. */
 export function clean(value: string, limit = FIELD_LIMIT): string {
-  const flat = value.replace(/[\p{Cc}\p{Cf}«»]+/gu, " ").replace(/\s+/g, " ")
+  // Najpierw maskowanie: skrócenie w środku sekretu nie może zostawić jego fragmentu.
+  const flat = redact(value).replace(/[\p{Cc}\p{Cf}«»]+/gu, " ").replace(
+    /\s+/g,
+    " ",
+  )
     .trim();
   return flat.length > limit ? flat.slice(0, limit - 1) + "…" : flat;
 }
