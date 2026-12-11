@@ -60,3 +60,25 @@ Deno.test("wiadomość: sekret na granicy skrócenia pola zamaskowany w całośc
   assertStringIncludes(text, "***");
   assert(!text.includes("Tajne"), text);
 });
+
+Deno.test("wiadomość: sekret z odstępem zapisany z tabulatorem, na granicy skrócenia", () => {
+  const secret = "Tajne Zdanie Klucz 5678";
+  rememberSecret(secret);
+  const value = "y".repeat(185) + "Tajne\tZdanie  Klucz\n5678";
+  const text = formatMessage({
+    watchId: "a/b",
+    deliveryId: "x",
+    instruction: "",
+    matches: [{
+      item: {
+        ref: "UID 1",
+        fields: { temat: value, od: value.slice(185) },
+        text: "",
+      },
+      verdicts: [],
+    }],
+    notes: [],
+  });
+  assert(!/Tajne|Zdanie|Klucz|5678/.test(text), text);
+  assertStringIncludes(text, "od: «***»");
+});

@@ -7,11 +7,25 @@ import type { SecretReader } from "./types.ts";
 const KEY = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/;
 const known = new Set<string>();
 
-/** Zastępuje znane wartości sekretów gwiazdkami. Używać przed każdym logiem i zapisem błędu. */
+/**
+ * Spłaszczenie tekstu do wiadomości: znaki sterujące, formatujące i «» → odstęp,
+ * ciągi odstępów → jeden. Sekrety maskuje się także w tej postaci.
+ */
+export function flatten(text: string): string {
+  return text.replace(/[\p{Cc}\p{Cf}«»]+/gu, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Zastępuje znane wartości sekretów gwiazdkami, także ich spłaszczone warianty
+ * (np. sekret z odstępem zapisany w polu z tabulatorem). Używać przed każdym
+ * logiem i zapisem błędu.
+ */
 export function redact(text: string): string {
   let out = text;
   for (const value of known) {
-    if (value.length >= 4) out = out.replaceAll(value, "***");
+    for (const variant of new Set([value, flatten(value)])) {
+      if (variant.length >= 4) out = out.replaceAll(variant, "***");
+    }
   }
   return out;
 }
