@@ -35,6 +35,7 @@ import {
 import { combine, forecast, limit } from "../limity/prognoza.ts";
 import { LimitsSource, opportunities } from "./limity.ts";
 import { buildSource } from "./source.ts";
+import type { PauseWindow } from "../okna_ciszy.ts";
 
 const HOUR = 3_600_000;
 const MIN = 60_000;
@@ -168,12 +169,15 @@ const windowsOf = (
 interface SourceOptions {
   dataDir?: string;
   config?: string;
+  pauses?: PauseWindow[];
   realPath?: (path: string) => Promise<string>;
   readLoginFile?: (path: string) => Promise<string>;
 }
 
 function source(w: World, o: SourceOptions = {}) {
-  return new LimitsSource(config(o.config), {
+  const c = config(o.config);
+  if (o.pauses) c.params.pauses = o.pauses;
+  return new LimitsSource(c, {
     secret: (key) => Promise.resolve(`wartosc-${key}`),
     now: () => w.now,
     dataDir: o.dataDir,
@@ -2222,4 +2226,171 @@ Deno.test("limity: dane logowania z pliku, który już leży na maszynie", async
   const text = await report(src);
   assertStringIncludes(text, "błąd: plik logowania nieczytelny");
   assert(!text.includes("haslo-z-pliku"));
+});
+
+// ---------------------------------------------------------------- okna ciszy
+
+/** Cotygodniowe okno w UTC: dzień (0 = niedziela) i godzina początku i końca. */
+const pause = (
+  fromDay: number,
+  fromH: number,
+  toDay: number,
+  toH: number,
+): PauseWindow => ({
+  zone: "UTC",
+  from: { day: fromDay, minute: fromH * 60 },
+  to: { day: toDay, minute: toH * 60 },
+});
+
+/** T0 to poniedziałek (1); RESET to środa (3) 12:00 UTC. */
+const MON = 1, TUE = 2, WED = 3;
+
+/**
+ * Odcinek co pół godziny do `toH`: zużycie rośnie 0,5 pp/h tylko poza
+ * ciszą w poniedziałek 06:00–12:00 (w ciszy nikt nie pracuje).
+ */
+const pausedHistory = (toH: number) => ({
+  reset: RESET,
+  samples: Array.from({ length: toH * 2 + 1 }, (_, i): Sample => {
+    const h = i / 2;
+    const active = h - Math.min(Math.max(h - 6, 0), 6);
+    return [T0 + i * HOUR / 2, 20 + 0.5 * active];
+  }),
+});
+
+const withPauses = (pauses: PauseWindow[], extra = "") => {
+  const c = config(CONFIG.replace(PARAMS, PARAMS + extra));
+  c.params.pauses = pauses;
+  return c.params;
+};
+
+Deno.test("limity konfig: min_czas_uzyteczny – domyślnie 2 h, ustawialny", () => {
+  assertEquals(config().params.minUsefulMs, 2 * HOUR);
+  assertEquals(
+    config(CONFIG.replace(PARAMS, PARAMS + 'min_czas_uzyteczny = "3h"\n'))
+      .params.minUsefulMs,
+    3 * HOUR,
+  );
+  rejects(
+    CONFIG.replace(PARAMS, PARAMS + "min_czas_uzyteczny = 3\n"),
+    "min_czas_uzyteczny",
+  );
+});
+
+Deno.test("limity prognoza (cisza): tempo z historii obejmującej ciszę liczone za czas poza nią", () => {
+  const at = T0 + 24 * HOUR;
+  const hist = pausedHistory(24);
+  const used = hist.samples.at(-1)![1]; // 18 h pracy × 0,5 = 29%
+  assertEquals(used, 29);
+  const m = (p: ReturnType<typeof withPauses>) =>
+    combine([reading(used, RESET, at)], at, p);
+  const plain = config().params;
+  const before = forecast(hist, [], m(plain), at, plain);
+  const quiet = withPauses([pause(MON, 6, MON, 12)]);
+  const after = forecast(hist, [], m(quiet), at, quiet);
+  // Bez okien: 9 pp na 24 h; z oknem: 9 pp na 18 h czasu poza ciszą.
+  assertEquals(before.ratePerDay, Math.round(90 * plain.margin) / 10);
+  assertEquals(after.ratePerDay, Math.round(120 * quiet.margin) / 10);
+  // Bez okien prognoza nie zna czasu użytecznego ani ciszy.
+  assertEquals(before.usefulMs, undefined);
+  assertEquals(before.pauseStart, undefined);
+  // Do resetu nie ma już ciszy: czas użyteczny = cały czas do resetu.
+  assertEquals(after.usefulMs, 36 * HOUR);
+  assertEquals(after.pauseStart, undefined);
+});
+
+Deno.test("limity prognoza (cisza): projekcja tylko za czas poza ciszą; twardy stop", () => {
+  const at = T0 + 24 * HOUR;
+  const hist = history(24);
+  const m = combine([reading(32, RESET, at)], at, config().params);
+  const plain = config().params;
+  const before = forecast(hist, [], m, at, plain);
+  // Wtorek 06:00–18:00: 12 h ciszy przed resetem w środę 12:00.
+  const quiet = withPauses([pause(TUE, 6, TUE, 18)]);
+  const after = forecast(hist, [], m, at, quiet);
+  assertEquals(after.ratePerDay, before.ratePerDay);
+  const perDay = 12 * plain.margin;
+  assert(Math.abs(before.projected! - (32 + perDay * 36 / 24)) < 0.11);
+  assert(Math.abs(after.projected! - (32 + perDay * 24 / 24)) < 0.11);
+  assertEquals(after.usefulMs, 24 * HOUR);
+  assertEquals(after.pauseStart, T0 + 30 * HOUR);
+});
+
+Deno.test("limity prognoza (cisza): reset w trakcie ciszy i tuż po niej, minimum czasu użytecznego", () => {
+  const hist = history(30);
+  const f = (now: number, pauses: PauseWindow[], extra = "") => {
+    const p = withPauses(pauses, extra);
+    const used = hist.samples.at(-1)![1];
+    return forecast(
+      hist,
+      [],
+      combine([reading(used, RESET, now)], now, p),
+      now,
+      p,
+    );
+  };
+  // Reset (środa 12:00) w trakcie ciszy wtorek 06:00 → środa 18:00:
+  // o 05:00 we wtorek zostaje 1 h pracy.
+  const during = f(T0 + 29 * HOUR, [pause(TUE, 6, WED, 18)]);
+  assertEquals(during.ok, false);
+  assertEquals(during.usefulMs, HOUR);
+  assertEquals(during.pauseStart, T0 + 30 * HOUR);
+  assertStringIncludes(
+    during.reason ?? "",
+    "za mało czasu poza ciszą do resetu (1 h; potrzeba 2 h)",
+  );
+  // Reset tuż po ciszy (koniec środa 11:00): 1 h przed ciszą + 1 h po niej.
+  const justAfter = f(T0 + 29 * HOUR, [pause(TUE, 6, WED, 11)]);
+  assertEquals(justAfter.usefulMs, 2 * HOUR);
+  assertEquals(justAfter.pauseStart, T0 + 30 * HOUR);
+  assertEquals(justAfter.ok, true, "2 h to dokładnie minimum");
+  const short = f(T0 + 29.5 * HOUR, [pause(TUE, 6, WED, 11)]);
+  assertEquals(short.ok, false);
+  // Niższe minimum z konfiguracji dopuszcza krótszy czas.
+  const lower = f(
+    T0 + 29.5 * HOUR,
+    [pause(TUE, 6, WED, 11)],
+    'min_czas_uzyteczny = "1h"\n',
+  );
+  assertEquals(lower.usefulMs, 1.5 * HOUR);
+  assertEquals(lower.ok, true);
+});
+
+Deno.test("limity (cisza): w oknie żadnych sygnałów, po oknie sygnał z czasem użytecznym i twardym stopem", async () => {
+  const w = world();
+  // Poniedziałek 23:00 → wtorek 02:00 oraz wtorek 20:00 → środa 02:00.
+  const src = source(w, {
+    pauses: [pause(MON, 23, TUE, 2), pause(TUE, 20, WED, 2)],
+  });
+  const { items } = await run(w, src, 0, 34, (h) => linear(w, h));
+  const first = items.findIndex((list) => list.length > 0);
+  // Bez okien sygnał przyszedłby po dobie (24:00); cisza trwa do 02:00.
+  assertEquals(first, 52, "pierwszy sygnał dopiero po oknie ciszy");
+  const alfa = items[first][0];
+  assertEquals(win(alfa), "alfa-tydzien");
+  assertStringIncludes(
+    alfa.fields.okno,
+    "; czas użyteczny do resetu 28 h (bez okien ciszy); cisza od ",
+  );
+  assertStringIncludes(
+    alfa.fields.okno,
+    "– twardy stop: nie zaczynaj pracy, która nie skończy się przed nią",
+  );
+  assertStringIncludes(
+    await report(src),
+    // Raport z 34 h: 26 h do resetu minus 6 h ciszy przed nim.
+    `poza ciszą do resetu 20 h (cisza od ${iso(T0 + 44 * HOUR)})`,
+  );
+});
+
+Deno.test("limity (cisza): bez okien i z pustą listą treść sygnału jak dawniej", async () => {
+  for (const pauses of [undefined, []]) {
+    const w = world();
+    const src = source(w, { pauses });
+    const { items } = await run(w, src, 0, 24, (h) => linear(w, h));
+    const alfa = items[48][0];
+    assert(!alfa.fields.okno.includes("cisz"));
+    assert(alfa.fields.okno.endsWith("ponad bufor 10 pp"));
+    assert(!(await report(src)).includes("cisz"));
+  }
 });

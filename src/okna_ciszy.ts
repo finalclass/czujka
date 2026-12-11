@@ -332,9 +332,23 @@ export function activeMs(
   from: number,
   to: number,
 ): number {
+  return activeWithin(pauseIntervals(windows, from, to), from, to);
+}
+
+/**
+ * Jak {@link activeMs}, ale z gotowych przedziałów ciszy (z
+ * {@link pauseIntervals} dla zakresu obejmującego [`from`, `to`)) – do wielu
+ * zapytań bez ponownego liczenia granic.
+ */
+export function activeWithin(
+  intervals: Interval[],
+  from: number,
+  to: number,
+): number {
   if (to <= from) return 0;
   let paused = 0;
-  for (const x of pauseIntervals(windows, from, to)) {
+  for (const x of intervals) {
+    if (x.end <= from || x.start >= to) continue;
     paused += Math.min(x.end, to) - Math.max(x.start, from);
   }
   return to - from - paused;

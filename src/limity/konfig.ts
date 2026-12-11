@@ -3,6 +3,7 @@
  * konkretnego użytkownika (kolektory, adresy, pule, hosty, dozwolone typy pracy),
  * żyje w prywatnym `czujki.toml`; kod zna tylko mechanizm.
  */
+import type { PauseWindow } from "../okna_ciszy.ts";
 import { createHash } from "node:crypto";
 import { ConfigError } from "../types.ts";
 import { onlyKeys } from "../validate.ts";
@@ -117,6 +118,13 @@ export interface Params {
   limitSamples: number;
   /** Najmniejszy wzrost budżetu (pp), po którym ta sama okazja jest zgłaszana ponownie. */
   change: number;
+  /**
+   * Najkrótszy czas poza ciszą do resetu, przy którym sygnał ma sens
+   * (sprawdzany tylko przy oknach ciszy).
+   */
+  minUsefulMs: number;
+  /** Okna ciszy czujki: tempo i prognoza liczone tylko za czas poza nimi. */
+  pauses?: PauseWindow[];
 }
 
 export interface LimitsConfig {
@@ -142,6 +150,7 @@ export const DEFAULTS: Params = {
   continuityMs: 2 * 3_600_000,
   limitSamples: 3,
   change: 5,
+  minUsefulMs: 2 * 3_600_000,
 };
 
 const NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -500,6 +509,7 @@ const PARAM_KEYS = [
   "ciaglosc",
   "min_probek_ograniczenia",
   "zmiana",
+  "min_czas_uzyteczny",
 ];
 
 function integer(value: unknown, where: string, min: number, max: number) {
@@ -608,6 +618,12 @@ export function parseLimitsConfig(raw: Record<string, unknown>): LimitsConfig {
     );
   }
   if (raw.zmiana !== undefined) p.change = number(raw.zmiana, "zmiana", 1, 100);
+  if (raw.min_czas_uzyteczny !== undefined) {
+    p.minUsefulMs = parseDuration(
+      raw.min_czas_uzyteczny,
+      "min_czas_uzyteczny",
+    );
+  }
   if (p.buffer + p.threshold > 100) {
     throw new ConfigError("bufor + prog: najwyżej 100");
   }

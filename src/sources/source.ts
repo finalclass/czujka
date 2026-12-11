@@ -53,6 +53,7 @@ const SOURCES: Record<
   },
   limity: (raw, deps) => {
     const config = parseLimits(raw);
+    if (deps.pauses?.length) config.params.pauses = deps.pauses;
     return {
       source: new LimitsSource(config, {
         secret: deps.secret,

@@ -44,6 +44,8 @@ import {
   type WindowState,
 } from "../limity/prognoza.ts";
 import type { Params } from "../limity/konfig.ts";
+import { formatLocal } from "../czas.ts";
+import { pausedAt } from "../okna_ciszy.ts";
 import type { Item, PollResult, SecretReader, Source } from "../types.ts";
 
 export interface LimitsDeps {
@@ -169,6 +171,22 @@ function worstState(windows: WindowAssessment[]): WindowState {
   return "nadwyzka";
 }
 
+/**
+ * Dopisek do treści sygnału przy oknach ciszy: czas poza ciszą do resetu i
+ * początek najbliższej ciszy przed nim (twardy stop). Bez okien pusty.
+ */
+function pauseText(r: Forecast, p: Params): string {
+  if (r.usefulMs === undefined) return "";
+  const zone = p.pauses?.[0]?.zone ?? "UTC";
+  return `; czas użyteczny do resetu ${hours(r.usefulMs)} h (bez okien ciszy)${
+    r.pauseStart
+      ? `; cisza od ${
+        formatLocal(r.pauseStart, zone)
+      } – twardy stop: nie zaczynaj pracy, która nie skończy się przed nią`
+      : ""
+  }`;
+}
+
 /** Ocena każdego fizycznego okna (raz, niezależnie od liczby zakresów). */
 export function assessWindows(
   config: LimitsConfig,
@@ -260,6 +278,12 @@ function windowLine(w: WindowAssessment, now: number): string {
   }${r.reserve !== undefined ? `, rezerwa ${r.reserve} pp` : ""}${
     r.historyHours !== undefined
       ? `, historia ${r.historyHours} h (pokrycie ${r.coverage})`
+      : ""
+  }${
+    r.usefulMs !== undefined
+      ? `, poza ciszą do resetu ${hours(r.usefulMs)} h${
+        r.pauseStart ? ` (cisza od ${iso(r.pauseStart)})` : ""
+      }`
       : ""
   }${r.ok ? "" : ` – ${r.reason}`}`;
 }
@@ -572,7 +596,9 @@ export class LimitsSource implements Source {
     const fields: Record<string, string> = {
       okno: `${w.window.name}: zużyte ${r.used}%, reset ${iso(r.reset!)} (za ${
         hours(r.reset! - now)
-      } h), tempo ${r.ratePerDay} pp/dobę (z zapasem ×${p.margin}), prognoza przy resecie ${r.projected}%, rezerwa ${r.reserve} pp ponad bufor ${p.buffer} pp`,
+      } h), tempo ${r.ratePerDay} pp/dobę (z zapasem ×${p.margin}), prognoza przy resecie ${r.projected}%, rezerwa ${r.reserve} pp ponad bufor ${p.buffer} pp${
+        pauseText(r, p)
+      }`,
       budzet:
         `najwyżej ${o.budget} pp okna ${w.window.name} do resetu – łącznie dla wszystkich zakresów poniżej (budżetu nie mnoży się przez liczbę zakresów)`,
     };
@@ -669,7 +695,9 @@ export class LimitsSource implements Source {
       ) next.signals[key] = s;
     }
     const items: Item[] = [];
-    for (const o of found) {
+    // W oknie ciszy sygnały nie powstają (historia i kursor jak zwykle).
+    const silent = pausedAt(this.config.params.pauses, now) !== null;
+    for (const o of silent ? [] : found) {
       const key = o.window.window.name;
       const epoch = this.epoch(history, key);
       if (!this.fresh(o, next.signals[key], now, epoch)) continue;
