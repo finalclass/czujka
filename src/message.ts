@@ -18,13 +18,24 @@ export interface MessageInput {
 }
 
 const FIELD_LIMIT = 200;
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/**
+ * Najwyżej `limit` znaków (klastrów grafemów) z wielokropkiem na końcu, gdy
+ * skrócono; nigdy nie przecina znaku spoza BMP ani klastra.
+ */
+export function truncate(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const parts = Array.from(graphemes.segment(text), (s) => s.segment);
+  return parts.length > limit ? parts.slice(0, limit - 1).join("") + "…" : text;
+}
 
 /** Maskuje sekrety, usuwa znaki sterujące i formatujące oraz cudzysłowy «», skraca. */
 export function clean(value: string, limit = FIELD_LIMIT): string {
   // Maskowanie przed i po spłaszczeniu, zawsze przed skróceniem: skrócenie nie
   // może przeciąć sekretu ani jego spłaszczonego wariantu.
   const flat = redact(flatten(redact(value)));
-  return flat.length > limit ? flat.slice(0, limit - 1) + "…" : flat;
+  return truncate(flat, limit);
 }
 
 /** Każda wartość czyszczona i skracana osobno; bez limitu = w całości. */

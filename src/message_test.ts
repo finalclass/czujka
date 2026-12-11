@@ -82,3 +82,12 @@ Deno.test("wiadomość: sekret z odstępem zapisany z tabulatorem, na granicy sk
   assert(!/Tajne|Zdanie|Klucz|5678/.test(text), text);
   assertStringIncludes(text, "od: «***»");
 });
+
+Deno.test("clean: skraca po całych znakach i klastrach, bez połówek par zastępczych", () => {
+  const emoji = clean("😀".repeat(300), 200);
+  assert(emoji.isWellFormed(), "bez samotnej połówki pary zastępczej");
+  assertEquals(emoji, "😀".repeat(199) + "…");
+  const accent = "e\u0301"; // litera ze znakiem łączącym: jeden klaster
+  assertEquals(clean("a" + accent.repeat(10), 5), "a" + accent.repeat(3) + "…");
+  assertEquals(clean("😀".repeat(5), 5), "😀".repeat(5));
+});
