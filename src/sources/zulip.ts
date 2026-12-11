@@ -320,7 +320,9 @@ export class ZulipSource implements Source {
   private narrow(): { operator: string; operand: string | number }[] {
     if (this.config.kanal !== undefined) {
       const out: { operator: string; operand: string | number }[] = [{
-        operator: "channel",
+        // „stream” i „is:private”: starsze nazwy, które przyjmują wszystkie
+        // wersje Zulipa („channel” i „is:dm” dopiero od 9.0 i 7.0).
+        operator: "stream",
         operand: this.config.kanal,
       }];
       if (this.config.temat) {
@@ -330,7 +332,7 @@ export class ZulipSource implements Source {
     }
     const out: { operator: string; operand: string | number }[] = [{
       operator: "is",
-      operand: "dm",
+      operand: "private",
     }];
     if (this.config.prywatne_od.length === 1) {
       out.push({ operator: "sender", operand: this.config.prywatne_od[0] });

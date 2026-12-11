@@ -98,9 +98,22 @@ function server(messages: Raw[] = []): Server {
         operator: string;
         operand: string | number;
       }[];
+      // Jak starszy serwer (sprzed 7.0): bez „channel” i „is:dm”.
+      if (
+        narrow.some((n) =>
+          n.operator === "channel" ||
+          (n.operator === "is" && n.operand === "dm")
+        )
+      ) {
+        return Promise.resolve(
+          Response.json({ result: "error", code: "BAD_REQUEST" }, {
+            status: 400,
+          }),
+        );
+      }
       const visible = s.messages.filter((m) =>
         narrow.every(({ operator, operand }) =>
-          operator === "channel"
+          operator === "stream"
             ? m.display_recipient === operand
             : operator === "topic"
             ? m.subject === operand
@@ -289,13 +302,16 @@ Deno.test("zulip: wiadomości bezpośrednie tylko od wskazanych", async () => {
   ]);
   assertEquals(result.items[0].fields.rozmowa, "wiadomość bezpośrednia");
   const narrow = srv.requests.at(-1)!.url.searchParams.get("narrow")!;
-  assertEquals(JSON.parse(narrow), [{ operator: "is", operand: "dm" }]);
+  assertEquals(JSON.parse(narrow), [{ operator: "is", operand: "private" }]);
 
   const one = source({ prywatne_od: [20] }, srv);
   await one.poll(null, 50);
   assertEquals(
     JSON.parse(srv.requests.at(-1)!.url.searchParams.get("narrow")!),
-    [{ operator: "is", operand: "dm" }, { operator: "sender", operand: 20 }],
+    [{ operator: "is", operand: "private" }, {
+      operator: "sender",
+      operand: 20,
+    }],
   );
 });
 

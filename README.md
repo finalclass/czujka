@@ -172,11 +172,14 @@ kanal = "wdrozenia"                  # nazwa kanału…
 # start_id = 123456                  # opcjonalnie: zacznij po tej wiadomości
 ```
 
-Tylko odczyt (`GET /api/v1/messages`), tylko `https://`, bez podążania za
-przekierowaniami; klucz idzie wyłącznie w nagłówku. Kursorem jest id ostatniej
-wiadomości; pierwszy przebieg ustawia punkt „od teraz” (albo `start_id`). Własne
-wiadomości konta i wykluczenia nie budzą, ale przesuwają kursor. Zmiana serwera,
-konta, kanału, tematu albo listy nadawców daje nowy punkt startowy z uwagą w
+Wymaga Zulipa 3.0 lub nowszego (kotwica `newest`). Zawężenie używa operatorów
+`stream` i `is:private`, które przyjmują i starsze, i najnowsze wersje (nowsze
+nazwy `channel` i `is:dm` działają dopiero od Zulipa 9.0 i 7.0). Tylko odczyt
+(`GET /api/v1/messages`), tylko `https://`, bez podążania za przekierowaniami;
+klucz idzie wyłącznie w nagłówku. Kursorem jest id ostatniej wiadomości;
+pierwszy przebieg ustawia punkt „od teraz” (albo `start_id`). Własne wiadomości
+konta i wykluczenia nie budzą, ale przesuwają kursor. Zmiana serwera, konta,
+kanału, tematu albo listy nadawców daje nowy punkt startowy z uwagą w
 wybudzeniu. Po utracie stanu czujka nadrabia według znacznika czasu (najwyżej
 2000 wiadomości wstecz). Filtry widzą pola `od`, `od_adres`, `temat` i treść;
 wybudzenie, jak przy poczcie, zawiera tylko nadawcę, kanał, temat, datę i
