@@ -12,7 +12,13 @@ import { type Interval, pausedAt } from "./okna_ciszy.ts";
 import { digest } from "./hash.ts";
 import { formatMessage, type Match, WAKE_CHARS } from "./message.ts";
 import { redact } from "./secrets.ts";
-import type { Delivery, State, StateStore, WatchState } from "./state.ts";
+import type {
+  Delivery,
+  State,
+  StateStore,
+  WatchState,
+  Withdrawal,
+} from "./state.ts";
 import type { PollResult } from "./types.ts";
 import type { Waker } from "./wake.ts";
 
@@ -69,7 +75,7 @@ export function deliveryId(
   result: PollResult,
 ): Promise<string> {
   const checks = result.items.flatMap((i) =>
-    i.check !== undefined ? [i.check] : []
+    i.check !== undefined ? [i.checkId ?? i.check] : []
   );
   return digest(
     JSON.stringify([
@@ -81,6 +87,15 @@ export function deliveryId(
     ]),
   );
 }
+
+/** Najwyżej tyle zaległych wycofań na czujkę (starsze i tak nic już nie znaczą). */
+const MAX_WITHDRAWALS = 100;
+
+/**
+ * Klucz konkretnej wersji wpisu kolejki: gotowość do wysyłki i operacje w
+ * toku dotyczą wersji, nie samego ID.
+ */
+const versionKey = (d: Delivery) => `${d.id}\u0000${d.version ?? ""}`;
 
 /** Kursor nadrabiania po utracie stanu (`{ since }`): czujka jeszcze nie nadrobiła. */
 function isRestore(cursor: unknown): boolean {
@@ -146,11 +161,6 @@ export class Daemon {
   private listed = false;
   private readonly running = new Map<string, Promise<void>>();
   private delivering: Promise<void> | undefined;
-  /**
-   * Dane sygnałów wycofanych w trakcie przebiegu czujki: przebieg zapisuje
-   * kursor wyliczony z wcześniejszego, więc wycofanie nakładane jest i na nowy.
-   */
-  private readonly withdrawals = new Map<string, string[]>();
   /** Czujki z zapisanym w dzienniku kłopotem z ciszą (rodzaj kłopotu). */
   private readonly quietNotes = new Map<string, string>();
   /**
@@ -162,8 +172,13 @@ export class Daemon {
     Watch,
     { from: number; state: QuietState }
   >();
-  /** Wybudzenia już trwale zapisane; tylko te wolno wysyłać. */
+  /**
+   * Wersje wpisów kolejki już trwale zapisane ({@link versionKey}); tylko te
+   * wolno wysyłać.
+   */
   private readonly durable = new Set<string>();
+  /** Ostatnio nadana wersja wpisu kolejki. */
+  private lastVersion = 0;
   private lastBeat = 0;
   /** Trwa odzyskiwanie po utracie stanu: od kiedy czujki nadrabiają (ISO). */
   private recovery: string | undefined;
@@ -181,7 +196,44 @@ export class Daemon {
   async start(): Promise<void> {
     this.state = await this.options.store.load();
     this.recovery = await this.options.store.recovery();
-    for (const d of this.state.deliveries) this.durable.add(d.id);
+    for (const d of this.state.deliveries) {
+      this.durable.add(versionKey(d));
+      this.lastVersion = Math.max(this.lastVersion, d.version ?? 0);
+    }
+  }
+
+  /** Nowa, rosnąca wersja wpisu kolejki (zwykle chwila zgłoszenia). */
+  private nextVersion(): number {
+    this.lastVersion = Math.max(this.now(), this.lastVersion + 1);
+    return this.lastVersion;
+  }
+
+  /** Ta wersja wpisu wciąż jest w kolejce (nie zastąpiona, nie usunięta). */
+  private live(delivery: Delivery): boolean {
+    return this.state.deliveries.includes(delivery);
+  }
+
+  /**
+   * Stan czujki z migawki `ws` z aktualną listą zaległych wycofań (mogły
+   * przybyć w trakcie przebiegu).
+   */
+  private withPending(id: string, ws: WatchState): WatchState {
+    const { withdrawals: _, ...rest } = ws;
+    const list = this.state.watches[id]?.withdrawals;
+    return list?.length ? { ...rest, withdrawals: list } : rest;
+  }
+
+  /** Nakłada zaległe wycofania na kursor (źródło dopasowuje wersję). */
+  private applyWithdrawals(
+    watch: Watch,
+    cursor: unknown,
+    list: Withdrawal[] | undefined,
+  ): unknown {
+    if (!watch.source.withdraw) return cursor;
+    for (const w of list ?? []) {
+      cursor = watch.source.withdraw(cursor, w.check, w.version);
+    }
+    return cursor;
   }
 
   watches(): Watch[] {
@@ -555,7 +607,7 @@ export class Daemon {
       this.log(
         `${d.watch}: czujki już nie ma, usunięto niedoręczone wybudzenie ${d.id}`,
       );
-      this.durable.delete(d.id);
+      this.durable.delete(versionKey(d));
       return false;
     });
     if (kept.length !== this.state.deliveries.length) {
@@ -628,7 +680,9 @@ export class Daemon {
     const now = this.now();
     if (
       !this.delivering &&
-      this.state.deliveries.some((d) => d.next <= now && this.durable.has(d.id))
+      this.state.deliveries.some((d) =>
+        d.next <= now && this.durable.has(versionKey(d))
+      )
     ) {
       this.delivering = this.deliver().finally(
         () => (this.delivering = undefined),
@@ -636,12 +690,15 @@ export class Daemon {
     }
   }
 
-  /** Zapis stanu; wybudzenia z zapisanej wersji stają się gotowe do wysyłki. */
+  /**
+   * Zapis stanu; wersje wpisów kolejki z zapisanej treści stają się gotowe do
+   * wysyłki (wersja zastępująca wpis o tym samym ID – dopiero po jej zapisie).
+   */
   private async persist(): Promise<boolean> {
-    const ids = this.state.deliveries.map((d) => d.id);
+    const keys = this.state.deliveries.map(versionKey);
     try {
       await this.options.store.save(this.state);
-      for (const id of ids) this.durable.add(id);
+      for (const key of keys) this.durable.add(key);
       return true;
     } catch (error) {
       this.log(`czujka: nie zapisano stanu: ${message(error)}`);
@@ -697,12 +754,12 @@ export class Daemon {
       if (await this.stale(watch)) return;
       const failures = ws.failures + 1;
       const text = message(error);
-      this.state.watches[watch.id] = {
+      this.state.watches[watch.id] = this.withPending(watch.id, {
         ...ws,
         failures,
         error: text,
         next: this.now() + backoff(failures),
-      };
+      });
       this.log(
         `${watch.id}: błąd ustalania punktu w ciszy (${failures}. z rzędu): ${text}`,
       );
@@ -711,13 +768,13 @@ export class Daemon {
     }
     if (await this.stale(watch)) return;
     const { error: _, ...rest } = ws;
-    this.state.watches[watch.id] = {
+    this.state.watches[watch.id] = this.withPending(watch.id, {
       ...rest,
       cursor,
       failures: 0,
       next: Math.min(ws.next, this.now()),
       plan: watch.plan,
-    };
+    });
     this.log(
       `${watch.id}: punkt ustalony w ciszy; stan zgłosi przebieg po ciszy`,
     );
@@ -725,7 +782,6 @@ export class Daemon {
   }
 
   private async runWatch(watch: Watch): Promise<void> {
-    this.withdrawals.delete(watch.id);
     const ws: WatchState = this.state.watches[watch.id] ??
       { cursor: null, next: 0, failures: 0 };
     // Termin wg harmonogramu liczony od chwili odczytu źródła – przy serii
@@ -735,7 +791,11 @@ export class Daemon {
     let result: PollResult;
     const matches: Match[] = [];
     try {
-      result = await pollRounds(watch, ws.cursor);
+      // Zaległe wycofania (zapisane trwale) nakładane przed odczytem.
+      result = await pollRounds(
+        watch,
+        this.applyWithdrawals(watch, ws.cursor, ws.withdrawals),
+      );
       for (const item of result.items) {
         const chain = await runChain(watch.filters, item);
         const labels = chain.verdicts.map((v) => v.label).join("; ") ||
@@ -751,12 +811,12 @@ export class Daemon {
       if (await this.stale(watch)) return;
       const failures = ws.failures + 1;
       const text = message(error);
-      this.state.watches[watch.id] = {
+      this.state.watches[watch.id] = this.withPending(watch.id, {
         ...ws,
         failures,
         error: text,
         next: this.now() + backoff(failures),
-      };
+      });
       this.log(`${watch.id}: błąd źródła (${failures}. z rzędu): ${text}`);
       await this.persist();
       return;
@@ -807,6 +867,8 @@ export class Daemon {
       const id = await deliveryId(watch.id, part);
       const expires = separate ? group[0].item.expires : result.expires;
       const check = separate ? group[0].item.check : undefined;
+      const version = (separate ? group[0].item.version : undefined) ??
+        this.nextVersion();
       const text = redact(formatMessage({
         watchId: watch.id,
         deliveryId: id,
@@ -817,40 +879,47 @@ export class Daemon {
         more: result.more,
         heading: result.heading,
       }));
-      const waiting = this.state.deliveries.find((d) => d.id === id);
-      if (!waiting) {
-        this.state.deliveries.push({
-          id,
-          watch: watch.id,
-          text,
-          created: this.now(),
-          attempts: 0,
-          next: this.now(),
-          ...(expires !== undefined ? { expires } : {}),
-          ...(check !== undefined ? { check } : {}),
-        });
-      } else if (expires !== undefined || check !== undefined) {
+      const entry: Delivery = {
+        id,
+        watch: watch.id,
+        text,
+        created: this.now(),
+        attempts: 0,
+        next: this.now(),
+        ...(expires !== undefined ? { expires } : {}),
+        ...(check !== undefined ? { check } : {}),
+        version,
+      };
+      const index = this.state.deliveries.findIndex((d) => d.id === id);
+      if (index < 0) this.state.deliveries.push(entry);
+      else if (expires !== undefined || check !== undefined) {
         // Sygnał zależny od stanu (z terminem ważności) zgłoszony ponownie,
-        // gdy poprzedni o tym samym ID jeszcze czeka: nowa treść i nowy termin
-        // ważności zastępują starą (inaczej stara mogłaby wygasnąć, a kursor
-        // już uznał nowy sygnał za zgłoszony). Próba od razu.
-        waiting.text = text;
-        waiting.next = this.now();
-        if (expires !== undefined) waiting.expires = expires;
-        else delete waiting.expires;
-        if (check !== undefined) waiting.check = check;
-        else delete waiting.check;
-        this.log(`${watch.id}: wybudzenie ${id} zastąpione nową treścią`);
+        // gdy poprzedni o tym samym ID jeszcze czeka: nowa wersja wpisu (nowa
+        // treść i termin ważności) zastępuje starą na jej miejscu w kolejce.
+        // Operacje w toku dla starej wersji jej nie dotkną, a wysłać ją wolno
+        // dopiero po trwałym zapisie. Próba od razu.
+        const old = this.state.deliveries[index];
+        this.state.deliveries[index] = {
+          ...entry,
+          created: old.created,
+          attempts: old.attempts,
+          ...(old.error !== undefined ? { error: old.error } : {}),
+        };
+        this.log(`${watch.id}: wybudzenie ${id} zastąpione nową wersją`);
       }
       next.lastWake = at;
       this.log(
         `${watch.id}: wybudzenie ${id} w kolejce (elementów: ${group.length})`,
       );
     }
-    for (const check of this.withdrawals.get(watch.id) ?? []) {
-      next.cursor = watch.source.withdraw?.(next.cursor, check) ?? next.cursor;
-    }
-    this.withdrawals.delete(watch.id);
+    // Wycofania zaległe i te z czasu przebiegu (np. wygaśnięcie starej wersji)
+    // nakładane na nowy kursor; źródło dotyka tylko zgłoszenia o tej samej
+    // wersji, więc nowsze zgłoszenie z tego przebiegu zostaje.
+    next.cursor = this.applyWithdrawals(
+      watch,
+      next.cursor,
+      this.state.watches[watch.id]?.withdrawals,
+    );
     // Kursor i kolejka w jednym zapisie; wysyłka dopiero po nim.
     this.state.watches[watch.id] = next;
     await this.persist();
@@ -862,23 +931,31 @@ export class Daemon {
     return delivery.expires !== undefined && this.now() >= delivery.expires;
   }
 
-  /** Usuwa wybudzenie z kolejki bez wysyłki. */
+  /**
+   * Usuwa tę wersję wpisu z kolejki bez wysyłki. Sygnał zależny od stanu,
+   * który nie dotarł, trafia do zaległych wycofań czujki (w tym samym zapisie):
+   * źródło nałoży je na kursor przy najbliższym przebiegu – także gdy teraz
+   * konfiguracja czujki jest zła – i dotknie tylko zgłoszenia tej wersji.
+   */
   private async abandon(delivery: Delivery, why: string): Promise<void> {
-    this.state.deliveries = this.state.deliveries.filter((d) =>
-      d.id !== delivery.id
-    );
-    // Sygnał zależny od stanu, który nie dotarł: kursor przestaje go uznawać
-    // za zgłoszony (wraca po upływie odstępu, w tym samym zapisie).
-    const source = this.current(delivery.watch)?.source;
+    if (!this.live(delivery)) return;
+    this.state.deliveries = this.state.deliveries.filter((d) => d !== delivery);
+    this.durable.delete(versionKey(delivery));
     const ws = this.state.watches[delivery.watch];
-    if (delivery.check !== undefined && source?.withdraw && ws) {
-      ws.cursor = source.withdraw(ws.cursor, delivery.check);
-      if (this.running.has(delivery.watch)) {
-        const late = this.withdrawals.get(delivery.watch) ?? [];
-        this.withdrawals.set(delivery.watch, [...late, delivery.check]);
-      }
+    if (delivery.check !== undefined && ws) {
+      const entry: Withdrawal = {
+        check: delivery.check,
+        ...(delivery.version !== undefined
+          ? { version: delivery.version }
+          : {}),
+      };
+      this.state.watches[delivery.watch] = {
+        ...ws,
+        withdrawals: [...(ws.withdrawals ?? []), entry].slice(
+          -MAX_WITHDRAWALS,
+        ),
+      };
     }
-    this.durable.delete(delivery.id);
     this.log(`${delivery.watch}: wybudzenie ${delivery.id} ${why}`);
     await this.persist();
   }
@@ -886,13 +963,15 @@ export class Daemon {
   /**
    * Wybudzenia zebrane w oknie ciszy wychodzą po nim razem, jednym
    * wybudzeniem (do {@link BATCH_CHARS} znaków), a nie serią: należne,
-   * trwałe, bez terminu ważności i ponownej oceny, utworzone w oknie ciszy.
+   * trwale zapisane wersje, bez terminu ważności i ponownej oceny, utworzone
+   * w oknie ciszy.
    */
   private pauseBatch(watch: Watch, first: Delivery): Delivery[] {
     const plain = (d: Delivery) =>
       d.watch === first.watch && d.check === undefined &&
       d.expires === undefined && d.next <= this.now() &&
-      this.durable.has(d.id) && pausedAt(watch.pauses, d.created) !== null;
+      this.durable.has(versionKey(d)) &&
+      pausedAt(watch.pauses, d.created) !== null;
     if (!watch.pauses?.length || !plain(first)) return [first];
     const batch: Delivery[] = [];
     let size = 0;
@@ -905,13 +984,20 @@ export class Daemon {
     return batch.length ? batch : [first];
   }
 
+  /**
+   * Wysyła należne, trwale zapisane wersje wpisów. Po każdym oczekiwaniu
+   * (odczyt pliku, ponowna ocena) sprawdza, czy ta wersja wciąż jest w
+   * kolejce: wynik pracy nad wersją zastąpioną albo usuniętą jest odrzucany.
+   * Wpis wysłany już razem z innymi z okna ciszy nie jest w kolejce.
+   */
   private async deliver(): Promise<void> {
     for (const delivery of [...this.state.deliveries]) {
-      if (delivery.next > this.now() || !this.durable.has(delivery.id)) {
+      if (
+        !this.live(delivery) || delivery.next > this.now() ||
+        !this.durable.has(versionKey(delivery))
+      ) {
         continue;
       }
-      // Już wysłane razem z innym wybudzeniem z okna ciszy.
-      if (!this.state.deliveries.includes(delivery)) continue;
       // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
       // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
       // wysyłamy na cel z pamięci).
@@ -929,6 +1015,7 @@ export class Daemon {
           continue;
         }
         if (!(await this.fresh(botOf(delivery.watch)))) continue;
+        if (!this.live(delivery)) continue;
         const watch = this.current(delivery.watch);
         if (!watch || this.quietUntil(watch) || this.pausedUntil(watch)) {
           continue;
@@ -939,6 +1026,8 @@ export class Daemon {
           const reason = watch.source.revalidate
             ? await watch.source.revalidate(delivery.check)
             : "źródło czujki nie potwierdza już tego sygnału";
+          // Ocena dotyczyła tej wersji; nowsza oceni się sama.
+          if (!this.live(delivery)) continue;
           if (reason !== null) {
             await this.abandon(
               delivery,
@@ -965,14 +1054,23 @@ export class Daemon {
           redact(text),
           watch.environment,
         );
-        const sent = new Set(batch.map((d) => d.id));
+        // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
+        // wysyłki zastąpiła wysłaną o tym samym ID, też jest już doręczona.
+        const ids = new Set(batch.map((d) => d.id));
+        const sent = this.state.deliveries.filter((d) => ids.has(d.id));
         this.state.deliveries = this.state.deliveries.filter((d) =>
-          !sent.has(d.id)
+          !ids.has(d.id)
         );
-        for (const id of sent) this.durable.delete(id);
+        for (const d of [...batch, ...sent]) this.durable.delete(versionKey(d));
         this.log(
-          `${delivery.watch}: doręczono wybudzenie ${[...sent].join(", ")}`,
+          `${delivery.watch}: doręczono wybudzenie ${[...ids].join(", ")}`,
         );
+        for (const d of sent) {
+          if (batch.includes(d)) continue;
+          this.log(
+            `${d.watch}: nowsza wersja wybudzenia ${d.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
+          );
+        }
       } catch (error) {
         for (const d of batch) {
           d.attempts++;

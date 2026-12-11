@@ -34,6 +34,21 @@ nie musi co kilka godzin sprawdzać tego w rutynie T3.
    przebiegu, więc powtórzony przebieg nie dubluje wybudzenia. Gdy T3 nie
    działa, wybudzenie czeka i jest ponawiane bez końca (30 s … 30 min); widać je
    w `czujka-botow status`, usunąć można tylko poleceniem `czujka-botow porzuc`.
+   Każdy wpis kolejki ma też **wersję** (zapisaną w kolejce, w danych ponownej
+   oceny i w kursorze źródła); ID dla odbiorcy się nie zmienia. Gdy przebieg
+   przynosi nową treść wybudzenia o tym samym ID, wpis dostaje nową wersję.
+   Każda operacja asynchroniczna (ponowna ocena, wysyłka, wycofanie) po
+   zakończeniu sprawdza, czy jej wersja jest nadal aktualna: wynik dla wersji
+   już zastąpionej jest odrzucany, więc stara ocena nie usunie nowej treści.
+   Wysyłana jest tylko wersja trwale zapisana; przy błędzie zapisu nowa wersja
+   czeka na najbliższy udany zapis. Gdy w trakcie udanej wysyłki starej wersji
+   pojawiła się nowsza, ta nowsza jest uznawana za doręczoną (to samo ID).
+   Wycofanie (np. gdy wybudzenie straciło ważność) jest zapisywane w stanie
+   razem z wersją i nakładane na kursor źródła po każdym jego wczytaniu, także
+   po restarcie demona i po naprawie błędnego pliku bota – oznacza tylko
+   zgłoszenie tej wersji. Każde zgłoszenie wychodzi najwyżej raz i nie ginie,
+   dopóki jest aktualne i ważne. Stan i kolejka bez wersji (sprzed tej zmiany)
+   są przyjmowane bez zmian zachowania źródeł `poczta`, `zulip` i `plik`.
 6. Wątek docelowy jest brany z pliku bota czytanego ponownie tuż przed wysyłką;
    gdy katalogu botów albo pliku bota nie da się odczytać, wybudzenie czeka.
    Zmiany pliku są wykrywane po skrócie treści. Przed zatwierdzeniem wyniku
@@ -304,7 +319,11 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   Odczyt z tym samym czasem pomiaru co zapisana próbka, a innym zużyciem (ponad
   `rozbieznosc`) albo innym resetem, to sprzeczność (`LIMIT NIEZNANY` w tym
   przebiegu); odczyt nigdy nie obniża zużycia względem próbki z tego samego albo
-  późniejszego czasu pomiaru.
+  późniejszego czasu pomiaru. Obie kontrole działają najpierw dla każdego
+  kolektora osobno – względem jego ostatniego przyjętego odczytu, przed
+  połączeniem z innymi – bo połączenie (najwyższe zużycie, najstarszy czas)
+  mogłoby sprzeczność albo spadek jednego kolektora ukryć. Odczyt odrzucony na
+  dowolnym etapie niczego w stanie okna nie zmienia.
 - **Kolektor `usage`**: miernik ze `stale`, `error` albo resetem w przeszłości
   daje `LIMIT NIEZNANY`. Tekst błędu z usługi nie trafia do historii ani
   `status` (zamiast niego własny opis znanego kodu błędu). Dane logowania:
@@ -328,9 +347,10 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   się zmieni – także gdy pojawi się albo zniknie, np. po aktualizacji klienta,
   który zaczął go zapisywać – okno zaczyna od zera (zimny start, jednorazowo), a
   sygnał z poprzedniego konta jest wycofywany. Znacznik zmienia tylko wiarygodny
-  odczyt (świeży, poprawny, nieobcięty); odczyt nieświeży, błędny albo obcięty
-  nie zmienia ani znacznika, ani historii. Historia sprzed znaczników jest
-  przyjmowana bez zerowania.
+  odczyt (świeży, poprawny, nieobcięty), i to dopiero po pełnej walidacji okna,
+  łącznie ze zgodnością kolektorów; odczyt nieświeży, błędny, obcięty albo
+  sprzeczny z innym kolektorem nie zmienia ani znacznika, ani historii. Historia
+  sprzed znaczników jest przyjmowana bez zerowania.
 - **Prognoza**: tempo = największe z (średnia bieżącego odcinka, ostatnia doba,
   ostatnie zamknięte odcinki) × `margines`; przyrost liczy się od czasu pomiaru;
   prognoza przy resecie = zużycie + tempo × czas do resetu; rezerwa = 100 −
@@ -365,13 +385,16 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   pomiary i ocenia okno oraz każde ograniczenie zgłoszonych zakresów. Gdy
   nadwyżki już nie ma, zmieniło się źródło, konto albo reset okna lub
   któregokolwiek ograniczenia, zmieniły się zakresy (dodany lub utracony zakres,
-  inne modele, hosty lub prace – kolejność w pliku bez znaczenia), budżet spadł
-  o co najmniej `zmiana` pp albo zapas ograniczenia spadł o co najmniej `zmiana`
-  pp, wybudzenie jest wycofywane (z wpisem w dzienniku); ewentualny nowy sygnał
+  inne modele, hosty lub prace – kolejność w pliku bez znaczenia), zmienił się
+  zestaw okien przypisanych do zakresów (budżet i ograniczenia każdej puli –
+  także przeniesienie puli na inne ograniczenie), budżet spadł o co najmniej
+  `zmiana` pp albo zapas ograniczenia spadł o co najmniej `zmiana` pp,
+  wybudzenie jest wycofywane (z wpisem w dzienniku); ewentualny nowy sygnał
   powstaje zwykłą drogą. Termin ważności sprawdza się jeszcze raz tuż przed
   wysyłką, po ponownej ocenie, a świeżość pomiarów liczy się zegarem z chwili po
   odczycie kolektorów. Wybudzenie, którego nie udało się doręczyć przed terminem
-  ważności, jest porzucane.
+  ważności, jest porzucane. Wszystkie porównania z progami (`prog`, `zmiana`)
+  używają wartości bez zaokrągleń; zaokrąglenie jest tylko w treści wybudzenia.
 - **Deduplikacja**: `odstep` to twardy limit – okno nie budzi ponownie przed
   jego upływem, także przy nowym terminie resetu. Po nim budzi tylko przy
   istotnej zmianie (nowy termin resetu, budżet większy o co najmniej `zmiana`

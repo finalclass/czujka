@@ -5,7 +5,7 @@
  * kończy się brakiem sygnału – nigdy sygnałem nadwyżki.
  */
 import type { Params } from "./konfig.ts";
-import type { ClosedSegment, Segment } from "./historia.ts";
+import type { ClosedSegment, SeenReading, Segment } from "./historia.ts";
 import { RESET_TOLERANCE_MS } from "./historia.ts";
 import type { Reading } from "./kolektory.ts";
 import { activeWithin, pauseIntervals } from "../okna_ciszy.ts";
@@ -37,10 +37,6 @@ export type MeasureResult =
   | { ok: false; reason: string };
 
 /**
- * Łączy odczyty jednego okna z kilku kolektorów (np. dwie maszyny na tym samym
- * koncie). To ta sama pula, więc wartości się porównuje, nigdy nie sumuje.
- */
-/**
  * Odczyt wiarygodny w chwili `now`: nieoznaczony przez źródło jako nieaktualny,
  * niesprzeczny, nie z przyszłości i nie starszy niż `swiezosc`.
  */
@@ -49,6 +45,82 @@ export function trusted(r: Reading, now: number, p: Params): boolean {
     now - r.measuredAt <= p.freshMs;
 }
 
+/**
+ * Sprawdza odczyty każdego pomiaru (kolektora) osobno, względem ostatniego
+ * przyjętego odczytu tego samego pomiaru – przed połączeniem z innymi
+ * kolektorami, bo połączenie (najwyższe zużycie, najstarszy czas) potrafi
+ * ukryć sprzeczność albo spadek jednego z nich:
+ * - ten sam czas pomiaru, a inne zużycie (ponad `rozbieznosc`) albo inny
+ *   termin resetu – sprzeczność: okno bez wiarygodnego pomiaru;
+ * - ten sam albo starszy czas pomiaru – odczyt nie obniża zużycia (spóźniona
+ *   odpowiedź źródła niczego nie poprawia); starszy z innym terminem resetu
+ *   jest nieaktualny.
+ * Porównuje się tylko odczyty tego samego konta. Niczego nie zapisuje.
+ */
+export function vet(
+  readings: Reading[],
+  seen: Record<string, SeenReading> | undefined,
+  p: Params,
+): { ok: true; readings: Reading[] } | { ok: false; reason: string } {
+  const out: Reading[] = [];
+  for (const r of readings) {
+    const prev = seen?.[r.ref];
+    if (
+      !prev || r.stale || r.conflict || prev.account !== (r.account ?? null) ||
+      r.measuredAt > prev.at
+    ) {
+      out.push(r);
+      continue;
+    }
+    const sameReset = r.resetsAt === null || prev.reset === null
+      ? r.resetsAt === prev.reset
+      : Math.abs(r.resetsAt - prev.reset) <= RESET_TOLERANCE_MS;
+    const collector = r.ref.split(":")[0];
+    if (r.measuredAt === prev.at) {
+      if (!sameReset) {
+        return {
+          ok: false,
+          reason:
+            `sprzeczne pomiary kolektora ${collector} (inny termin resetu przy tym samym czasie pomiaru)`,
+        };
+      }
+      if (Math.abs(r.usedPercent - prev.used) > p.tolerance) {
+        return {
+          ok: false,
+          reason:
+            `sprzeczne pomiary kolektora ${collector} (${prev.used}% i ${r.usedPercent}% z tym samym czasem pomiaru)`,
+        };
+      }
+    } else if (!sameReset) {
+      out.push({
+        ...r,
+        stale: true,
+        problem: "odczyt starszy niż poprzedni z tego kolektora",
+      });
+      continue;
+    }
+    out.push({ ...r, usedPercent: Math.max(r.usedPercent, prev.used) });
+  }
+  return { ok: true, readings: out };
+}
+
+/**
+ * Pomiar okna: najpierw `vet` (każdy kolektor osobno), potem `combine`.
+ */
+export function measureWindow(
+  readings: Reading[],
+  seen: Record<string, SeenReading> | undefined,
+  now: number,
+  p: Params,
+): MeasureResult {
+  const checked = vet(readings, seen, p);
+  return checked.ok ? combine(checked.readings, now, p) : checked;
+}
+
+/**
+ * Łączy odczyty jednego okna z kilku kolektorów (np. dwie maszyny na tym samym
+ * koncie). To ta sama pula, więc wartości się porównuje, nigdy nie sumuje.
+ */
 export function combine(
   readings: Reading[],
   now: number,

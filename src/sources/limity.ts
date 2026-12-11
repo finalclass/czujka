@@ -33,13 +33,14 @@ import {
   type History,
   HistoryFile,
   RESET_TOLERANCE_MS,
+  type SeenReading,
   type WindowHistory,
 } from "../limity/historia.ts";
 import {
-  combine,
   type Forecast,
   forecast,
   limit,
+  measureWindow,
   trusted,
   type WindowState,
 } from "../limity/prognoza.ts";
@@ -69,8 +70,10 @@ interface Signal {
   identity: string;
   at: number;
   reset: number;
-  /** Zgłoszony budżet (pp). */
+  /** Zgłoszony budżet (pp, zaokrąglony w dół jak w treści). */
   budget: number;
+  /** Budżet bez zaokrąglenia (porównania z `zmiana`); brak – stan sprzed zmiany. */
+  raw?: number;
   /** Zgłoszone zakresy. */
   scopes: string[];
   /** Licznik zmian konta okna w chwili zgłoszenia (brak – stan sprzed zmiany). */
@@ -82,6 +85,12 @@ interface Signal {
    * po upływie odstępu okno może zostać zgłoszone ponownie.
    */
   withdrawn?: true;
+  /**
+   * Wersja zgłoszenia (rośnie w obrębie okna; zwykle chwila zgłoszenia):
+   * trafia do wpisu kolejki, a wycofanie dotyczy tylko tej wersji. Brak –
+   * zgłoszenie sprzed wersjonowania.
+   */
+  version?: number;
 }
 
 interface Cursor {
@@ -104,7 +113,9 @@ function asCursor(value: unknown): Cursor {
       finite(sig.reset) && finite(sig.budget) && Array.isArray(sig.scopes) &&
       sig.scopes.every((x) => typeof x === "string") &&
       (sig.epoch === undefined || finite(sig.epoch)) &&
-      (sig.detail === undefined || typeof sig.detail === "string")
+      (sig.detail === undefined || typeof sig.detail === "string") &&
+      (sig.version === undefined || finite(sig.version)) &&
+      (sig.raw === undefined || finite(sig.raw))
     ) {
       out.signals[key] = {
         identity: sig.identity,
@@ -115,6 +126,8 @@ function asCursor(value: unknown): Cursor {
         ...(finite(sig.epoch) ? { epoch: sig.epoch } : {}),
         ...(typeof sig.detail === "string" ? { detail: sig.detail } : {}),
         ...(sig.withdrawn === true ? { withdrawn: true as const } : {}),
+        ...(finite(sig.version) ? { version: sig.version } : {}),
+        ...(finite(sig.raw) ? { raw: sig.raw } : {}),
       };
     }
   }
@@ -149,8 +162,10 @@ export interface Opportunity {
   pools: PoolAssessment[];
   /** Pominięte zakresy tego okna (np. wyczerpane własne ograniczenie). */
   skipped: PoolAssessment[];
-  /** Budżet (pp) do resetu, wspólny dla wszystkich zakresów. */
+  /** Budżet (pp) do resetu, wspólny dla wszystkich zakresów (w dół, do treści). */
   budget: number;
+  /** Budżet bez zaokrąglenia: do porównań z progami (`zmiana`). */
+  raw: number;
 }
 
 export type PoolState = WindowState | "bez-sygnalow";
@@ -200,9 +215,9 @@ export function assessWindows(
     const list = w.measures.flatMap((m) =>
       readings.get(`${m.collector}:${m.key}`) ?? []
     );
-    const measure = combine(list, now, p);
     const wh = history.windows[w.name];
     const own = wh?.identity === w.identity ? wh : undefined;
+    const measure = measureWindow(list, own?.seen, now, p);
     const result = w.role === "budzet"
       ? forecast(own?.current, own?.closed ?? [], measure, now, p)
       : limit(own?.current, measure, now, p);
@@ -261,7 +276,8 @@ export function opportunities(
       window: w,
       pools: ok,
       skipped: users.filter((a) => !a.surplus),
-      budget: Math.floor(w.result.reserveRaw ?? w.result.reserve!),
+      budget: Math.floor(rawReserve(w)!),
+      raw: rawReserve(w)!,
     });
   }
   return out;
@@ -317,10 +333,15 @@ interface Check {
   identity: string;
   reset: number;
   budget: number;
+  /** Budżet bez zaokrąglenia (brak – dostawa sprzed tej zmiany). */
+  raw?: number;
   scopes: string[];
   /** Licznik zmian konta okna (brak – dostawa sprzed tej zmiany). */
   epoch?: number;
-  /** Zakresy z modelami, hostami i pracami (brak – dostawa sprzed tej zmiany). */
+  /**
+   * Zakresy z modelami, hostami, pracami i przypisanymi oknami (budżet i
+   * ograniczenia); brak – dostawa sprzed tej zmiany.
+   */
   detail?: string;
   /**
    * Każde okno zgłoszenia (budżet i ograniczenia zgłoszonych zakresów):
@@ -334,25 +355,34 @@ interface CheckWindow {
   identity: string;
   epoch: number;
   reset: number;
+  /** Zapas w pp (w dół, jak w treści). */
   reserve: number;
+  /** Zapas bez zaokrąglenia (brak – dostawa sprzed tej zmiany). */
+  raw?: number;
 }
 
 function parseCheckWindow(w: unknown): w is CheckWindow {
   const x = w as CheckWindow;
   return typeof x === "object" && x !== null &&
     typeof x.identity === "string" && finite(x.epoch) && finite(x.reset) &&
-    finite(x.reserve);
+    finite(x.reserve) && (x.raw === undefined || finite(x.raw));
 }
 
-/** Zapas okna w pp (bez zaokrąglenia w górę), jak budżet zgłoszenia. */
+/** Zapas okna w pp bez zaokrąglenia: do porównań z progami. */
+const rawReserve = (w: WindowAssessment): number | undefined =>
+  w.result.reserveRaw ?? w.result.reserve;
+
+/** Zapas okna w pp do treści (w dół), jak budżet zgłoszenia. */
 const reserveOf = (w: WindowAssessment): number | undefined => {
-  const r = w.result.reserveRaw ?? w.result.reserve;
+  const r = rawReserve(w);
   return r === undefined ? undefined : Math.floor(r);
 };
 
 /**
- * Treść zgłoszenia poza budżetem: zakresy z modelami, hostami i typami prac
- * (posortowane, więc kolejność w pliku nie ma znaczenia).
+ * Treść zgłoszenia poza budżetem: zakresy z modelami, hostami, typami prac i
+ * przypisanymi oknami – budżetem i listą ograniczeń (posortowane, więc
+ * kolejność w pliku nie ma znaczenia). Każda zmiana przypisania okien do puli
+ * to inna treść, nawet gdy to samo okno dalej używa inna pula.
  */
 function scopeDetail(pools: PoolAssessment[]): string {
   return JSON.stringify(
@@ -361,6 +391,8 @@ function scopeDetail(pools: PoolAssessment[]): string {
       a.pool.models,
       [...a.pool.hosts].sort(),
       [...a.pool.work].sort(),
+      a.pool.budget ?? "",
+      [...a.pool.constraints].sort(),
     ]).sort((x, y) => x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0),
   );
 }
@@ -414,6 +446,36 @@ function sameAccount(
     accounts: { ...known, ...seen },
     epoch: (wh.epoch ?? 0) + 1,
   };
+}
+
+/**
+ * Zapamiętuje najnowszy wiarygodny odczyt każdego pomiaru (przy tym samym
+ * czasie – wyższe zużycie). Odczyt innego konta zastępuje poprzedni.
+ */
+function remember(
+  seen: Record<string, SeenReading> | undefined,
+  list: Reading[],
+  now: number,
+  p: Params,
+): Record<string, SeenReading> {
+  const out = { ...seen };
+  for (const r of list) {
+    if (!trusted(r, now, p)) continue;
+    const account = r.account ?? null;
+    const prev = out[r.ref];
+    if (
+      prev && prev.account === account &&
+      (r.measuredAt < prev.at ||
+        (r.measuredAt === prev.at && r.usedPercent <= prev.used))
+    ) continue;
+    out[r.ref] = {
+      at: r.measuredAt,
+      used: r.usedPercent,
+      reset: r.resetsAt,
+      account,
+    };
+  }
+  return out;
 }
 
 interface Assessment {
@@ -548,11 +610,14 @@ export class LimitsSource implements Source {
       const list = w.measures.flatMap((x) =>
         readings.get(`${x.collector}:${x.key}`) ?? []
       );
+      // Odczyt odrzucony na dowolnym etapie (kolektor sam ze sobą, potem
+      // zgodność kolektorów) niczego w stanie okna nie zmienia: znacznik
+      // konta, zerowanie historii i próbka dopiero po pełnej walidacji.
+      const m = measureWindow(list, wh.seen, now, p);
+      if (!m.ok) continue;
       wh = history.windows[w.name] = sameAccount(wh, list, now, p);
-      const m = combine(list, now, p);
-      if (!m.ok || m.measure.reset === null || m.measure.reset <= now) {
-        continue;
-      }
+      wh.seen = remember(wh.seen, list, now, p);
+      if (m.measure.reset === null || m.measure.reset <= now) continue;
       addSample(wh, m.measure.at, m.measure.used, m.measure.reset);
     }
     return { readings, now };
@@ -620,6 +685,7 @@ export class LimitsSource implements Source {
       ).join("; ");
     }
     fields.wazny_do = iso(expires);
+    const all = [w, ...o.pools.flatMap((a) => a.constraints)];
     const check: Check = {
       window: w.window.name,
       identity: w.window.identity,
@@ -629,7 +695,7 @@ export class LimitsSource implements Source {
       epoch,
       detail: scopeDetail(o.pools),
       windows: Object.fromEntries(
-        [w, ...o.pools.flatMap((a) => a.constraints)].map((x) => [
+        all.map((x) => [
           x.window.name,
           {
             identity: x.window.identity,
@@ -640,6 +706,17 @@ export class LimitsSource implements Source {
         ]),
       ),
     };
+    // Wartości surowe tylko do porównań z progami; ID dostawy z treści.
+    const full: Check = {
+      ...check,
+      raw: o.raw,
+      windows: Object.fromEntries(
+        all.map((x) => [x.window.name, {
+          ...check.windows![x.window.name],
+          raw: x === w ? o.raw : rawReserve(x)!,
+        }]),
+      ),
+    };
     return {
       ref: `okno ${w.window.name} (reset ${
         iso(r.reset!)
@@ -647,7 +724,8 @@ export class LimitsSource implements Source {
       fields,
       text: "",
       expires,
-      check: JSON.stringify(check),
+      check: JSON.stringify(full),
+      checkId: JSON.stringify(check),
     };
   }
 
@@ -672,7 +750,7 @@ export class LimitsSource implements Source {
     if (now - prev.at < p.spacingMs) return false;
     if (prev.withdrawn) return true;
     if (Math.abs(prev.reset - reset) > RESET_TOLERANCE_MS) return true;
-    return o.budget - prev.budget >= p.change ||
+    return o.raw - (prev.raw ?? prev.budget) >= p.change ||
       o.pools.some((a) => !prev.scopes.includes(a.pool.name)) ||
       (prev.detail !== undefined && prev.detail !== scopeDetail(o.pools));
   }
@@ -700,16 +778,22 @@ export class LimitsSource implements Source {
     for (const o of silent ? [] : found) {
       const key = o.window.window.name;
       const epoch = this.epoch(history, key);
-      if (!this.fresh(o, next.signals[key], now, epoch)) continue;
-      items.push(this.item(o, now, history));
+      const prev = next.signals[key];
+      if (!this.fresh(o, prev, now, epoch)) continue;
+      // Wersja ściśle rosnąca w obrębie okna, także przy tym samym zegarze.
+      const last = prev?.version ?? prev?.at;
+      const version = last !== undefined && last >= now ? last + 1 : now;
+      items.push({ ...this.item(o, now, history), version });
       next.signals[key] = {
         identity: o.window.window.identity,
         at: now,
         reset: o.window.result.reset!,
         budget: o.budget,
+        raw: o.raw,
         scopes: o.pools.map((a) => a.pool.name),
         epoch,
         detail: scopeDetail(o.pools),
+        version,
       };
     }
     history.assessments = { status: statusLines(windows, pools, now) };
@@ -769,10 +853,13 @@ export class LimitsSource implements Source {
         Math.abs(x.result.reset - c.reset) > RESET_TOLERANCE_MS
       ) return `zmienił się termin resetu okna ${name}`;
       if (name === check.window) continue;
-      const left = reserveOf(x);
-      if (left === undefined || c.reserve - left >= this.config.params.change) {
+      const left = rawReserve(x);
+      if (
+        left === undefined ||
+        (c.raw ?? c.reserve) - left >= this.config.params.change
+      ) {
         return `zapas ograniczenia ${name} spadł z ${c.reserve} do ${
-          left ?? "nieznanego"
+          reserveOf(x) ?? "nieznanego"
         } pp`;
       }
     }
@@ -787,13 +874,26 @@ export class LimitsSource implements Source {
     }
     // Drobny spadek (poniżej progu `zmiana`) to szum tempa, nie powód do
     // wycofania: bot i tak sprawdza świeży odczyt przed pracą.
-    if (check.budget - o.budget >= this.config.params.change) {
+    if ((check.raw ?? check.budget) - o.raw >= this.config.params.change) {
       return `budżet okna ${check.window} spadł z ${check.budget} do ${o.budget} pp`;
     }
     const lost = check.scopes.filter((s) =>
       !o.pools.some((a) => a.pool.name === s)
     );
     if (lost.length) return `zakres ${lost.join(", ")} stracił zapas`;
+    // Zestaw okien zgłoszenia (budżet i ograniczenia zgłoszonych zakresów)
+    // taki sam jak teraz: inne przypisanie okien to inna treść.
+    const assigned = new Set([
+      check.window,
+      ...o.pools.flatMap((a) => a.constraints.map((c) => c.window.name)),
+    ]);
+    const reported = Object.keys(check.windows);
+    if (
+      reported.length !== assigned.size ||
+      reported.some((n) => !assigned.has(n))
+    ) {
+      return `zmieniły się okna przypisane do zakresów okna ${check.window}`;
+    }
     // Inne zakresy, prace, modele albo hosty niż w zgłoszeniu (także dostawa
     // sprzed tej kontroli): stara treść wycofana, nowa powstaje zwykłą drogą.
     if (check.detail !== scopeDetail(o.pools)) {
@@ -803,13 +903,21 @@ export class LimitsSource implements Source {
   }
 
   /**
-   * Dostawa wycofana albo porzucona: sygnał kursora, który ją zgłosił (to samo
-   * okno, źródło, konto, reset, budżet i zakresy), oznaczony jako wycofany.
+   * Dostawa wycofana albo porzucona: zgłoszenie kursora, które ją zgłosiło,
+   * oznaczone jako wycofane. Przy dostawie z wersją – tylko zgłoszenie tej
+   * samej wersji (nowsze zgłoszenie o tej samej treści zostaje); bez wersji
+   * (dostawa sprzed wersjonowania) – to samo okno, źródło, konto, reset,
+   * budżet i zakresy.
    */
-  withdraw(cursor: unknown, text: string): unknown {
+  withdraw(cursor: unknown, text: string, version?: number): unknown {
     const check = parseCheck(text);
     const c = asCursor(cursor);
     const s = check ? c.signals[check.window] : undefined;
+    if (version !== undefined) {
+      if (!s || s.version !== version) return cursor;
+      s.withdrawn = true;
+      return c;
+    }
     if (
       !check || !s || s.identity !== check.identity ||
       (s.epoch ?? 0) !== (check.epoch ?? 0) ||

@@ -32,7 +32,7 @@ import {
   type WindowHistory,
   writeAll,
 } from "../limity/historia.ts";
-import { combine, forecast, limit } from "../limity/prognoza.ts";
+import { combine, forecast, limit, vet } from "../limity/prognoza.ts";
 import { LimitsSource, opportunities } from "./limity.ts";
 import { buildSource } from "./source.ts";
 import type { PauseWindow } from "../okna_ciszy.ts";
@@ -1011,6 +1011,50 @@ Deno.test("limity prognoza (L1-5, runda 3): inny odczyt z tym samym czasem pomia
   );
 });
 
+Deno.test("limity prognoza (L1-5, runda 4): każdy kolektor sprawdzany osobno, przed połączeniem", () => {
+  const p = config().params;
+  const at = T0 + 3 * HOUR;
+  const short = at + 2 * HOUR;
+  const seen = {
+    "k:a/b": { at, used: 74, reset: short, account: null },
+  };
+  // Ten sam czas pomiaru, inne zużycie (ponad `rozbieznosc`) – sprzeczność,
+  // nawet gdy drugi kolektor podaje coś zgodnego z historią.
+  const other = { ...reading(71, short, at + 5 * MIN), ref: "m:a/b" };
+  const twin = vet([reading(68, short, at), other], seen, p);
+  assert(!twin.ok);
+  assertEquals(
+    twin.reason,
+    "sprzeczne pomiary kolektora k (74% i 68% z tym samym czasem pomiaru)",
+  );
+  // Bez osobnej kontroli połączenie (najwyższe zużycie) sprzeczność ukrywa.
+  assert(combine([reading(68, short, at), other], at + 5 * MIN, p).ok);
+  // Ten sam czas, inny termin resetu – sprzeczność.
+  assert(!vet([reading(74, short + HOUR, at)], seen, p).ok);
+  // Starszy odczyt nie obniża zużycia; starszy z innym resetem – nieaktualny.
+  const late = vet([reading(60, short, at - 5 * MIN)], seen, p);
+  assert(late.ok);
+  assertEquals(late.readings[0].usedPercent, 74);
+  const moved = vet([reading(60, short + HOUR, at - 5 * MIN)], seen, p);
+  assert(moved.ok);
+  assertEquals(moved.readings[0].stale, true);
+  // W granicach `rozbieznosc` – bez sprzeczności, ale bez spadku.
+  const close = vet([reading(72, short, at)], seen, p);
+  assert(close.ok);
+  assertEquals(close.readings[0].usedPercent, 74);
+  // Nowszy odczyt (także niższy: nowy odcinek) i odczyt innego konta – bez zmian.
+  const newer = vet([reading(10, short, at + MIN)], seen, p);
+  assert(newer.ok);
+  assertEquals(newer.readings[0].usedPercent, 10);
+  const account = vet(
+    [{ ...reading(10, short, at), account: "inne" }],
+    seen,
+    p,
+  );
+  assert(account.ok);
+  assertEquals(account.readings[0].usedPercent, 10);
+});
+
 Deno.test("limity prognoza (L2-3): próg i budżet z wartości surowej, zaokrąglenie tylko w opisie", () => {
   const p = config().params;
   const now = T0 + 3 * HOUR;
@@ -1203,10 +1247,20 @@ Deno.test("limity: zimny start nie budzi; po dobie online sygnał z rezerwą, bu
 
   // L1-10: istotny wzrost budżetu po odstępie wraca; przed odstępem – nie.
   const signal = (cursor as {
-    signals: Record<string, { at: number; budget: number; identity: string }>;
+    signals: Record<
+      string,
+      { at: number; budget: number; identity: string; raw?: number }
+    >;
   }).signals["alfa-tydzien"];
   const variant = (change: Partial<typeof signal>) => ({
-    signals: { "alfa-tydzien": { ...signal, ...change } },
+    // Zgłoszony budżet z wartością surową (porównania z progiem).
+    signals: {
+      "alfa-tydzien": {
+        ...signal,
+        ...(change.budget !== undefined ? { raw: change.budget } : {}),
+        ...change,
+      },
+    },
   });
   w.now += HOUR / 2;
   linear(w, 34.5);
@@ -1234,6 +1288,29 @@ Deno.test("limity: zimny start nie budzi; po dobie online sygnał z rezerwą, bu
       .map(win),
     ["alfa-tydzien"],
     "inna tożsamość okna = nowa okazja",
+  );
+  // L3-1: próg `zmiana` (5 pp) na wartościach surowych, nie zaokrąglonych.
+  const current = (await src.poll({ signals: {} })).items.find((i) =>
+    win(i) === "alfa-tydzien"
+  )!;
+  const raw = JSON.parse(current.check!).raw as number;
+  assertEquals(
+    (await src.poll(variant({
+      at: w.now - 7 * HOUR,
+      budget: Math.floor(raw) - 5,
+      raw: raw - 4.9,
+    }))).items,
+    [],
+    "surowy wzrost 4,9 pp (po zaokrągleniu 5 pp) to za mało",
+  );
+  assertEquals(
+    (await src.poll(variant({
+      at: w.now - 7 * HOUR,
+      budget: Math.floor(raw - 5.1),
+      raw: raw - 5.1,
+    }))).items.map(win),
+    ["alfa-tydzien"],
+    "surowy wzrost 5,1 pp wystarcza",
   );
 });
 
@@ -1383,6 +1460,65 @@ Deno.test("limity: wspólne konto na dwóch maszynach – jedno okno, sprzeczne 
     w2.usageDown = h >= 20;
   });
   assertEquals(r2.items.flat().map(win), ["alfa-tydzien"]);
+});
+
+Deno.test("limity (L1-5, runda 4): sprzeczność jednego kolektora nie znika po połączeniu z drugim; odrzucony odczyt nie zmienia historii", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir });
+  const first = await run(w, src, 0, 26, (h) => linear(w, h));
+  // Oba kolektory: 74% w chwili T.
+  const t = T0 + 26.25 * HOUR;
+  w.now = t;
+  w.cacheAt = () => t;
+  w.usageAt = () => t;
+  w.cache["dostawca-alfa"] = { weekly: [74, RESET] };
+  w.usage.alfa = { weekly: [74, RESET] };
+  const second = await src.poll(first.cursor);
+  const before = (await savedHistory(dir)).windows["alfa-tydzien"];
+  // Pierwszy podaje 68% nadal dla T, drugi 71% dla T+5 min.
+  w.now = t + 10 * MIN;
+  w.cache["dostawca-alfa"] = { weekly: [68, RESET] };
+  w.usage.alfa = { weekly: [71, RESET] };
+  w.usageAt = () => t + 5 * MIN;
+  const third = await src.poll(second.cursor);
+  assertEquals(third.items, []);
+  assertStringIncludes(
+    await report(src),
+    "LIMIT NIEZNANY – alfa-tydzien: sprzeczne pomiary kolektora host-a (74% i 68% z tym samym czasem pomiaru)",
+  );
+  const after = (await savedHistory(dir)).windows["alfa-tydzien"];
+  assertEquals(after.current, before.current, "historia bez zmian");
+  assertEquals(after.seen, before.seen);
+});
+
+Deno.test("limity (L1-9 b, runda 4): świeży odczyt innego konta odrzucony jako sprzeczny nie zmienia znacznika ani historii", async () => {
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  w.account = { "dostawca-alfa": { fingerprint: "odcisk-pierwszy" } };
+  const src = source(w, { dataDir: dir });
+  const { cursor } = await run(w, src, 0, 26, (h) => linear(w, h));
+  const before = (await savedHistory(dir)).windows["alfa-tydzien"];
+  assert(before.current!.samples.length > 10);
+  // Plik cache: inne konto, bez terminu resetu; usługa Usage – stare konto
+  // z resetem. Odczyty sprzeczne, więc żaden nie jest przyjęty.
+  w.account["dostawca-alfa"] = { fingerprint: "odcisk-drugi" };
+  const late = await run(w, src, 26.5, 27, (h) => {
+    linear(w, h);
+    w.cache["dostawca-alfa"] = { weekly: [20 + 0.5 * h, null] };
+  }, cursor);
+  assertEquals(late.items.flat(), []);
+  assertStringIncludes(
+    await report(src),
+    "alfa-tydzien: sprzeczne pomiary (termin resetu)",
+  );
+  const saved = (await savedHistory(dir)).windows["alfa-tydzien"];
+  assertEquals(saved.epoch, undefined, "znacznik konta bez zmian");
+  assertEquals(saved.accounts, before.accounts);
+  assertEquals(saved.current, before.current, "historia bez zmian");
+  // Kontrola: gdy odczyty są zgodne, zmiana konta jest przyjęta.
+  await run(w, src, 27.5, 27.5, (h) => linear(w, h), late.cursor);
+  assertEquals((await savedHistory(dir)).windows["alfa-tydzien"].epoch, 1);
 });
 
 Deno.test("limity (L1-3): dowiązanie do tego samego katalogu nie daje drugiego budżetu", async () => {
@@ -1606,6 +1742,69 @@ Deno.test("limity (L3-1): ponowna ocena sprawdza konto, reset i zapas każdego o
       );
     }
   }
+});
+
+Deno.test("limity (L3-1, runda 4): zapas ograniczenia porównywany bez zaokrągleń (80,9 → 75,2 pp przy zmiana = 5,5)", async () => {
+  const cfg = CONFIG.replace(
+    'pomiary = ["host-a:dostawca-beta/5h"]',
+    'pomiary = ["host-a:dostawca-delta/5h"]',
+  ).replace('ciaglosc = "2h"', 'ciaglosc = "2h"\nzmiana = 5.5');
+  const cases: [number, string | null][] = [
+    [14.3, null],
+    [14.8, "zapas ograniczenia beta-5h spadł z 80 do 75 pp"],
+  ];
+  for (const [after, expected] of cases) {
+    const w = world();
+    const src = source(w, { config: cfg });
+    let used = 9.1;
+    const set = (h: number) => {
+      linear(w, h);
+      w.cache["dostawca-beta"] = { weekly: [10 + 0.4 * h, RESET] };
+      w.cache["dostawca-delta"] = { "5h": [used, T0 + 40 * HOUR] };
+    };
+    const first = await run(w, src, 0, 25.5, set);
+    const beta = first.items.flat().find((i) => win(i) === "beta-tydzien")!;
+    assertStringIncludes(
+      beta.fields["zakres beta"],
+      "beta-5h zużyte 9.1%, najwyżej 80.9 pp ponad bufor",
+    );
+    used = after;
+    await run(w, src, 26, 27, set, first.cursor);
+    assertEquals(await src.revalidate(beta.check!), expected, String(after));
+  }
+});
+
+Deno.test("limity (L3-1, runda 4): przeniesienie puli na inne ograniczenie wycofuje sygnał, choć dawne okno dalej używa inna pula", async () => {
+  const cfg = (constraint: string) =>
+    CONFIG.replace(
+      'pomiary = ["host-a:dostawca-beta/5h"]',
+      'pomiary = ["host-a:dostawca-delta/5h"]\n\n[[okno]]\nnazwa = "beta-2h"\npomiary = ["host-a:dostawca-delta/2h"]',
+    ).replace(
+      'ograniczenia = ["beta-5h"]',
+      `ograniczenia = ["${constraint}"]`,
+    ) +
+    `\n[[pula]]\nnazwa = "epsilon"\nmodele = "Model Epsilon"\nhosty = ["host-a"]\nbudzet = "gamma-tydzien"\nograniczenia = ["beta-5h", "beta-2h"]\n`;
+  const dir = await Deno.makeTempDir();
+  const w = world();
+  const src = source(w, { dataDir: dir, config: cfg("beta-5h") });
+  const set = (h: number) => {
+    linear(w, h);
+    w.cache["dostawca-beta"] = { weekly: [10 + 0.4 * h, RESET] };
+    w.cache["dostawca-delta"] = {
+      "5h": [10, T0 + 40 * HOUR],
+      "2h": [10, T0 + 40 * HOUR],
+    };
+  };
+  const first = await run(w, src, 0, 25.5, set);
+  const beta = first.items.flat().find((i) => win(i) === "beta-tydzien")!;
+  assertEquals(await src.revalidate(beta.check!), null, "bez zmian");
+  // Ten sam budżet, te same okna w konfiguracji, inne przypisanie do puli.
+  const moved = source(w, { dataDir: dir, config: cfg("beta-2h") });
+  await run(w, moved, 26, 27, set, first.cursor);
+  assertEquals(
+    await moved.revalidate(beta.check!),
+    "zmieniły się okna przypisane do zakresów okna beta-tydzien",
+  );
 });
 
 Deno.test("limity (L1-9): zmiana źródła okna = zimny start historii i deduplikacji", async () => {
@@ -1911,13 +2110,17 @@ Deno.test("limity (L1-1): ponowna ocena tuż przed wysyłką wycofuje nieaktualn
   w.cacheAt = () => w.now;
   linear(w, 24.5);
   assertStringIncludes(
-    (await src.revalidate(JSON.stringify({ ...parsed, budget: 90 })))!,
+    (await src.revalidate(JSON.stringify({ ...parsed, budget: 90, raw: 90 })))!,
     "spadł z 90",
   );
   // Spadek mniejszy niż `zmiana` (5 pp) nie wycofuje.
   assertEquals(
     await src.revalidate(
-      JSON.stringify({ ...parsed, budget: parsed.budget + 4 }),
+      JSON.stringify({
+        ...parsed,
+        budget: parsed.budget + 4,
+        raw: parsed.raw + 4,
+      }),
     ),
     null,
   );
@@ -2393,4 +2596,42 @@ Deno.test("limity (cisza): bez okien i z pustą listą treść sygnału jak dawn
     assert(alfa.fields.okno.endsWith("ponad bufor 10 pp"));
     assert(!(await report(src)).includes("cisz"));
   }
+});
+
+Deno.test("limity (runda 4): wycofanie z wersją oznacza tylko zgłoszenie tej wersji; bez wersji – po treści", () => {
+  const src = new LimitsSource(config(), { secret: () => Promise.reject() });
+  const sig = {
+    identity: "tozsamosc-1",
+    at: 1000,
+    reset: 5000,
+    budget: 30,
+    scopes: ["alfa"],
+    epoch: 0,
+    detail: "[]",
+  };
+  const check = JSON.stringify({
+    window: "tydzien",
+    identity: sig.identity,
+    reset: sig.reset,
+    budget: sig.budget,
+    scopes: sig.scopes,
+    epoch: 0,
+    detail: sig.detail,
+  });
+  const cursor = (version?: number) => ({
+    signals: {
+      tydzien: { ...sig, ...(version !== undefined ? { version } : {}) },
+    },
+  });
+  type C = { signals: Record<string, { withdrawn?: true }> };
+  const of = (c: unknown) => (c as C).signals.tydzien.withdrawn;
+  // Nowsza wersja o tej samej treści zostaje.
+  assertEquals(of(src.withdraw(cursor(2000), check, 1000)), undefined);
+  assertEquals(of(src.withdraw(cursor(1000), check, 1000)), true);
+  // Dostawa sprzed wersjonowania (bez wersji): dopasowanie po treści.
+  assertEquals(of(src.withdraw(cursor(), check)), true);
+  assertEquals(
+    of(src.withdraw(cursor(), check.replace('"budget":30', '"budget":31'))),
+    undefined,
+  );
 });
