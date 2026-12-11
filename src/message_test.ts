@@ -2,7 +2,6 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   clean,
   formatMessage,
-  REST_CHARS,
   WAKE_CHARS,
   WAKE_ITEMS,
   WAKE_LIMIT,
