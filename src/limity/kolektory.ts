@@ -73,9 +73,22 @@ export function sourceProblem(code: unknown): string {
     : "błąd źródła (nieznany kod)";
 }
 
-/** Krótki token stanu z pliku cache (np. `ready`); inaczej `?`. */
-const token = (value: unknown) =>
-  typeof value === "string" && /^[a-z][a-z_-]{0,23}$/.test(value) ? value : "?";
+/** Stan dostawcy z pliku cache: tylko znane wartości kontraktu T3. */
+const PROVIDER_STATES: Record<string, string> = {
+  ready: "gotowy",
+  warning: "ostrzeżenie",
+  error: "błąd",
+  disabled: "wyłączony",
+};
+/** Powód niedostępności limitów w pliku cache: tylko znane wartości. */
+const UNAVAILABLE_REASONS: Record<string, string> = {
+  unsupported: "dostawca nie podaje limitów",
+  probeFailed: "nieudane sprawdzenie limitów",
+};
+
+/** Własny opis znanej wartości; wszystko inne → jeden ogólny opis. */
+const known = (map: Record<string, string>, value: unknown, other: string) =>
+  typeof value === "string" && Object.hasOwn(map, value) ? map[value] : other;
 
 const time = (value: unknown): number | null => {
   if (typeof value !== "string") return null;
@@ -156,11 +169,40 @@ export function mergeDuplicates(readings: Reading[]): Reading[] {
   return [...byRef.values()];
 }
 
+/**
+ * Migawka obcięta limitem rekordów nie jest wiarygodna: pominięty wpis mógł
+ * przeczyć temu, który przeczytaliśmy. Wszystkie jej odczyty są niewiarygodne
+ * (LIMIT NIEZNANY, bez dopisywania do historii).
+ */
+function truncated(readings: Reading[], why: string): Reading[] {
+  return readings.map((r) => ({
+    ...r,
+    stale: true,
+    problem: `migawka obcięta (${why}), dane niewiarygodne`,
+  }));
+}
+
 /** Okno z terminem resetu w przeszłości to stary odczyt, nie bieżący stan. */
 function pastReset(r: Reading, now: number): Reading {
   return r.resetsAt !== null && r.resetsAt <= now
     ? { ...r, stale: true, problem: r.problem ?? "termin resetu w przeszłości" }
     : r;
+}
+
+class DeadlineError extends Error {}
+
+/** Czeka na wynik najwyżej `ms`; potem odrzuca (sam odczyt może trwać dalej). */
+function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  if (ms <= 0) {
+    work.catch(() => {});
+    return Promise.reject(new DeadlineError());
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new DeadlineError()), ms);
+  });
+  work.catch(() => {});
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 export interface CacheDeps {
@@ -192,7 +234,7 @@ export function parseCacheFile(
   if (doc.enabled === false) {
     return { readings: [], line: `${provider}: wyłączony` };
   }
-  const status = token(doc.status);
+  const status = known(PROVIDER_STATES, doc.status, "stan nieznany");
   const limits = doc.usageLimits;
   if (!isObject(limits)) {
     return {
@@ -204,7 +246,7 @@ export function parseCacheFile(
     return {
       readings: [],
       line: `${provider}: ${status}, limity niedostępne (${
-        token(limits.unavailable.reason)
+        known(UNAVAILABLE_REASONS, limits.unavailable.reason, "inny powód")
       })`,
     };
   }
@@ -227,11 +269,13 @@ export function parseCacheFile(
       stale: false,
     }, now));
   }
-  const more = windows.length > MAX_WINDOWS
-    ? `, pominięto okien ponad ${MAX_WINDOWS}`
+  const cut = windows.length > MAX_WINDOWS;
+  const more = cut
+    ? `, pominięto okien ponad ${MAX_WINDOWS} (dane niewiarygodne)`
     : "";
+  const merged = mergeDuplicates(readings);
   return {
-    readings: mergeDuplicates(readings),
+    readings: cut ? truncated(merged, `ponad ${MAX_WINDOWS} okien`) : merged,
     line: names.length
       ? `${provider}: ${status}, okna: ${[...new Set(names)].join(", ")}${more}`
       : `${provider}: ${status}, brak okien limitów`,
@@ -266,7 +310,11 @@ export async function collectCache(
     }
   } catch (error) {
     result.error = `nie można odczytać katalogu cache (${
-      error instanceof Error ? token(error.name.toLowerCase()) : "błąd"
+      error instanceof Deno.errors.NotFound
+        ? "brak katalogu"
+        : error instanceof Deno.errors.PermissionDenied
+        ? "brak uprawnień"
+        : "błąd odczytu"
     })`;
     return result;
   }
@@ -276,24 +324,40 @@ export async function collectCache(
       `za dużo plików w katalogu cache (${providers.length}); czytam pierwsze ${MAX_FILES}`;
     providers.length = MAX_FILES;
   }
+  const overtime = `przekroczony czas pracy kolektora (${
+    CACHE_TIME_MS / 1000
+  } s); pominięto część plików`;
   for (const provider of providers) {
     if (clock() > deadline) {
-      result.error = `przekroczony czas pracy kolektora (${
-        CACHE_TIME_MS / 1000
-      } s); pominięto część plików`;
+      result.error = overtime;
       break;
     }
     let text: string;
     try {
-      text = await readText(`${c.dir}/${provider}.json`);
+      text = await withDeadline(
+        readText(`${c.dir}/${provider}.json`),
+        deadline - clock(),
+      );
       if (text.length > MAX_BYTES) throw new CollectorError("za duży plik");
     } catch (error) {
+      if (error instanceof DeadlineError || clock() > deadline) {
+        result.error = overtime;
+        break;
+      }
       result.discovered.push(
         `${provider}: ${
           error instanceof CollectorError ? "plik za duży" : "plik nieczytelny"
         }`,
       );
       continue;
+    }
+    // Limit obowiązuje także pojedynczy odczyt: wynik spóźnionego odrzucamy.
+    if (clock() > deadline) {
+      result.discovered.push(
+        `${provider}: odczyt po limicie czasu (pominięty)`,
+      );
+      result.error = overtime;
+      break;
     }
     const parsed = parseCacheFile(c.name, provider, text, now);
     result.readings.push(...parsed.readings);
@@ -322,8 +386,13 @@ export function parseUsageSnapshot(
   }
   const readings: Reading[] = [];
   const discovered: string[] = [];
-  if (doc.meters.length > MAX_METERS) {
-    discovered.push(`pominięto mierników ponad ${MAX_METERS}`);
+  let cut = doc.meters.length > MAX_METERS
+    ? `ponad ${MAX_METERS} mierników`
+    : undefined;
+  if (cut) {
+    discovered.push(
+      `pominięto mierników ponad ${MAX_METERS} (dane niewiarygodne)`,
+    );
   }
   for (const m of doc.meters.slice(0, MAX_METERS)) {
     if (!isObject(m) || typeof m.id !== "string" || !PROVIDER.test(m.id)) {
@@ -337,6 +406,9 @@ export function parseUsageSnapshot(
     // Czas pomiaru to `updatedAt` miernika, nie chwila odpowiedzi HTTP.
     const measuredAt = time(m.updatedAt);
     const windows = Array.isArray(m.windows) ? m.windows : [];
+    if (windows.length > MAX_WINDOWS) {
+      cut ??= `ponad ${MAX_WINDOWS} okien miernika`;
+    }
     const names: string[] = [];
     for (const w of windows.slice(0, MAX_WINDOWS)) {
       if (
@@ -364,7 +436,8 @@ export function parseUsageSnapshot(
       : `, pomiar ${Math.round((now - measuredAt) / 60_000)} min temu`;
     discovered.push(`${m.id}: ${kind}${age}${problem ? `; ${problem}` : ""}`);
   }
-  return { readings: mergeDuplicates(readings), discovered };
+  const merged = mergeDuplicates(readings);
+  return { readings: cut ? truncated(merged, cut) : merged, discovered };
 }
 
 /** Komunikat błędu kolektora usage: nigdy tekst odpowiedzi ani wyjątku. */

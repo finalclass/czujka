@@ -13,6 +13,8 @@ import {
   collectUsage,
   MAX_BYTES,
   MAX_FILES,
+  MAX_METERS,
+  MAX_WINDOWS,
   parseCacheFile,
   parseUsageSnapshot,
   readBounded,
@@ -129,6 +131,10 @@ interface World {
   respond?: () => Response;
   /** Ostatni nagłówek Authorization wysłany do usługi. */
   auth?: string | null;
+  /** Surowa treść pliku cache dostawcy (zamiast wygenerowanej). */
+  raw?: Record<string, string>;
+  /** Pola tożsamości konta w pliku cache dostawcy (domyślnie stałe). */
+  account?: Record<string, { auth?: object; fingerprint?: string }>;
 }
 
 function world(): World {
@@ -202,13 +208,19 @@ function source(w: World, o: SourceOptions = {}) {
             auth: { email: "nie-czytac@example.com" },
           }));
         }
+        if (w.raw?.[name] !== undefined) return Promise.resolve(w.raw[name]);
+        const account = w.account?.[name];
         return Promise.resolve(JSON.stringify({
           status: "ready",
           enabled: true,
-          auth: { email: "nie-czytac@example.com", workspaceId: "x" },
+          auth: account?.auth ??
+            { email: "nie-czytac@example.com", workspaceId: "x" },
           usageLimits: {
             checkedAt: new Date(w.cacheAt()).toISOString(),
             windows: windowsOf(w.cache[name] ?? {}, "id"),
+            ...(account?.fingerprint
+              ? { credentialFingerprint: account.fingerprint }
+              : {}),
           },
         }));
       },
@@ -442,13 +454,13 @@ Deno.test("limity kolektory: cache bez tożsamości konta, migawka usługi", () 
       }),
       T0,
     ).line,
-    "x: ready, limity niedostępne (?)",
+    "x: gotowy, limity niedostępne (nieudane sprawdzenie limitów)",
   );
   assertEquals(
     parseCacheFile("k", "x", JSON.stringify({ status: "ready" }), T0).line,
-    "x: ready, brak danych o limitach",
+    "x: gotowy, brak danych o limitach",
   );
-  // Status i powód z pliku przechodzą tylko jako krótki token.
+  // Status i powód z pliku: tylko zamknięta lista znanych wartości.
   assertEquals(
     parseCacheFile(
       "k",
@@ -456,7 +468,7 @@ Deno.test("limity kolektory: cache bez tożsamości konta, migawka usługi", () 
       JSON.stringify({ status: "Bearer tajne-haslo-123" }),
       T0,
     ).line,
-    "x: ?, brak danych o limitach",
+    "x: stan nieznany, brak danych o limitach",
   );
   const snap = parseUsageSnapshot("u", {
     version: 1,
@@ -677,6 +689,125 @@ Deno.test("limity kolektory (L1-13): limity bajtów, plików i czasu", async () 
   await assertRejects(() => readBounded(tmp, 1024), Error, "za duże dane");
   assertEquals((await readBounded(tmp, 4096)).length, 2048);
   await Deno.remove(tmp);
+});
+
+Deno.test("limity kolektory (L1-2, runda 2): krótki napis z pliku cache nie przechodzi do statusu", async () => {
+  const file = JSON.stringify({
+    status: "tajnyklucz",
+    usageLimits: { unavailable: { reason: "tajnehaslo", message: "x" } },
+  });
+  const line = parseCacheFile("k", "x", file, T0).line;
+  assertEquals(line, "x: stan nieznany, limity niedostępne (inny powód)");
+  const collected = await collectCache(
+    { name: "k", type: "cache", dir: "/atrapa" },
+    T0,
+    {
+      readDir: async function* () {
+        yield { name: "x.json", isFile: true };
+      },
+      readTextFile: () => Promise.resolve(file),
+    },
+  );
+  assert(!JSON.stringify(collected).includes("tajn"));
+  // Przez źródło: ani historia, ani status.
+  const w = world();
+  w.raw = { "dostawca-alfa": file };
+  const src = source(w);
+  await src.poll(undefined);
+  assert(!(await report(src)).includes("tajn"));
+});
+
+Deno.test("limity kolektory (L1-6, runda 2): sprzeczny wpis poza limitem rekordów – cała migawka niewiarygodna", () => {
+  const p = config().params;
+  const windows = [
+    { id: "weekly", usedPercent: 10, resetsAt: "2026-01-07T12:00:00Z" },
+    ...Array.from({ length: MAX_WINDOWS - 1 }, (_, i) => ({
+      id: `inne${i}`,
+      usedPercent: 1,
+      resetsAt: "2026-01-07T12:00:00Z",
+    })),
+    { id: "weekly", usedPercent: 95, resetsAt: "2026-01-07T12:00:00Z" },
+  ];
+  const parsed = parseCacheFile(
+    "k",
+    "d",
+    JSON.stringify({
+      status: "ready",
+      usageLimits: { checkedAt: new Date(T0).toISOString(), windows },
+    }),
+    T0,
+  );
+  const weekly = parsed.readings.filter((r) => r.ref === "k:d/weekly");
+  assertEquals(weekly.length, 1);
+  assert(parsed.readings.every((r) => r.stale));
+  const m = combine(weekly, T0, p);
+  assert(!m.ok);
+  assertStringIncludes(m.reason, "migawka obcięta");
+  assertEquals(forecast(undefined, [], m, T0, p).state, "nieznany");
+  assertStringIncludes(parsed.line, "dane niewiarygodne");
+  // Usługa: za dużo mierników albo okien jednego miernika.
+  const meter = (id: string, n = 1) => ({
+    id,
+    updatedAt: new Date(T0).toISOString(),
+    windows: Array.from({ length: n }, (_, i) => ({
+      label: i ? `w${i}` : "weekly",
+      usedPercent: 10,
+      resetsAt: null,
+    })),
+  });
+  const many = parseUsageSnapshot("u", {
+    version: 1,
+    meters: Array.from({ length: MAX_METERS + 1 }, (_, i) => meter(`m${i}`)),
+  }, T0);
+  assert(many.readings.length > 0 && many.readings.every((r) => r.stale));
+  const wide = parseUsageSnapshot("u", {
+    version: 1,
+    meters: [meter("alfa"), meter("beta", MAX_WINDOWS + 1)],
+  }, T0);
+  assert(wide.readings.every((r) => r.stale));
+  // Bez obcięcia: zwykłe, wiarygodne odczyty.
+  assert(
+    parseUsageSnapshot("u", { version: 1, meters: [meter("alfa")] }, T0)
+      .readings.every((r) => !r.stale),
+  );
+});
+
+Deno.test("limity kolektory (L1-13, runda 2): limit czasu obowiązuje pojedynczy odczyt", async () => {
+  const cache = { name: "k", type: "cache" as const, dir: "/atrapa" };
+  const okFile = JSON.stringify({
+    status: "ready",
+    usageLimits: {
+      checkedAt: new Date(T0).toISOString(),
+      windows: [{ id: "weekly", usedPercent: 5, resetsAt: null }],
+    },
+  });
+  const one = async function* () {
+    yield { name: "d.json", isFile: true };
+  };
+  // Jeden odczyt trwający 11 s przy limicie 10 s: wynik odrzucony.
+  let clock = 0;
+  const slow = await collectCache(cache, T0, {
+    readDir: one,
+    clock: () => clock,
+    readTextFile: () => {
+      clock += 11_000;
+      return Promise.resolve(okFile);
+    },
+  });
+  assertStringIncludes(slow.error!, "przekroczony czas pracy kolektora");
+  assertEquals(slow.readings, []);
+  // Odczyt, który wisi: przerwany po pozostałym czasie (zegar prawdziwy).
+  let now = 0;
+  const hung = await collectCache(cache, T0, {
+    readDir: one,
+    clock: () => now,
+    readTextFile: () => {
+      now = 10_000 - 20; // zostało 20 ms
+      return new Promise<string>(() => {});
+    },
+  });
+  assertStringIncludes(hung.error!, "przekroczony czas pracy kolektora");
+  assertEquals(hung.readings, []);
 });
 
 // ------------------------------------------------------------------ prognoza
