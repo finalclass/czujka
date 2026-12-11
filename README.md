@@ -551,8 +551,9 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   czujka w ogóle nie sprawdza źródła.
 - `status` pokazuje okna, czy cisza trwa i do kiedy oraz kiedy następna;
   `czujka-botow test <plik> --cisza-na 2027-03-26` pokazuje granice okien od
-  podanej daty (`RRRR-MM-DD` albo `RRRR-MM-DDTHH:MM`, w strefie pierwszego okna)
-  przez 8 dni, niczego nie wysyłając.
+  podanej daty (`RRRR-MM-DD` albo `RRRR-MM-DDTHH:MM`, w strefie pierwszego okna;
+  z `Z` albo przesunięciem, np. `+01:00`, w tej strefie) przez 8 dni, niczego
+  nie wysyłając.
 
 ## Polecenia
 
@@ -565,7 +566,8 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, pasujące linie
   pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi i nie
   zmienia stanu. Okna ciszy go nie wstrzymują, ale pokazuje ich stan teraz (czy
-  cisza trwa i do kiedy, kiedy następna).
+  cisza trwa i do kiedy, kiedy następna); poza oknem uwzględnia też
+  `[czujka.cisza]`.
 - `czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka
   NAZWA]`
   – granice okien ciszy (`okno_ciszy`) przez 8 dni od podanej daty, bez

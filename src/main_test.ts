@@ -394,7 +394,16 @@ sciezka = "zadania.md"
   );
   // C1-11: niemożliwa godzina to błąd, nie „poza ciszą” z kodem 0.
   for (
-    const bad of ["2026-12-11T99:99", "2026-12-11T24:00", "2026-12-11T18:60"]
+    const bad of [
+      "2026-12-11T99:99",
+      "2026-12-11T24:00",
+      "2026-12-11T18:60",
+      // C1-11, runda 2: także z `Z` i przesunięciem strefy.
+      "2026-12-11T24:00Z",
+      "2026-12-11T23:60Z",
+      "2026-12-11T10:00:60Z",
+      "2026-12-11T10:00+24:00",
+    ]
   ) {
     await assertRejects(
       () =>
@@ -405,6 +414,28 @@ sciezka = "zadania.md"
       "nie ma takiej godziny",
     );
   }
+  await assertRejects(
+    () =>
+      captured(() =>
+        withEnv(
+          env,
+          () => main(["test", file, "--cisza-na", "2026-02-30T10:00Z"]),
+        )
+      ),
+    Error,
+    "nie ma takiej daty",
+  );
+  run = await captured(() =>
+    withEnv(
+      env,
+      () => main(["test", file, "--cisza-na", "2026-12-11T20:00+01:00"]),
+    )
+  );
+  assertEquals(run.code, 0);
+  assertStringIncludes(
+    run.out,
+    "2026-12-11 19:00 (UTC): cisza do 2026-12-12 20:00 (UTC)",
+  );
   // C1-11: zwykły test pokazuje stan okien (trwa cisza albo nie, następna).
   run = await captured(() => withEnv(env, () => main(["test", file])));
   assertEquals(run.code, 0, run.out);
@@ -421,4 +452,59 @@ sciezka = "zadania.md"
   );
   assertStringIncludes(run.out, "okna ciszy: pt 18:00 → sb 20:00 (UTC)");
   assertStringIncludes(run.out, "następna cisza: ");
+});
+
+Deno.test("test (C2-3): poza oknem ciszy, ale w ciszy czujki – nie „budziłby od razu”", async () => {
+  const root = await Deno.makeTempDir();
+  const bot = `${root}/boty/alfa`;
+  await Deno.mkdir(bot, { recursive: true });
+  await Deno.mkdir(`${root}/dane`);
+  await Deno.writeTextFile(`${bot}/zadania.md`, "- [ ] zadanie\n");
+  const now = new Date();
+  const two = (n: number) => String(n).padStart(2, "0");
+  // Okno ciszy za trzy dni, godziny aktywności za 12 h: teraz poza oknem,
+  // ale poza godzinami aktywności.
+  const day = ["nd", "pn", "wt", "sr", "cz", "pt", "sb"][
+    (now.getUTCDay() + 3) % 7
+  ];
+  const active = (now.getUTCHours() + 12) % 24;
+  const text = (quiet: string) =>
+    `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "${day}", godzina = "10:00" }
+do = { dzien = "${day}", godzina = "11:00" }
+
+[[czujka]]
+nazwa = "zadania"
+watek = "bot-alfa"
+co = "5m"
+strefa = "UTC"
+${quiet}
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "zadania.md"
+`;
+  const env = {
+    CZUJKA_JEDNOSTKA: `${root}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${root}/config.ts`,
+    CZUJKA_BOTY: `${root}/boty`,
+    CZUJKA_DANE: `${root}/dane`,
+  };
+  const file = `${bot}/czujki.toml`;
+  await Deno.writeTextFile(
+    file,
+    text(`[czujka.cisza]\ngodziny = "${two(active)}:00-${two(active)}:30"\n`),
+  );
+  let run = await captured(() => withEnv(env, () => main(["test", file])));
+  assertEquals(run.code, 0, run.out);
+  assert(!run.out.includes("demon budziłby od razu"), run.out);
+  assertStringIncludes(
+    run.out,
+    "teraz poza oknem ciszy, ale trwa cisza czujki",
+  );
+  // Bez [czujka.cisza]: poza oknem demon budziłby od razu.
+  await Deno.writeTextFile(file, text(""));
+  run = await captured(() => withEnv(env, () => main(["test", file])));
+  assertEquals(run.code, 0, run.out);
+  assertStringIncludes(run.out, "teraz poza ciszą: demon budziłby od razu");
 });

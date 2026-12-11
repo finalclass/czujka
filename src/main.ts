@@ -115,6 +115,19 @@ function planLines(watch: Watch, now = Date.now()): string[] {
   return lines;
 }
 
+/**
+ * Stan teraz, poza oknem ciszy: demon budziłby od razu, chyba że trwa cisza
+ * czujki (`[czujka.cisza]`, godziny aktywności albo szabat).
+ */
+function nowLine(watch: Watch, now: number): string {
+  const quiet = watch.quiet ? quietState(watch.quiet, now) : null;
+  if (!quiet) return "  teraz poza ciszą: demon budziłby od razu";
+  const until = quiet.unknown
+    ? "nieznanej chwili"
+    : formatLocal(quiet.until, watch.quiet!.zone);
+  return `  teraz poza oknem ciszy, ale trwa cisza czujki (${quiet.reason}) do ${until}: demon nie budziłby do jej końca`;
+}
+
 /** Okna ciszy czujki: czy cisza trwa, do kiedy i kiedy zaczyna się następna. */
 function pauseLines(watch: Watch, now: number): string[] {
   if (!watch.pauses?.length) return [];
@@ -142,22 +155,29 @@ function pauseLines(watch: Watch, now: number): string[] {
  * chwila (`RRRR-MM-DDTHH:MM`, też w tej strefie, chyba że ma strefę lub `Z`).
  */
 function pauseDate(text: string, zone: string): number {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(text);
-  if (m) {
-    if (m[4] !== undefined && (+m[4] > 23 || +m[5] > 59)) {
-      throw new Error(`--cisza-na: nie ma takiej godziny: ${text}`);
-    }
-    const date = localParts(Date.UTC(+m[1], +m[2] - 1, +m[3], 12), "UTC");
-    if (date.month !== +m[2] || date.day !== +m[3]) {
-      throw new Error(`--cisza-na: nie ma takiej daty: ${text}`);
-    }
-    return zonedTime(date, m[4] ? +m[4] * 60 + +m[5] : 0, zone);
-  }
-  const t = Date.parse(text);
-  if (Number.isNaN(t)) {
+  // Godzina (i strefa) sprawdzana także z `Z` albo przesunięciem: `Date.parse`
+  // przyjmuje np. 24:00 jako północ następnego dnia.
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-](\d{2}):(\d{2}))?)?$/
+      .exec(text);
+  if (!m || (m[6] !== undefined && m[7] === undefined)) {
     throw new Error("--cisza-na: data RRRR-MM-DD albo RRRR-MM-DDTHH:MM");
   }
-  return t;
+  if (
+    m[4] !== undefined &&
+    (+m[4] > 23 || +m[5] > 59 || +(m[6] ?? 0) > 59 ||
+      +(m[8] ?? 0) > 23 || +(m[9] ?? 0) > 59)
+  ) {
+    throw new Error(`--cisza-na: nie ma takiej godziny: ${text}`);
+  }
+  const date = localParts(Date.UTC(+m[1], +m[2] - 1, +m[3], 12), "UTC");
+  if (date.month !== +m[2] || date.day !== +m[3]) {
+    throw new Error(`--cisza-na: nie ma takiej daty: ${text}`);
+  }
+  if (m[7] === undefined) {
+    return zonedTime(date, m[4] ? +m[4] * 60 + +m[5] : 0, zone);
+  }
+  return Date.parse(text);
 }
 
 /** Granice okien ciszy od podanej chwili przez 8 dni; bez wysyłki. */
@@ -421,9 +441,10 @@ async function test(args: string[]): Promise<number> {
     );
     // Stan okien teraz: test ich nie respektuje, ale pokazuje, co zrobiłby demon.
     if (watch.pauses?.length) {
-      const lines = pauseLines(watch, Date.now());
+      const now = Date.now();
+      const lines = pauseLines(watch, now);
       if (!lines.some((l) => l.includes("TRWA CISZA"))) {
-        lines.splice(1, 0, "  teraz poza ciszą: demon budziłby od razu");
+        lines.splice(1, 0, nowLine(watch, now));
       }
       for (const line of lines) console.log(line);
     }
