@@ -510,3 +510,58 @@ sciezka = "zadania.md"
   assertEquals(run.code, 0, run.out);
   assertStringIncludes(run.out, "teraz poza ciszą: demon budziłby od razu");
 });
+
+Deno.test("test (C2-3, runda 3): w oknie ciszy, w trakcie ciszy czujki – nie „zbiera zdarzenia”, wyjście po obu", async () => {
+  const root = await Deno.makeTempDir();
+  const bot = `${root}/boty/alfa`;
+  await Deno.mkdir(bot, { recursive: true });
+  await Deno.mkdir(`${root}/dane`);
+  await Deno.writeTextFile(`${bot}/zadania.md`, "- [ ] zadanie\n");
+  const now = new Date();
+  const two = (n: number) => String(n).padStart(2, "0");
+  const days = ["nd", "pn", "wt", "sr", "cz", "pt", "sb"];
+  // Okno ciszy: cały dzisiejszy dzień (UTC). Godziny aktywności za ok. 12 h
+  // (nigdy o północy): teraz cisza czujki, a po końcu okna jeszcze trwa.
+  const active = (now.getUTCHours() + 12) % 24 || 1;
+  const tomorrow = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1),
+  );
+  const env = {
+    CZUJKA_JEDNOSTKA: `${root}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${root}/config.ts`,
+    CZUJKA_BOTY: `${root}/boty`,
+    CZUJKA_DANE: `${root}/dane`,
+  };
+  const file = `${bot}/czujki.toml`;
+  await Deno.writeTextFile(
+    file,
+    `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "${days[now.getUTCDay()]}", godzina = "00:00" }
+do = { dzien = "${days[tomorrow.getUTCDay()]}", godzina = "00:00" }
+
+[[czujka]]
+nazwa = "zadania"
+watek = "bot-alfa"
+co = "5m"
+strefa = "UTC"
+[czujka.cisza]
+godziny = "${two(active)}:00-${two(active)}:30"
+[czujka.zrodlo]
+typ = "plik"
+sciezka = "zadania.md"
+`,
+  );
+  const run = await captured(() => withEnv(env, () => main(["test", file])));
+  assertEquals(run.code, 0, run.out);
+  assertStringIncludes(run.out, "TRWA CISZA do ");
+  assert(!run.out.includes("zbiera zdarzenia"), run.out);
+  assert(!run.out.includes("wybudzenia wyjdą po oknie;"), run.out);
+  assertStringIncludes(run.out, "nie sprawdza źródła (cisza czujki: ");
+  assertStringIncludes(
+    run.out,
+    `wybudzenia wyjdą najwcześniej ${tomorrow.toISOString().slice(0, 10)} ${
+      two(active)
+    }:00 (UTC) (po oknie i ciszy czujki)`,
+  );
+});

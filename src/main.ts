@@ -135,10 +135,27 @@ function pauseLines(watch: Watch, now: number): string[] {
   const lines = [`  okna ciszy: ${describePauses(watch.pauses)}`];
   const current = pausedAt(watch.pauses, now);
   if (current) {
+    // Cisza czujki (`[czujka.cisza]`) obowiązuje także w oknie: gdy trwa,
+    // czujka nie sprawdza źródła; wybudzenia wychodzą dopiero, gdy minie i
+    // okno, i cisza czujki.
+    const quiet = watch.quiet ? quietState(watch.quiet, now) : null;
+    const doing = quiet
+      ? `nie sprawdza źródła (cisza czujki: ${quiet.reason}, do ${
+        quiet.unknown
+          ? "nieznanej chwili"
+          : formatLocal(quiet.until, watch.quiet!.zone)
+      }) i nie budzi`
+      : "zbiera zdarzenia, nie budzi";
+    const out = wakeFrom(watch, current.end);
+    const after = out === current.end
+      ? "wybudzenia wyjdą po oknie"
+      : out === null
+      ? "wybudzenia wyjdą po oknie i ciszy czujki (chwila nieznana)"
+      : `wybudzenia wyjdą najwcześniej ${
+        formatLocal(out, zone)
+      } (po oknie i ciszy czujki)`;
     lines.push(
-      `  TRWA CISZA do ${
-        formatLocal(current.end, zone)
-      }: zbiera zdarzenia, nie budzi; wybudzenia wyjdą po oknie`,
+      `  TRWA CISZA do ${formatLocal(current.end, zone)}: ${doing}; ${after}`,
     );
   }
   const next = nextPause(watch.pauses, current ? current.end : now);
@@ -148,6 +165,27 @@ function pauseLines(watch: Watch, now: number): string[] {
       : "  następna cisza: brak w ciągu 15 dni",
   );
   return lines;
+}
+
+/**
+ * Pierwsza chwila od `from`, w której nie trwa ani okno ciszy, ani cisza
+ * czujki; `null`, gdy końca ciszy czujki nie da się przewidzieć albo granice
+ * nie kończą się w rozsądnej liczbie kroków.
+ */
+function wakeFrom(watch: Watch, from: number): number | null {
+  let t = from;
+  for (let i = 0; i < 20; i++) {
+    const pause = pausedAt(watch.pauses, t);
+    if (pause) {
+      t = pause.end;
+      continue;
+    }
+    const quiet = watch.quiet ? quietState(watch.quiet, t) : null;
+    if (!quiet) return t;
+    if (quiet.unknown) return null;
+    t = quiet.until;
+  }
+  return null;
 }
 
 /**
