@@ -291,7 +291,33 @@ interface Check {
   epoch?: number;
   /** Zakresy z modelami, hostami i pracami (brak – dostawa sprzed tej zmiany). */
   detail?: string;
+  /**
+   * Każde okno zgłoszenia (budżet i ograniczenia zgłoszonych zakresów):
+   * tożsamość, licznik konta, reset i zapas w pp. Brak – dostawa sprzed tej
+   * kontroli (wycofywana przy wysyłce).
+   */
+  windows?: Record<string, CheckWindow>;
 }
+
+interface CheckWindow {
+  identity: string;
+  epoch: number;
+  reset: number;
+  reserve: number;
+}
+
+function parseCheckWindow(w: unknown): w is CheckWindow {
+  const x = w as CheckWindow;
+  return typeof x === "object" && x !== null &&
+    typeof x.identity === "string" && finite(x.epoch) && finite(x.reset) &&
+    finite(x.reserve);
+}
+
+/** Zapas okna w pp (bez zaokrąglenia w górę), jak budżet zgłoszenia. */
+const reserveOf = (w: WindowAssessment): number | undefined => {
+  const r = w.result.reserveRaw ?? w.result.reserve;
+  return r === undefined ? undefined : Math.floor(r);
+};
 
 /**
  * Treść zgłoszenia poza budżetem: zakresy z modelami, hostami i typami prac
@@ -315,7 +341,11 @@ function parseCheck(text: string): Check | null {
         finite(c.reset) && finite(c.budget) && Array.isArray(c.scopes) &&
         c.scopes.every((x: unknown) => typeof x === "string") &&
         (c.epoch === undefined || finite(c.epoch)) &&
-        (c.detail === undefined || typeof c.detail === "string")
+        (c.detail === undefined || typeof c.detail === "string") &&
+        (c.windows === undefined ||
+          (typeof c.windows === "object" && c.windows !== null &&
+            !Array.isArray(c.windows) &&
+            Object.values(c.windows).every(parseCheckWindow)))
       ? c
       : null;
   } catch {
@@ -516,7 +546,12 @@ export class LimitsSource implements Source {
     return Math.min(now + this.config.params.validityMs, ...resets);
   }
 
-  private item(o: Opportunity, now: number, epoch: number): Item {
+  private item(
+    o: Opportunity,
+    now: number,
+    history: History,
+  ): Item {
+    const epoch = this.epoch(history, o.window.window.name);
     const p = this.config.params;
     const w = o.window;
     const r = w.result;
@@ -554,6 +589,17 @@ export class LimitsSource implements Source {
       scopes: o.pools.map((a) => a.pool.name),
       epoch,
       detail: scopeDetail(o.pools),
+      windows: Object.fromEntries(
+        [w, ...o.pools.flatMap((a) => a.constraints)].map((x) => [
+          x.window.name,
+          {
+            identity: x.window.identity,
+            epoch: this.epoch(history, x.window.name),
+            reset: x.result.reset!,
+            reserve: x === w ? o.budget : reserveOf(x)!,
+          },
+        ]),
+      ),
     };
     return {
       ref: `okno ${w.window.name} (reset ${
@@ -613,7 +659,7 @@ export class LimitsSource implements Source {
       const key = o.window.window.name;
       const epoch = this.epoch(history, key);
       if (!this.fresh(o, next.signals[key], now, epoch)) continue;
-      items.push(this.item(o, now, epoch));
+      items.push(this.item(o, now, history));
       next.signals[key] = {
         identity: o.window.window.identity,
         at: now,
@@ -660,6 +706,34 @@ export class LimitsSource implements Source {
     if ((check.epoch ?? 0) !== this.epoch(history, check.window)) {
       return `zmieniło się konto okna ${check.window}`;
     }
+    // Każde okno zgłoszenia (budżet i ograniczenia): źródło, konto i reset
+    // muszą się zgadzać, a zapas ograniczenia nie może istotnie spaść.
+    if (!check.windows) return "dane sygnału sprzed kontroli ograniczeń";
+    for (const [name, c] of Object.entries(check.windows)) {
+      const x = windows.get(name);
+      if (!x || x.window.identity !== c.identity) {
+        return `zmieniło się źródło okna ${name}`;
+      }
+      if (c.epoch !== this.epoch(history, name)) {
+        return `zmieniło się konto okna ${name}`;
+      }
+      if (!x.result.ok) {
+        return name === check.window
+          ? `okno ${name} nie ma już nadwyżki (${x.result.reason})`
+          : `ograniczenie ${name}: ${x.result.reason}`;
+      }
+      if (
+        x.result.reset === undefined ||
+        Math.abs(x.result.reset - c.reset) > RESET_TOLERANCE_MS
+      ) return `zmienił się termin resetu okna ${name}`;
+      if (name === check.window) continue;
+      const left = reserveOf(x);
+      if (left === undefined || c.reserve - left >= this.config.params.change) {
+        return `zapas ograniczenia ${name} spadł z ${c.reserve} do ${
+          left ?? "nieznanego"
+        } pp`;
+      }
+    }
     const o = found.find((x) => x.window.window.name === check.window);
     if (!o) {
       return `okno ${check.window} nie ma już nadwyżki (${
@@ -695,9 +769,7 @@ export class LimitsSource implements Source {
     const { readings, now } = await this.gather(history);
     const { windows, pools, found } = this.assess(history, readings, now);
     return {
-      items: found.map((o) =>
-        this.item(o, now, this.epoch(history, o.window.window.name))
-      ),
+      items: found.map((o) => this.item(o, now, history)),
       lines: [
         ...this.collectorLines(history, now),
         ...statusLines(windows, pools, now),

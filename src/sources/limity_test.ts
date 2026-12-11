@@ -1554,6 +1554,56 @@ Deno.test("limity (L1-11): przecięcie krótkiego i długiego okna, ważność d
   assertEquals(alfa.expires, T0 + 26 * HOUR);
 });
 
+Deno.test("limity (L3-1): ponowna ocena sprawdza konto, reset i zapas każdego ograniczenia", async () => {
+  // Ograniczenie z innego konta niż budżet: zmiana konta ograniczenia nie
+  // dotyka okna budżetu.
+  const cfg = CONFIG.replace(
+    'pomiary = ["host-a:dostawca-beta/5h"]',
+    'pomiary = ["host-a:dostawca-delta/5h"]',
+  );
+  const cases: [string, string | null][] = [
+    ["bez zmian", null],
+    ["konto i reset", "zmieniło się konto okna beta-5h"],
+    ["reset", "zmienił się termin resetu okna beta-5h"],
+    ["zapas", "zapas ograniczenia beta-5h spadł z 80 do 30 pp"],
+  ];
+  for (const [variant, expected] of cases) {
+    const w = world();
+    w.account = { "dostawca-delta": { fingerprint: "odcisk-pierwszy" } };
+    const src = source(w, { config: cfg });
+    let used = 10;
+    let reset = T0 + 40 * HOUR;
+    const set = (h: number) => {
+      linear(w, h);
+      w.cache["dostawca-beta"] = { weekly: [10 + 0.4 * h, RESET] };
+      w.cache["dostawca-delta"] = { "5h": [used, reset] };
+    };
+    const first = await run(w, src, 0, 25.5, set);
+    const beta = first.items.flat().find((i) => win(i) === "beta-tydzien")!;
+    assertStringIncludes(
+      beta.fields["zakres beta"],
+      "beta-5h zużyte 10%, najwyżej 80 pp ponad bufor",
+    );
+    if (variant !== "bez zmian") used = 60;
+    if (variant === "konto i reset") {
+      w.account["dostawca-delta"] = { fingerprint: "odcisk-drugi" };
+    }
+    if (variant === "konto i reset" || variant === "reset") reset += HOUR;
+    if (variant === "reset") used = 10;
+    // Trzy próbki po zmianie: ograniczenie znów ma ocenę.
+    await run(w, src, 26, 27, set, first.cursor);
+    assertEquals(await src.revalidate(beta.check!), expected, variant);
+    if (variant === "bez zmian") {
+      // Dostawa sprzed tej kontroli (bez danych okien) jest wycofywana.
+      const { windows: _, ...old } = JSON.parse(beta.check!);
+      assertEquals(
+        await src.revalidate(JSON.stringify(old)),
+        "dane sygnału sprzed kontroli ograniczeń",
+      );
+    }
+  }
+});
+
 Deno.test("limity (L1-9): zmiana źródła okna = zimny start historii i deduplikacji", async () => {
   const dir = await Deno.makeTempDir();
   const w = world();
