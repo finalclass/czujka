@@ -237,3 +237,17 @@ Deno.test("łańcuch: uwaga o niepełnej treści także przy pozytywnej ocenie i
   const none = await runChain([], incomplete);
   assert(none.verdicts.some((v) => v.note?.includes("treść niepełna")));
 });
+
+Deno.test("łańcuch: wyjątek filtra przy niepełnej treści nie gubi uwagi o niej", async () => {
+  const throwing = {
+    cost: 1,
+    check: () => Promise.reject(new Error("zepsuty")),
+  };
+  const r = await runChain([throwing], {
+    ...item(1, "x", "y"),
+    incomplete: true,
+  });
+  assert(r.pass);
+  assert(r.verdicts.some((v) => v.label === "błąd filtra"));
+  assert(r.verdicts.some((v) => v.note?.includes("treść niepełna")));
+});
