@@ -1,6 +1,12 @@
 /** Pętla demona: wczytuje pliki botów, uruchamia należne czujki, doręcza wybudzenia. */
 import { type Deps, parseBotFile, type Watch } from "./config.ts";
-import { nextSlot, quietState } from "./czas.ts";
+import {
+  formatLocal,
+  nextSlot,
+  QUIET_RECHECK_MS,
+  type QuietState,
+  quietState,
+} from "./czas.ts";
 import { runChain } from "./filters/filter.ts";
 import { digest } from "./hash.ts";
 import { formatMessage, type Match } from "./message.ts";
@@ -122,6 +128,8 @@ export class Daemon {
   private listed = false;
   private readonly running = new Map<string, Promise<void>>();
   private delivering: Promise<void> | undefined;
+  /** Czujki z zapisanym w dzienniku kłopotem z ciszą (rodzaj kłopotu). */
+  private readonly quietNotes = new Map<string, string>();
   /** Wybudzenia już trwale zapisane; tylko te wolno wysyłać. */
   private readonly durable = new Set<string>();
   private lastBeat = 0;
@@ -362,11 +370,22 @@ export class Daemon {
     }
   }
 
-  /** Termin kolejnego przebiegu po udanym przebiegu w chwili `now`. */
+  /**
+   * Termin kolejnego przebiegu po przebiegu w chwili `now`. Nigdy nie rzuca:
+   * gdy harmonogramu nie da się obliczyć, kolejna próba za kwadrans.
+   */
   private nextRun(watch: Watch, now: number): number {
-    return watch.schedule
-      ? nextSlot(watch.schedule, now)
-      : now + watch.intervalMs;
+    if (!watch.schedule) return now + watch.intervalMs;
+    try {
+      return nextSlot(watch.schedule, now);
+    } catch (error) {
+      this.log(
+        `${watch.id}: nie wyznaczono terminu wg harmonogramu (${
+          message(error)
+        }); kolejna próba za ${QUIET_RECHECK_MS / 60_000} min`,
+      );
+      return now + QUIET_RECHECK_MS;
+    }
   }
 
   /**
@@ -380,32 +399,71 @@ export class Daemon {
     const now = this.now();
     let changed = false;
     for (const watch of this.watches()) {
-      const ws = this.state.watches[watch.id];
-      if (!ws) {
-        if (!watch.schedule || watch.source.startsNow) continue;
-        this.state.watches[watch.id] = {
-          cursor: null,
-          next: this.nextRun(watch, now),
-          failures: 0,
-          plan: watch.plan,
-        };
-        changed = true;
-        continue;
+      try {
+        if (this.plan(watch, now)) changed = true;
+      } catch (error) {
+        this.log(`${watch.id}: nie ustalono planu: ${message(error)}`);
       }
-      if (ws.plan === watch.plan || this.running.has(watch.id)) continue;
-      this.state.watches[watch.id] = {
-        ...ws,
-        next: Math.min(ws.next, this.nextRun(watch, now)),
-        plan: watch.plan,
-      };
-      changed = true;
     }
     return changed;
   }
 
-  /** Koniec ciszy czujki albo `null`, gdy wolno sprawdzać i budzić. */
-  quietUntil(watch: Watch, now = this.now()) {
-    return watch.quiet ? quietState(watch.quiet, now) : null;
+  private plan(watch: Watch, now: number): boolean {
+    const ws = this.state.watches[watch.id];
+    if (!ws) {
+      if (!watch.schedule || watch.source.startsNow) return false;
+      this.state.watches[watch.id] = {
+        cursor: null,
+        next: this.nextRun(watch, now),
+        failures: 0,
+        plan: watch.plan,
+      };
+      return true;
+    }
+    if (ws.plan === watch.plan || this.running.has(watch.id)) return false;
+    this.state.watches[watch.id] = {
+      ...ws,
+      next: Math.min(ws.next, this.nextRun(watch, now)),
+      plan: watch.plan,
+    };
+    return true;
+  }
+
+  /**
+   * Koniec ciszy czujki albo `null`, gdy wolno sprawdzać i budzić. Nigdy nie
+   * rzuca; cisza bez przewidywalnego końca i błąd obliczeń trafiają do
+   * dziennika raz na zmianę stanu.
+   */
+  quietUntil(watch: Watch, now = this.now()): QuietState | null {
+    if (!watch.quiet) return null;
+    let state: QuietState | null;
+    try {
+      state = quietState(watch.quiet, now);
+    } catch (error) {
+      // W wątpliwości czujka działa jak bez ciszy: lepiej obudzić niż zgubić.
+      this.noteQuiet(
+        watch.id,
+        `nie obliczono ciszy (${message(error)}); czujka działa jak bez ciszy`,
+      );
+      return null;
+    }
+    if (state?.unknown) {
+      this.noteQuiet(
+        watch.id,
+        `cisza (${state.reason}) bez przewidywalnego końca; czujka sprawdza ją ponownie co ${
+          QUIET_RECHECK_MS / 60_000
+        } min (najbliżej ${formatLocal(state.until, watch.quiet.zone)})`,
+        "unknown",
+      );
+    } else this.quietNotes.delete(watch.id);
+    return state;
+  }
+
+  /** Wpis w dzienniku o kłopocie z ciszą, raz na rodzaj kłopotu. */
+  private noteQuiet(id: string, text: string, kind = "error"): void {
+    if (this.quietNotes.get(id) === kind) return;
+    this.quietNotes.set(id, kind);
+    this.log(`${id}: ${text}`);
   }
 
   /** Usuwa stan i wybudzenia czujek, których na pewno już nie ma. */
@@ -436,20 +494,50 @@ export class Daemon {
     return changed;
   }
 
+  /** Uruchamia należne przebiegi; błąd jednej czujki nie zatrzymuje pozostałych. */
   startDue(): void {
     const now = this.now();
     for (const watch of this.watches()) {
-      if (this.running.has(watch.id)) continue;
-      const ws = this.state.watches[watch.id];
-      if (ws && ws.next > now) continue;
-      // W ciszy nie sprawdza; zaległy przebieg wykona się raz, po ciszy.
-      if (this.quietUntil(watch, now)) continue;
-      const task = this.runWatch(watch).finally(() =>
-        this.running.delete(watch.id)
-      );
-      this.running.set(watch.id, task);
+      try {
+        this.startWatch(watch, now);
+      } catch (error) {
+        this.log(`${watch.id}: pominięto w tym cyklu: ${message(error)}`);
+      }
     }
     this.kick();
+  }
+
+  private startWatch(watch: Watch, now: number): void {
+    if (this.running.has(watch.id)) return;
+    const ws = this.state.watches[watch.id];
+    if (ws && ws.next > now) return;
+    // W ciszy nie sprawdza; zaległy przebieg wykona się raz, po ciszy.
+    if (this.quietUntil(watch, now)) return;
+    const task = this.runWatch(watch)
+      .catch((error) => this.unexpected(watch, error))
+      .finally(() => this.running.delete(watch.id));
+    this.running.set(watch.id, task);
+  }
+
+  /**
+   * Nieprzewidziany błąd przebiegu (poza źródłem i filtrami): wpis w dzienniku
+   * i ponowna próba po przerwie, kursor bez zmian.
+   */
+  private unexpected(watch: Watch, error: unknown): void {
+    const ws = this.state.watches[watch.id] ??
+      { cursor: null, next: 0, failures: 0 };
+    const failures = ws.failures + 1;
+    this.state.watches[watch.id] = {
+      ...ws,
+      failures,
+      error: `błąd czujki: ${message(error)}`,
+      next: this.now() + backoff(failures),
+    };
+    this.log(
+      `${watch.id}: nieoczekiwany błąd przebiegu (${failures}. z rzędu): ${
+        message(error)
+      }`,
+    );
   }
 
   /** Doręcza należne wybudzenia, jeśli doręczanie już nie trwa. */
@@ -514,6 +602,9 @@ export class Daemon {
   private async runWatch(watch: Watch): Promise<void> {
     const ws: WatchState = this.state.watches[watch.id] ??
       { cursor: null, next: 0, failures: 0 };
+    // Termin wg harmonogramu liczony od chwili odczytu źródła: termin, który
+    // minął w trakcie długiego przebiegu, wykona się raz, zaraz po nim.
+    const started = this.now();
     let result: PollResult;
     const matches: Match[] = [];
     try {
@@ -558,7 +649,7 @@ export class Daemon {
         ? this.now() + backoff(failures)
         : result.more
         ? this.now() + this.tickMs
-        : this.nextRun(watch, this.now()),
+        : this.nextRun(watch, watch.schedule ? started : this.now()),
       failures,
       plan: watch.plan,
     };
@@ -608,13 +699,13 @@ export class Daemon {
       // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
       // wysyłamy na cel z pamięci).
       if (!this.listed) break;
-      // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
-      const before = this.current(delivery.watch);
-      if (before && this.quietUntil(before)) continue;
-      if (!(await this.fresh(botOf(delivery.watch)))) continue;
-      const watch = this.current(delivery.watch);
-      if (!watch || this.quietUntil(watch)) continue;
       try {
+        // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
+        const before = this.current(delivery.watch);
+        if (before && this.quietUntil(before)) continue;
+        if (!(await this.fresh(botOf(delivery.watch)))) continue;
+        const watch = this.current(delivery.watch);
+        if (!watch || this.quietUntil(watch)) continue;
         await this.options.wake(watch.thread, redact(delivery.text));
         this.state.deliveries = this.state.deliveries.filter((d) =>
           d.id !== delivery.id

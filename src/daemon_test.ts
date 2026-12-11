@@ -1198,6 +1198,68 @@ Deno.test("demon: stan sprzed harmonogramów (bez pola plan) wczytany bez utraty
   assert(!env.woken[0].text.includes("UID 1\n"));
 });
 
+Deno.test("demon: termin minięty w trakcie długiego przebiegu wykonuje się raz (R1-3)", async () => {
+  const env = await setup();
+  const d = await timed(
+    env,
+    `strefa = "UTC"\no = ["09:00", "09:05"]`,
+    "",
+    "2026-12-10T08:00:00Z",
+  );
+  const ws = () => d.state.watches["alfa/maile"];
+  env.server.add(1, mail({}));
+  env.clock.now = iso("2026-12-10T09:00:00Z");
+  // Przebieg o 09:00 kończy się o 09:15, po terminie 09:05.
+  env.gate.reached = () => {
+    env.clock.now = iso("2026-12-10T09:15:00Z");
+  };
+  await d.tick();
+  env.gate.reached = undefined;
+  assertEquals(env.woken.length, 1);
+  assertEquals(ws().next, iso("2026-12-10T09:05:00Z"));
+  env.server.add(2, mail({}));
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[1].text, "UID 2");
+  assertEquals(ws().next, iso("2026-12-11T09:00:00Z"));
+});
+
+Deno.test("demon: błąd czasu jednej czujki nie zatrzymuje pozostałych (R1-1)", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-10T10:00:00Z");
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    TIMED(
+      `strefa = "UTC"\no = ["07:00"]`,
+      `[czujka.cisza]\ngodziny = "06:00-22:00"`,
+    ),
+  );
+  await Deno.writeTextFile(
+    `${env.bots}/beta/czujki.toml`,
+    FILE("maile", "bot-beta"),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  // Zepsuta strefa (np. po zmianie danych stref w systemie): każde obliczenie
+  // czasu tej czujki rzuca wyjątek.
+  const broken = d.current("alfa/maile")!;
+  broken.schedule!.zone = "Brak/Strefy";
+  broken.quiet!.zone = "Brak/Strefy";
+  d.state.watches["alfa/maile"].next = 0;
+  d.state.watches["alfa/maile"].plan = "inny";
+  env.server.add(1, mail({ subject: "Nowy" }));
+  later(env);
+  await d.tick();
+  // Obie czujki działają: zepsuta jak bez ciszy (lepiej obudzić niż zgubić).
+  assertEquals(env.woken.map((w) => w.thread).sort(), ["bot-alfa", "bot-beta"]);
+  assert(env.logs.some((l) => l.startsWith("alfa/maile: nie obliczono ciszy")));
+  assert(
+    env.logs.some((l) =>
+      l.startsWith("alfa/maile: nie wyznaczono terminu wg harmonogramu")
+    ),
+  );
+});
+
 const TASKS = `
 [[czujka]]
 nazwa = "pytania"

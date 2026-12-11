@@ -80,7 +80,13 @@ function planLines(watch: Watch, now = Date.now()): string[] {
   if (watch.quiet) {
     lines.push(`  okno: ${describeQuiet(watch.quiet)}`);
     const quiet = quietState(watch.quiet, now);
-    if (quiet) {
+    if (quiet?.unknown) {
+      lines.push(
+        `  W CISZY (${quiet.reason}) do nieznanej chwili (sprawdzi ponownie ${
+          formatLocal(quiet.until, watch.quiet.zone)
+        }): nie sprawdza i nie budzi; potem nadrobi jednym wybudzeniem`,
+      );
+    } else if (quiet) {
       lines.push(
         `  W CISZY (${quiet.reason}) do ${
           formatLocal(quiet.until, watch.quiet.zone)
