@@ -70,9 +70,10 @@ export function validZone(zone: unknown): zone is string {
   }
 }
 
-function dayName(raw: string, where: string): number {
+export function dayName(raw: string, where: string): number {
   const key = raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
-  const day = DAY_NAMES[key];
+  // Tylko własne klucze: `constructor` czy `toString` to nie dni tygodnia.
+  const day = Object.hasOwn(DAY_NAMES, key) ? DAY_NAMES[key] : undefined;
   if (day === undefined) {
     throw new ConfigError(
       `${where}: nieznany dzień „${raw}” (pn wt sr cz pt sb nd)`,
@@ -102,7 +103,11 @@ export function parseDays(text: string, where: string): number[] {
   return [...out].sort();
 }
 
-function parseClock(text: string, where: string, allowEnd = false): number {
+export function parseClock(
+  text: string,
+  where: string,
+  allowEnd = false,
+): number {
   const m = /^(\d{2}):(\d{2})$/.exec(text);
   const minute = m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
   if (
@@ -430,7 +435,7 @@ function solar(jc: number): { declination: number; equationOfTime: number } {
   return { declination, equationOfTime };
 }
 
-interface LocalDate {
+export interface LocalDate {
   year: number;
   month: number;
   day: number;
@@ -506,7 +511,7 @@ function offsetMs(ms: number, zone: string): number {
   return asUtc - Math.floor(ms / 1000) * 1000;
 }
 
-function shiftDate(local: LocalDate, days: number): LocalDate {
+export function shiftDate(local: LocalDate, days: number): LocalDate {
   const d = new Date(Date.UTC(local.year, local.month - 1, local.day + days));
   return {
     year: d.getUTCFullYear(),
@@ -526,6 +531,33 @@ function zonedTimes(
   minuteOfDay: number,
   zone: string,
 ): number[] {
+  const { exact, candidates } = zonedSearch(date, minuteOfDay, zone);
+  return exact.length ? exact : [Math.max(...candidates)];
+}
+
+/**
+ * Pierwsze i ostatnie wystąpienie lokalnej daty i minuty doby. Przy godzinie
+ * powtórzonej (cofnięcie zegara) to dwie różne chwile, zwykle ta sama. Przy
+ * godzinie nieistniejącej (luka przy przestawieniu naprzód) obie to chwila
+ * przestawienia: lokalny termin z luki „mija” właśnie wtedy.
+ */
+export function zonedRange(
+  date: LocalDate,
+  minuteOfDay: number,
+  zone: string,
+): { first: number; last: number } {
+  const { exact, candidates } = zonedSearch(date, minuteOfDay, zone);
+  if (exact.length) return { first: exact[0], last: exact.at(-1)! };
+  const change = nextOffsetChange(Math.min(...candidates), zone) ??
+    Math.max(...candidates);
+  return { first: change, last: change };
+}
+
+function zonedSearch(
+  date: LocalDate,
+  minuteOfDay: number,
+  zone: string,
+): { exact: number[]; candidates: number[] } {
   const guess = Date.UTC(date.year, date.month - 1, date.day, 0, minuteOfDay);
   // Szukana chwila leży w [guess − 14 h, guess + 12 h] (skrajne przesunięcia
   // stref). Przesunięcia sprawdzane co 3 h w szerszym przedziale ±18 h, więc
@@ -536,7 +568,7 @@ function zonedTimes(
     candidates.add(guess - offsetMs(guess + h * 3_600_000, zone));
   }
   const exact = [...candidates].filter((t) => t + offsetMs(t, zone) === guess);
-  return exact.length ? exact.sort((a, b) => a - b) : [Math.max(...candidates)];
+  return { exact: exact.sort((a, b) => a - b), candidates: [...candidates] };
 }
 
 /**
@@ -562,7 +594,11 @@ function nextOffsetChange(t: number, zone: string): number | null {
  * nieistniejąca przy przestawieniu naprzód – chwila zaraz po przestawieniu
  * (np. 02:30 → 03:30). Ten sam lokalny termin daje zawsze tę samą chwilę.
  */
-function zonedTime(date: LocalDate, minuteOfDay: number, zone: string): number {
+export function zonedTime(
+  date: LocalDate,
+  minuteOfDay: number,
+  zone: string,
+): number {
   return zonedTimes(date, minuteOfDay, zone)[0];
 }
 

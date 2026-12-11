@@ -4,10 +4,17 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { backoff, Daemon, deliveryId, ITEM_LIMIT, ROUNDS } from "./daemon.ts";
+import {
+  backoff,
+  BATCH_CHARS,
+  Daemon,
+  deliveryId,
+  ITEM_LIMIT,
+  ROUNDS,
+} from "./daemon.ts";
 import { REST_CHARS, WAKE_CHARS, WAKE_LIMIT } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
-import { type State, StateStore } from "./state.ts";
+import { type Delivery, type State, StateStore } from "./state.ts";
 import { fakeConfigScript, FakeImap, mail, script } from "./testing/fakes.ts";
 import { t3Waker, type Waker } from "./wake.ts";
 import type { Deps } from "./config.ts";
@@ -2425,6 +2432,111 @@ Deno.test("demon (U-2): wątek w połączonym środowisku tylko osobnym poleceni
   );
 });
 
+// ---------------------------------------------------------------- okna ciszy
+
+/** pt 18:00 → sb 20:00 UTC; 2026-12-11 to piątek. */
+const PAUSE = `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "pt", godzina = "18:00" }
+do = { dzien = "sb", godzina = "20:00" }
+`;
+
+async function paused(env: Env, now: string, extra = "") {
+  env.clock.now = iso(now);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    PAUSE + TIMED(`co = "1m"`, extra),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  return d;
+}
+
+Deno.test("demon: okno ciszy – zbiera zdarzenia, nie budzi, po oknie jedno wybudzenie z całością", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  const ws = () => d.state.watches["alfa/maile"];
+  env.clock.now = iso("2026-12-11T18:30:00Z");
+  env.server.add(1, mail({ subject: "Pierwszy" }));
+  await d.tick();
+  const firstRun = ws().lastRun;
+  assertEquals(firstRun, "2026-12-11T18:30:00.000Z", "w oknie przebiegi idą");
+  env.clock.now = iso("2026-12-12T09:00:00Z");
+  env.server.add(2, mail({ subject: "Drugi" }));
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 2);
+  assertEquals(
+    d.pausedUntil(d.current("alfa/maile")!)?.end,
+    iso("2026-12-12T20:00:00Z"),
+  );
+  env.clock.now = iso("2026-12-12T19:59:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "zebrane w oknie ciszy (2)");
+  assertStringIncludes(env.woken[0].text, "Pierwszy");
+  assertStringIncludes(env.woken[0].text, "Drugi");
+  assertEquals(d.state.deliveries, []);
+  // Po oknie zwykły tryb: każde wybudzenie osobno, od razu.
+  env.server.add(3, mail({ subject: "Trzeci" }));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assert(!env.woken[1].text.includes("zebrane w oknie ciszy"));
+});
+
+Deno.test("demon: okno ciszy – wybudzenie sprzed okna czeka do jego końca, nie przepada", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:58:00Z");
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  // Ponowienie wypada już w oknie.
+  env.clock.now = iso("2026-12-11T18:00:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assert(!env.woken[0].text.includes("zebrane w oknie ciszy"));
+});
+
+Deno.test("demon: okno ciszy – własna lista czujki zastępuje okna pliku, pusta je wyłącza", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T19:00:00Z", "okno_ciszy = []");
+  assertEquals(d.current("alfa/maile")!.pauses, undefined);
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon: okno ciszy – błąd okien pliku psuje tylko czujki bez własnej listy", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-11T10:00:00Z");
+  const own = `[[czujka.okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "nd", godzina = "01:00" }
+do = { dzien = "nd", godzina = "02:00" }`;
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    PAUSE.replace('"pt"', '"piątek"') + TIMED(`co = "1m"`) +
+      TIMED(`co = "1m"`, own).replace('nazwa = "maile"', 'nazwa = "inne"'),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(d.state.files, {});
+  assert(d.current("alfa/inne"), "czujka z własną listą działa");
+  assertEquals(d.current("alfa/maile"), undefined);
+});
+
 // --- Wersje wpisów kolejki: kontrolowana kolejność zdarzeń (runda 4) ---
 
 const LIMITS_ID = "alfa/limity";
@@ -2863,4 +2975,562 @@ Deno.test("demon (runda 4): kolejka sprzed wersjonowania (bez `version`) – ta 
   await again.tick();
   assertEquals(env.woken.length, 1, "brak powtórki");
   assertEquals(again.state.deliveries, []);
+});
+
+// --- Okna ciszy: poprawki po rundzie 1 przeglądu PR #2 ---
+
+/** Okno ciszy w czwartek (1970-01-01, dzień zegara atrapy) w UTC. */
+const THURSDAY_PAUSE = (from: string, to: string) =>
+  `[[okno_ciszy]]
+strefa = "UTC"
+od = { dzien = "cz", godzina = "${from}" }
+do = { dzien = "cz", godzina = "${to}" }
+`;
+
+Deno.test("demon (C1-1): okno ciszy z konfiguracji przeładowanej w trakcie ponownej oceny – wybudzenie czeka", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const file = (from: string) =>
+    THURSDAY_PAUSE(from, "23:00") +
+    LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  // Stara konfiguracja: cisza od 20:00 (zegar atrapy: czwartek ok. 01:00).
+  await Deno.writeTextFile(path, file("20:00"));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  // W trakcie oceny nowa konfiguracja: cisza już trwa (od 00:00).
+  await Deno.writeTextFile(path, file("00:00"));
+  await d.reload();
+  assert(d.pausedUntil(d.current(LIMITS_ID)!), "nowa konfiguracja: cisza");
+  held.release();
+  await run;
+  assertEquals(env.woken, [], "wysyłka według aktualnej konfiguracji");
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+});
+
+Deno.test("demon (C2-1): okno ciszy zapisane w trakcie ponownej oceny, bez przeładowania – wybudzenie czeka", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const file = (from: string) =>
+    THURSDAY_PAUSE(from, "23:00") +
+    LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  await Deno.writeTextFile(path, file("20:00"));
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  // Plik zmienia się w trakcie oceny; ocena wraca przed kolejnym przeładowaniem.
+  await Deno.writeTextFile(path, file("00:00"));
+  held.release();
+  await run;
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+  assert(env.logs.some((l) => l.includes("w trakcie ponownej oceny")));
+});
+
+Deno.test("demon (C1-1, C2-1, runda 3): starszy odczyt pliku bota nie zastępuje nowszego", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const file = (from: string) =>
+    THURSDAY_PAUSE(from, "23:00") +
+    LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  await Deno.writeTextFile(path, file("20:00"));
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(d.pausedUntil(d.current(LIMITS_ID)!), null);
+  // Przeładowanie A odczytuje stary plik, ale kończy dopiero później.
+  const read = Deno.readTextFile;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  // deno-lint-ignore no-explicit-any
+  (Deno as any).readTextFile = async (...args: Parameters<typeof read>) => {
+    if (String(args[0]) !== path) return read(...args);
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+    const text = await read(...args);
+    entered();
+    await gate;
+    return text;
+  };
+  try {
+    const slow = d.reload();
+    await reached;
+    // Plik zmienia się, a nowszy odczyt (B) wczytuje nową konfigurację.
+    await Deno.writeTextFile(path, file("00:00"));
+    await d.reload();
+    assert(d.pausedUntil(d.current(LIMITS_ID)!), "nowa konfiguracja: cisza");
+    release();
+    await slow;
+  } finally {
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+  }
+  assert(
+    d.pausedUntil(d.current(LIMITS_ID)!),
+    "starszy odczyt nie przywraca starej konfiguracji",
+  );
+});
+
+Deno.test("demon (C2-1): historia i wątek zmienione w trakcie ponownej oceny – ocena według nowej konfiguracji, bez wysyłki", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache).replace('waznosc = "15m"', 'waznosc = "2h"');
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2);
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  d.state.deliveries[0].next = env.clock.now;
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  await Deno.writeTextFile(
+    path,
+    base.replace('historia = "1h"', 'historia = "24h"')
+      .replace('watek = "bot-limity"', 'watek = "bot-nowy"'),
+  );
+  held.release();
+  await run;
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  // Następny przebieg ocenia według nowej konfiguracji: sygnał odrzucony.
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.25);
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  assertEquals(d.state.deliveries, []);
+  assert(env.logs.some((l) => l.includes("wycofane przed doręczeniem")));
+});
+
+Deno.test("demon (C1-1): granica okna mija w trakcie składania wybudzenia – sprawdzenie tuż przed wysyłką", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:50:00Z");
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  env.clock.now = iso("2026-12-11T17:59:59Z");
+  d.state.deliveries[0].next = env.clock.now;
+  // Składanie treści trwa, a w tym czasie zaczyna się okno (18:00).
+  const inner = d as unknown as {
+    pauseBatch: (...args: unknown[]) => unknown;
+  };
+  const original = inner.pauseBatch.bind(d);
+  inner.pauseBatch = (...args: unknown[]) => {
+    const batch = original(...args);
+    env.clock.now = iso("2026-12-11T18:00:00Z");
+    return batch;
+  };
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 1, "czeka do końca okna");
+  inner.pauseBatch = original;
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon (C1-2): po błędzie porcji z okna późniejsze wybudzenie czeka za nią – kolejność zachowana", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  env.clock.now = iso("2026-12-11T19:00:00Z");
+  env.server.add(1, mail({ subject: "Pierwszy" }));
+  await d.tick();
+  env.clock.now = iso("2026-12-11T20:00:00Z");
+  env.server.add(2, mail({ subject: "Drugi" }));
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 2);
+  // Koniec okna: porcja nie wychodzi; ponowienie dopiero za godzinę.
+  env.wakeFails.value = true;
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  for (const x of d.state.deliveries) x.next = env.clock.now + 60 * 60_000;
+  env.wakeFails.value = false;
+  // Nowe zdarzenie po oknie nie wyprzedza zebranych.
+  env.server.add(3, mail({ subject: "Trzeci" }));
+  later(env);
+  await d.tick();
+  assertEquals(env.woken, [], "późniejsze czeka za porcją");
+  assertEquals(d.state.deliveries.length, 3);
+  env.clock.now = iso("2026-12-12T21:00:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[0].text, "zebrane w oknie ciszy (2)");
+  assertStringIncludes(env.woken[0].text, "Pierwszy");
+  assertStringIncludes(env.woken[0].text, "Drugi");
+  assertStringIncludes(env.woken[1].text, "Trzeci");
+  assertEquals(d.state.deliveries, []);
+});
+
+/** Pierwsza wysyłka zawodzi, kolejne przechodzą. */
+function failOnce(env: Env) {
+  env.wake = () => {
+    env.wake = undefined;
+    return Promise.reject(new Error("chwilowy błąd wysyłki"));
+  };
+}
+
+Deno.test("demon (C1-2 b): należne ponowienie porcji z okna znów zawodzi – nowsze wybudzenie nie wychodzi w tym przebiegu", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  env.clock.now = iso("2026-12-11T19:00:00Z");
+  env.server.add(1, mail({ subject: "Pierwszy" }));
+  await d.tick();
+  env.wakeFails.value = true;
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  env.wakeFails.value = false;
+  // Nowe zdarzenie po oknie, zebrane przed terminem ponowienia porcji.
+  const retry = d.state.deliveries[0].next;
+  env.server.add(2, mail({ subject: "Drugi" }));
+  d.state.watches["alfa/maile"].next = env.clock.now;
+  await d.tick();
+  assert(env.clock.now < retry);
+  assertEquals(d.state.deliveries.length, 2);
+  assertEquals(env.woken, []);
+  // Ponowienie należne i znów zawodzi; nowsze też należne.
+  env.clock.now = retry;
+  d.state.watches["alfa/maile"].next = retry + 60 * 60_000;
+  failOnce(env);
+  await d.tick();
+  assertEquals(env.woken, [], "nowsze czeka za niedoręczonym");
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  env.clock.now = d.state.deliveries[0].next;
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[0].text, "Pierwszy");
+  assertStringIncludes(env.woken[1].text, "Drugi");
+});
+
+Deno.test("demon (C1-2 b): trzy wpisy z okna, porcja dzielona – po błędzie pierwszej reszta nie wychodzi przed nią", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  for (let i = 1; i <= 3; i++) {
+    env.clock.now = iso(`2026-12-11T19:0${i}:00Z`);
+    env.server.add(i, mail({ subject: `Mail ${i}` }));
+    await d.tick();
+  }
+  assertEquals(d.state.deliveries.length, 3);
+  const ids = d.state.deliveries.map((x) => x.id);
+  // Pierwszy wpis na pełny limit: wychodzi osobno, dwa pozostałe razem.
+  const first = d.state.deliveries[0];
+  first.text = `Dostawa: ${first.id}\n`.padEnd(WAKE_CHARS, "x");
+  for (const x of d.state.deliveries.slice(1)) {
+    x.text = `Dostawa: ${x.id}\n`.padEnd(BATCH_CHARS - WAKE_CHARS, "y");
+  }
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  failOnce(env);
+  await d.tick();
+  assertEquals(env.woken, [], env.logs.join("\n"));
+  assertEquals(d.state.deliveries.length, 3);
+  env.clock.now = d.state.deliveries[0].next;
+  await d.tick();
+  assertEquals(d.state.deliveries, []);
+  assertStringIncludes(env.woken[0].text, ids[0]);
+  for (const id of ids) {
+    assertEquals(env.woken.filter((w) => w.text.includes(id)).length, 1, id);
+  }
+});
+
+Deno.test("demon (C1-3): porcja z okna mieści się w limicie razem z nagłówkiem i separatorami", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T17:00:00Z");
+  for (let i = 1; i <= 4; i++) {
+    env.clock.now = iso(`2026-12-11T19:0${i}:00Z`);
+    env.server.add(i, mail({ subject: `Mail ${i}` }));
+    await d.tick();
+  }
+  assertEquals(d.state.deliveries.length, 4);
+  // Każde wybudzenie na pełny limit pojedynczego: trzy razem z nagłówkiem
+  // i separatorami przekroczyłyby limit porcji.
+  const ids = d.state.deliveries.map((x) => x.id);
+  for (const x of d.state.deliveries) {
+    x.text = `Dostawa: ${x.id}\n`.padEnd(WAKE_CHARS, "x");
+  }
+  env.clock.now = iso("2026-12-12T20:00:00Z");
+  await d.tick();
+  assertEquals(d.state.deliveries, []);
+  assertEquals(env.woken.length, 2);
+  for (const w of env.woken) {
+    assert(w.text.length <= BATCH_CHARS, `${w.text.length} > ${BATCH_CHARS}`);
+  }
+  for (const id of ids) {
+    assertEquals(env.woken.filter((w) => w.text.includes(id)).length, 1, id);
+  }
+});
+
+Deno.test("demon (cisza): błąd obliczenia okien w trakcie pracy – wybudzenia czekają, wpis w dzienniku raz", async () => {
+  const env = await setup();
+  const d = await paused(env, "2026-12-11T10:00:00Z");
+  const watch = d.current("alfa/maile")!;
+  // Strefa, której Intl nie zna (konfiguracja by jej nie przepuściła).
+  watch.pauses = [{
+    zone: "Mars/Olympus",
+    from: { day: 5, minute: 0 },
+    to: { day: 6, minute: 0 },
+  }];
+  env.server.add(1, mail({}));
+  later(env);
+  await d.tick();
+  later(env);
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries.length, 1, "czeka, nie przepada");
+  assertEquals(
+    env.logs.filter((l) => l.includes("nie obliczono okna ciszy")).length,
+    1,
+    env.logs.join("\n"),
+  );
+  // Po naprawie (np. nowa konfiguracja) wybudzenie wychodzi.
+  watch.pauses = undefined;
+  later(env);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon (C3-1): odrzucony wynik oceny pierwszego wpisu wstrzymuje dalsze wpisy czujki – kolejność zachowana", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache, LIMITS_BETA).replace(
+    'waznosc = "15m"',
+    'waznosc = "2h"',
+  );
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  const order = d.state.deliveries.map((x) => x.id);
+  env.wakeFails.value = false;
+  for (const x of d.state.deliveries) x.next = env.clock.now;
+  // Ocena pierwszego wpisu wstrzymana; w tym czasie zmienia się tylko wątek.
+  const held = hold(d, "revalidate");
+  const run = d.tick();
+  await held.reached;
+  await Deno.writeTextFile(
+    path,
+    base.replace('watek = "bot-limity"', 'watek = "bot-limity-2"'),
+  );
+  held.release();
+  await run;
+  assertEquals(env.woken, [], "drugi nie wyprzedza pierwszego");
+  assertEquals(d.state.deliveries.map((x) => x.id), order);
+  await d.tick();
+  assertEquals(
+    env.woken.map((w) => [w.thread, w.text.match(/Dostawa: (\S+)/)![1]]),
+    order.map((id) => ["bot-limity-2", id]),
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (C1-1, C2-1, runda 4): brak pliku w nowszym odczycie unieważnia starszy – sprawdzenie przed wysyłką nie przechodzi", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache);
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await d.tick();
+  const inner = d as unknown as { fresh(bot: string): Promise<number | null> };
+  // Sprawdzenie przed wysyłką odczytuje starą treść, ale kończy później.
+  const read = Deno.readTextFile;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  // deno-lint-ignore no-explicit-any
+  (Deno as any).readTextFile = async (...args: Parameters<typeof read>) => {
+    if (String(args[0]) !== path) return read(...args);
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+    const text = await read(...args);
+    entered();
+    await gate;
+    return text;
+  };
+  let ok: boolean;
+  try {
+    const slow = inner.fresh("alfa");
+    await reached;
+    // Równoległy odczyt zastaje chwilowy brak pliku, potem pojawia się nowy
+    // (inny wątek, trwające okno ciszy).
+    await Deno.remove(path);
+    assertEquals(await inner.fresh("alfa"), null);
+    await Deno.writeTextFile(
+      path,
+      THURSDAY_PAUSE("00:00", "23:00") +
+        base.replace('watek = "bot-limity"', 'watek = "bot-limity-2"'),
+    );
+    release();
+    ok = (await slow) !== null;
+  } finally {
+    // deno-lint-ignore no-explicit-any
+    (Deno as any).readTextFile = read;
+  }
+  assertEquals(ok, false, "starszy odczyt niczego nie potwierdza");
+  // Nowszy poprawny odczyt: nowa konfiguracja.
+  assert((await inner.fresh("alfa")) !== null);
+  assertEquals(d.current(LIMITS_ID)!.thread, "bot-limity-2");
+  assert(d.pausedUntil(d.current(LIMITS_ID)!));
+});
+
+Deno.test("demon (C4-1): należny sygnał czekający na zapis nowej wersji wstrzymuje sygnały innych okien", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA).replace('waznosc = "15m"', 'waznosc = "2h"'),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  const order = d.state.deliveries.map((x) => x.id);
+  env.wakeFails.value = false;
+  for (const x of d.state.deliveries) x.next = env.clock.now;
+  const inner = d as unknown as {
+    durable: Set<string>;
+    deliver(): Promise<void>;
+    persist(): Promise<boolean>;
+  };
+  // Próba A należna, ale jej (nowa) wersja nie jest jeszcze zapisana.
+  const a = d.state.deliveries[0];
+  inner.durable.delete(`${a.id}\u0000${a.version ?? ""}`);
+  await inner.deliver();
+  assertEquals(env.woken, [], "B nie wyprzedza A");
+  await inner.persist();
+  await inner.deliver();
+  assertEquals(
+    env.woken.map((w) => w.text.match(/Dostawa: (\S+)/)![1]),
+    order,
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (C5-1): nowszy odczyt w trakcie zapisu stanu po starszym – sprawdzenie przed wysyłką nie przechodzi", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const base = LIMITS(cache);
+  await Deno.writeTextFile(path, base);
+  const d = await env.daemon();
+  await d.tick();
+  const inner = d as unknown as {
+    fresh(bot: string): Promise<number | null>;
+    options: { store: { save(state: State): Promise<void> } };
+  };
+  // Starszy odczyt kończy się (zmieniona treść), ale zapis stanu po nim trwa.
+  await Deno.writeTextFile(path, base + "\n# zmiana\n");
+  const store = inner.options.store;
+  const save = store.save.bind(store);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reached = new Promise<void>((r) => (entered = r));
+  store.save = async (state) => {
+    store.save = save;
+    entered();
+    await gate;
+    return save(state);
+  };
+  // Sprawdzenie przeszło: numer odczytu (wcześniej `true`).
+  const passed = (x: unknown) => x !== null && x !== false;
+  const slow = inner.fresh("alfa");
+  await reached;
+  // W tym czasie plik znika (równoległy odczyt to stwierdza), potem pojawia
+  // się nowy: inny wątek, trwające okno ciszy.
+  await Deno.remove(path);
+  assert(!passed(await inner.fresh("alfa")));
+  await Deno.writeTextFile(
+    path,
+    THURSDAY_PAUSE("00:00", "23:00") +
+      base.replace('watek = "bot-limity"', 'watek = "bot-limity-2"'),
+  );
+  release();
+  assert(!passed(await slow), "starszy odczyt niczego nie potwierdza");
+  assert(passed(await inner.fresh("alfa")));
+  assertEquals(d.current(LIMITS_ID)!.thread, "bot-limity-2");
+});
+
+Deno.test("demon (C5-2): sygnał z przyszłym ponowieniem zastąpiony w trakcie przebiegu należną, niezapisaną wersją – wstrzymuje inne okna", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA).replace('waznosc = "15m"', 'waznosc = "2h"'),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  env.wakeFails.value = true;
+  await limitsTick(env, d, cache, 11.2, true);
+  assertEquals(d.state.deliveries.length, 2, env.logs.join("\n"));
+  const order = d.state.deliveries.map((x) => x.id);
+  env.wakeFails.value = false;
+  const [a, b] = d.state.deliveries;
+  a.next = env.clock.now + 60 * 60_000;
+  b.next = env.clock.now;
+  const inner = d as unknown as {
+    deliver(): Promise<void>;
+    deliverOne(x: Delivery): Promise<void>;
+    persist(): Promise<boolean>;
+  };
+  await inner.persist();
+  // Gdy przebieg dochodzi do A (przyszłe ponowienie), A zostaje zastąpione
+  // nową wersją: należną, jeszcze niezapisaną.
+  const one = inner.deliverOne.bind(d);
+  inner.deliverOne = (x) => {
+    if (x === a) {
+      const i = d.state.deliveries.indexOf(a);
+      d.state.deliveries[i] = {
+        ...a,
+        version: (a.version ?? 0) + 1,
+        next: env.clock.now,
+      };
+    }
+    return one(x);
+  };
+  await inner.deliver();
+  assertEquals(env.woken, [], "B nie wyprzedza nowej wersji A");
+  await inner.persist();
+  await inner.deliver();
+  assertEquals(
+    env.woken.map((w) => w.text.match(/Dostawa: (\S+)/)![1]),
+    order,
+    env.logs.join("\n"),
+  );
 });

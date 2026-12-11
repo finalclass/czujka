@@ -8,6 +8,7 @@ import {
   validZone,
 } from "./czas.ts";
 import { buildFilter } from "./filters/filter.ts";
+import { parsePauses, type PauseWindow } from "./okna_ciszy.ts";
 import { JEV_KEY } from "./filters/jev.ts";
 import { buildSource, type SourceDeps } from "./sources/source.ts";
 import {
@@ -27,6 +28,11 @@ export interface Watch {
   environment?: string;
   /** Odstęp między przebiegami, gdy nie ma harmonogramu `o`. */
   intervalMs: number;
+  /**
+   * Cotygodniowe okna ciszy (z czujki albo z pliku bota): czujka zbiera, ale
+   * nie budzi. Brak pola = brak okien.
+   */
+  pauses?: PauseWindow[];
   /** Stałe godziny przebiegów (zamiast `co`). */
   schedule?: Schedule;
   /** Okno ciszy: poza nim czujka nie sprawdza i nie budzi. */
@@ -89,7 +95,17 @@ export function parseBot(
       `błąd składni TOML: ${error instanceof Error ? error.message : error}`,
     );
   }
-  onlyKeys(doc, ["czujka"], "czujki.toml");
+  onlyKeys(doc, ["czujka", "okno_ciszy"], "czujki.toml");
+  // Okna ciszy pliku: błąd psuje tylko czujki, które nie mają własnej listy.
+  const inherited: Inherited = { raw: doc.okno_ciszy };
+  if (doc.okno_ciszy !== undefined) {
+    try {
+      inherited.pauses = parsePauses(doc.okno_ciszy);
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      inherited.error = `(okna ciszy pliku) ${error.message}`;
+    }
+  }
   const list = doc.czujka ?? [];
   if (!Array.isArray(list)) throw new ConfigError("czujka: użyj [[czujka]]");
   // Najpierw nazwy całego pliku: tylko przy jednoznacznych nazwach błąd
@@ -118,7 +134,7 @@ export function parseBot(
   const watchDeps = botDir ? { ...deps, botDir } : deps;
   list.forEach((raw, index) => {
     try {
-      out.watches.push(parseWatch(bot, raw, watchDeps));
+      out.watches.push(parseWatch(bot, raw, watchDeps, inherited));
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
       out.broken.push({
@@ -142,7 +158,19 @@ export function parseBotFile(
   return watches;
 }
 
-function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
+/** Okna ciszy z poziomu pliku bota, dziedziczone przez czujki. */
+interface Inherited {
+  raw: unknown;
+  pauses?: PauseWindow[];
+  error?: string;
+}
+
+function parseWatch(
+  bot: string,
+  raw: unknown,
+  deps: Deps,
+  inherited: Inherited = { raw: undefined },
+): Watch {
   const r = raw as Record<string, unknown>;
   onlyKeys(
     r,
@@ -154,6 +182,7 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
       "o",
       "strefa",
       "cisza",
+      "okno_ciszy",
       "wiadomosc",
       "zrodlo",
       "filtr",
@@ -191,9 +220,17 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
   const schedule = r.o === undefined ? undefined : parseSchedule(r.o, zone);
   const quiet = r.cisza === undefined ? undefined : parseQuiet(r.cisza, zone);
   const intervalMs = r.co === undefined ? 120_000 : parseInterval(r.co);
+  // Własna lista czujki zastępuje okna pliku; `okno_ciszy = []` je wyłącza.
+  if (r.okno_ciszy === undefined && inherited.error) {
+    throw new ConfigError(inherited.error);
+  }
+  const pauses = r.okno_ciszy === undefined
+    ? inherited.pauses ?? []
+    : parsePauses(r.okno_ciszy);
   const built = buildSource(r.zrodlo, {
     ...deps,
     watchId: `${bot}/${r.nazwa}`,
+    ...(pauses.length ? { pauses } : {}),
   });
   const filterList = filters.map((f) => buildFilter(f, deps));
   const usesJev = filters.some((f) =>
@@ -213,12 +250,19 @@ function parseWatch(bot: string, raw: unknown, deps: Deps): Watch {
     intervalMs,
     ...(schedule ? { schedule } : {}),
     ...(quiet ? { quiet } : {}),
+    ...(pauses.length ? { pauses } : {}),
     plan: schedule ? `o ${JSON.stringify(schedule)}` : `co ${intervalMs}`,
     instruction: instruction.trim(),
     source: built.source,
     filters: filterList,
     secretKeys: [...built.secretKeys, ...(usesJev ? [JEV_KEY] : [])],
-    signature: JSON.stringify(r),
+    // Zmiana okien pliku też jest zmianą konfiguracji czujki; bez nich
+    // podpis jest taki jak dawniej.
+    signature: JSON.stringify(
+      r.okno_ciszy === undefined && inherited.raw !== undefined
+        ? { ...r, okno_ciszy_pliku: inherited.raw }
+        : r,
+    ),
   };
 }
 

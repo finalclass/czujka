@@ -21,6 +21,8 @@ Deno.test("czas: dni tygodnia – listy, zakresy, zakres przez niedzielę, diakr
   assertEquals(parseDays("pt-pn", "o"), [0, 1, 5, 6]);
   assertEquals(parseDays("śr, nd", "o"), [0, 3]);
   assertThrows(() => parseDays("pon", "o"), ConfigError);
+  assertThrows(() => parseDays("constructor", "o"), ConfigError);
+  assertThrows(() => parseDays("pn-hasOwnProperty", "o"), ConfigError);
   assertThrows(() => parseDays("pn-wt-sr", "o"), ConfigError);
 });
 

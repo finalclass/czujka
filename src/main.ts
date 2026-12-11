@@ -4,7 +4,9 @@ import {
   describeQuiet,
   describeSchedule,
   formatLocal,
+  localParts,
   quietState,
+  zonedTime,
 } from "./czas.ts";
 import { Daemon } from "./daemon.ts";
 import { runChain } from "./filters/filter.ts";
@@ -14,6 +16,13 @@ import {
   installedEnvironmentsCommand,
 } from "./install.ts";
 import { clean, formatMessage } from "./message.ts";
+import {
+  describePauses,
+  formatInterval,
+  nextPause,
+  pausedAt,
+  pauseIntervals,
+} from "./okna_ciszy.ts";
 import {
   botsDir,
   configScript,
@@ -35,6 +44,8 @@ Polecenia:
   czujka-botow sprawdz <czujki.toml> [--bez-t3]   sprawdza plik, klucze Floty i wątek
   czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]
                                                   ocenia ostatnie elementy; nikogo nie budzi
+  czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka NAZWA]
+                                                  granice okien ciszy od tej chwili przez 8 dni
   czujka-botow status                             stan demona, czujek i kolejki wybudzeń
   czujka-botow porzuc <id>                        usuwa niedoręczone wybudzenie (przy zatrzymanym demonie)
   czujka-botow demon                              uruchamia demona (zwykle przez systemd)
@@ -57,6 +68,7 @@ function flags(
     const takesValue = [
       "--ostatnie",
       "--czujka",
+      "--cisza-na",
       "--katalog",
       "--bin",
       "--imap",
@@ -99,7 +111,155 @@ function planLines(watch: Watch, now = Date.now()): string[] {
       );
     }
   }
+  lines.push(...pauseLines(watch, now));
   return lines;
+}
+
+/**
+ * Stan teraz, poza oknem ciszy: demon budziłby od razu, chyba że trwa cisza
+ * czujki (`[czujka.cisza]`, godziny aktywności albo szabat).
+ */
+function nowLine(watch: Watch, now: number): string {
+  const quiet = watch.quiet ? quietState(watch.quiet, now) : null;
+  if (!quiet) return "  teraz poza ciszą: demon budziłby od razu";
+  const until = quiet.unknown
+    ? "nieznanej chwili"
+    : formatLocal(quiet.until, watch.quiet!.zone);
+  // Cisza czujki może skończyć się w oknie ciszy: wtedy wybudzenia czekają
+  // dłużej.
+  const out = quiet.unknown ? quiet.until : wakeFrom(watch, now);
+  const tail = out === quiet.until
+    ? ""
+    : `; ${wakeText(watch, now, watch.pauses?.[0]?.zone ?? watch.quiet!.zone)}`;
+  return `  teraz poza oknem ciszy, ale trwa cisza czujki (${quiet.reason}) do ${until}: demon nie budziłby do jej końca${tail}`;
+}
+
+/** Okna ciszy czujki: czy cisza trwa, do kiedy i kiedy zaczyna się następna. */
+function pauseLines(watch: Watch, now: number): string[] {
+  if (!watch.pauses?.length) return [];
+  const zone = watch.pauses[0].zone;
+  const lines = [`  okna ciszy: ${describePauses(watch.pauses)}`];
+  const current = pausedAt(watch.pauses, now);
+  if (current) {
+    // Cisza czujki (`[czujka.cisza]`) obowiązuje także w oknie: gdy trwa,
+    // czujka nie sprawdza źródła; wybudzenia wychodzą dopiero, gdy minie i
+    // okno, i cisza czujki.
+    const quiet = watch.quiet ? quietState(watch.quiet, now) : null;
+    const doing = quiet
+      ? `nie sprawdza źródła (cisza czujki: ${quiet.reason}, do ${
+        quiet.unknown
+          ? "nieznanej chwili"
+          : formatLocal(quiet.until, watch.quiet!.zone)
+      }) i nie budzi`
+      : "zbiera zdarzenia, nie budzi";
+    lines.push(
+      `  TRWA CISZA do ${formatLocal(current.end, zone)}: ${doing}; ${
+        wakeText(watch, current.end, zone)
+      }`,
+    );
+  }
+  const next = nextPause(watch.pauses, current ? current.end : now);
+  lines.push(
+    next
+      ? `  następna cisza: ${formatInterval(next, zone)}`
+      : "  następna cisza: brak w ciągu 15 dni",
+  );
+  return lines;
+}
+
+/** Horyzont szukania chwili wyjścia wybudzeń ({@link wakeFrom}). */
+const WAKE_HORIZON_MS = 366 * 86_400_000;
+
+/**
+ * Pierwsza chwila od `from` (w ciągu {@link WAKE_HORIZON_MS}), w której nie
+ * trwa ani okno ciszy, ani cisza czujki: `"unknown"`, gdy końca ciszy czujki
+ * nie da się przewidzieć, `"none"`, gdy takiej chwili nie ma w horyzoncie.
+ */
+export function wakeFrom(
+  watch: Watch,
+  from: number,
+): number | "unknown" | "none" {
+  let t = from;
+  while (t < from + WAKE_HORIZON_MS) {
+    const pause = pausedAt(watch.pauses, t);
+    const quiet = pause || !watch.quiet ? null : quietState(watch.quiet, t);
+    if (!pause && !quiet) return t;
+    if (quiet?.unknown) return "unknown";
+    const next = pause ? pause.end : quiet!.until;
+    // Granica, która nie posuwa czasu naprzód (nie powinna się zdarzyć).
+    if (next <= t) return "unknown";
+    t = next;
+  }
+  return "none";
+}
+
+/** Opis chwili wyjścia wybudzeń po oknie ciszy i ciszy czujki. */
+function wakeText(watch: Watch, from: number, zone: string): string {
+  const out = wakeFrom(watch, from);
+  return out === from
+    ? "wybudzenia wyjdą po oknie"
+    : out === "unknown"
+    ? "wybudzenia wyjdą po oknie i ciszy czujki (chwila nieznana)"
+    : out === "none"
+    ? "brak wspólnej chwili poza oknami ciszy i ciszą czujki w najbliższym roku: wybudzenia nie wyjdą"
+    : `wybudzenia wyjdą najwcześniej ${
+      formatLocal(out, zone)
+    } (po oknie i ciszy czujki)`;
+}
+
+/**
+ * `--cisza-na`: data (`RRRR-MM-DD`, północ w strefie pierwszego okna) albo
+ * chwila (`RRRR-MM-DDTHH:MM`, też w tej strefie, chyba że ma strefę lub `Z`).
+ */
+function pauseDate(text: string, zone: string): number {
+  // Godzina (i strefa) sprawdzana także z `Z` albo przesunięciem: `Date.parse`
+  // przyjmuje np. 24:00 jako północ następnego dnia.
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-](\d{2}):?(\d{2}))?)?$/
+      .exec(text);
+  if (!m || (m[6] !== undefined && m[7] === undefined)) {
+    throw new Error("--cisza-na: data RRRR-MM-DD albo RRRR-MM-DDTHH:MM");
+  }
+  if (
+    m[4] !== undefined &&
+    (+m[4] > 23 || +m[5] > 59 || +(m[6] ?? 0) > 59 ||
+      +(m[8] ?? 0) > 23 || +(m[9] ?? 0) > 59)
+  ) {
+    throw new Error(`--cisza-na: nie ma takiej godziny: ${text}`);
+  }
+  const date = localParts(Date.UTC(+m[1], +m[2] - 1, +m[3], 12), "UTC");
+  if (date.month !== +m[2] || date.day !== +m[3]) {
+    throw new Error(`--cisza-na: nie ma takiej daty: ${text}`);
+  }
+  if (m[7] === undefined) {
+    return zonedTime(date, m[4] ? +m[4] * 60 + +m[5] : 0, zone);
+  }
+  // Przesunięcie z dwukropkiem albo bez (`+0100`): do odczytu jednolicie.
+  return Date.parse(text.replace(/([+-]\d{2}):?(\d{2})$/, "$1:$2"));
+}
+
+/** Granice okien ciszy od podanej chwili przez 8 dni; bez wysyłki. */
+function showPauses(watches: Watch[], text: string): number {
+  for (const watch of watches) {
+    console.log(`== ${watch.id}`);
+    if (!watch.pauses?.length) {
+      console.log("  bez okien ciszy");
+      continue;
+    }
+    const zone = watch.pauses[0].zone;
+    const from = pauseDate(text, zone);
+    console.log(`  okna ciszy: ${describePauses(watch.pauses)}`);
+    const current = pausedAt(watch.pauses, from);
+    console.log(
+      `  ${formatLocal(from, zone)}: ${
+        current ? `cisza do ${formatLocal(current.end, zone)}` : "poza ciszą"
+      }`,
+    );
+    const list = pauseIntervals(watch.pauses, from, from + 8 * 86_400_000);
+    for (const x of list) console.log(`  cisza: ${formatInterval(x, zone)}`);
+    if (!list.length) console.log("  brak okien w ciągu 8 dni");
+  }
+  return 0;
 }
 
 /** Czujki z pliku; czujki z błędem w `broken` (pozostałe działają). */
@@ -329,12 +489,23 @@ async function test(args: string[]): Promise<number> {
   if (broken.length) throw new Error(broken.map((b) => b.error).join("\n"));
   const watches = file.watches.filter((w) => pick(w.id));
   if (!watches.length) throw new Error("Brak pasujących czujek.");
+  const pauseAt = opts.get("--cisza-na");
+  if (typeof pauseAt === "string") return showPauses(watches, pauseAt);
   for (const watch of watches) {
     console.log(
       `== ${watch.id} (ostatnie ${count}, bez budzenia i bez zmiany stanu${
-        watch.quiet ? "; okno ciszy pominięte" : ""
+        watch.quiet || watch.pauses ? "; cisza nie wstrzymuje testu" : ""
       })`,
     );
+    // Stan okien teraz: test ich nie respektuje, ale pokazuje, co zrobiłby demon.
+    if (watch.pauses?.length) {
+      const now = Date.now();
+      const lines = pauseLines(watch, now);
+      if (!lines.some((l) => l.includes("TRWA CISZA"))) {
+        lines.splice(1, 0, nowLine(watch, now));
+      }
+      for (const line of lines) console.log(line);
+    }
     const matches = [];
     const dry = watch.source.dryRun ? await watch.source.dryRun() : undefined;
     for (const line of dry?.lines ?? []) console.log(line);

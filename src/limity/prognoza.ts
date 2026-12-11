@@ -8,6 +8,7 @@ import type { Params } from "./konfig.ts";
 import type { ClosedSegment, SeenReading, Segment } from "./historia.ts";
 import { RESET_TOLERANCE_MS } from "./historia.ts";
 import type { Reading } from "./kolektory.ts";
+import { activeWithin, pauseIntervals } from "../okna_ciszy.ts";
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -206,6 +207,10 @@ export interface Forecast {
   /** Godziny historii bieżącego odcinka i jej pokrycie próbkami. */
   historyHours?: number;
   coverage?: number;
+  /** Czas poza ciszą do resetu (tylko przy oknach ciszy). */
+  usefulMs?: number;
+  /** Początek najbliższej ciszy przed resetem: twardy stop pracy. */
+  pauseStart?: number;
 }
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -234,8 +239,35 @@ export function continuousTail(
   return samples[samples.length - 1][0] - samples[i][0];
 }
 
-function rate(from: [number, number], to: [number, number]): number {
-  const days = (to[0] - from[0]) / DAY;
+/** Czas poza ciszą między dwiema chwilami, ms (bez okien: zwykła różnica). */
+type Span = (from: number, to: number) => number;
+
+/**
+ * {@link Span} dla zapytań w [`from`, `to`]; granice okien liczone raz. Bez
+ * okien zwykła różnica, także ujemna – rachunek jak bez okien ciszy.
+ */
+function spanOf(p: Params, from: number, to: number): Span {
+  if (!p.pauses?.length) return (a, b) => b - a;
+  const intervals = pauseIntervals(p.pauses, from, to);
+  return (a, b) => activeWithin(intervals, a, b);
+}
+
+/**
+ * Przyrost na dobę czasu poza ciszą. Cisza skraca mianownik najwyżej do
+ * godziny: przyrost z krótkiej chwili tuż po ciszy nie daje skrajnego tempa.
+ * Odcinek w całości w ciszy (zero czasu poza nią) nie mówi nic o tempie:
+ * `null`, pomijany.
+ */
+function rate(
+  from: [number, number],
+  to: [number, number],
+  span: Span,
+): number | null {
+  const wall = to[0] - from[0];
+  const active = span(from[0], to[0]);
+  if (active < wall && active <= 0) return null;
+  const days = (active < wall ? Math.max(active, Math.min(wall, HOUR)) : wall) /
+    DAY;
   return days > 0 ? Math.max(0, (to[1] - from[1]) / days) : 0;
 }
 
@@ -252,17 +284,27 @@ export function usageRate(
 ): number {
   const s = seg.samples;
   const last = s[s.length - 1];
-  const rates = [rate(s[0], last)];
-  const recent = s.find((x) => x[0] >= last[0] - RECENT_MS);
-  if (recent && last[0] - recent[0] >= RECENT_MIN_MS) {
-    rates.push(rate(recent, last));
+  const recentClosed = closed.slice(-3);
+  // Przy oknach ciszy liczy się tylko czas poza nimi (także „ostatnia doba”
+  // to doba czasu poza ciszą).
+  const span = spanOf(
+    p,
+    Math.min(s[0][0], ...recentClosed.map((c) => c.start)),
+    last[0],
+  );
+  const rates = [rate(s[0], last, span)];
+  const recent = s.find((x) => span(x[0], last[0]) <= RECENT_MS);
+  if (recent && span(recent[0], last[0]) >= RECENT_MIN_MS) {
+    rates.push(rate(recent, last, span));
   }
-  for (const c of closed.slice(-3)) {
-    if (c.end - c.start >= CLOSED_MIN_MS) {
-      rates.push(rate([c.start, c.from], [c.end, c.to]));
+  for (const c of recentClosed) {
+    if (span(c.start, c.end) >= CLOSED_MIN_MS) {
+      rates.push(rate([c.start, c.from], [c.end, c.to], span));
     }
   }
-  return Math.max(...rates) * p.margin;
+  const known = rates.filter((r): r is number => r !== null);
+  // Bez żadnego odcinka z czasem poza ciszą tempo jest nieznane: najgorsze.
+  return known.length ? Math.max(...known) * p.margin : Infinity;
 }
 
 /** `unknown`: pomiar jest, ale nie opisuje bieżącego okna (np. brak resetu). */
@@ -355,18 +397,24 @@ function forecastRaw(
   }
   const s = seg.samples;
   const span = s[s.length - 1][0] - s[0][0];
+  // Przy oknach ciszy długość historii to czas poza ciszą: historia spędzona
+  // w ciszy nie pokazuje tempa pracy.
+  const historySpan = p.pauses?.length
+    ? spanOf(p, s[0][0], s[s.length - 1][0])(s[0][0], s[s.length - 1][0])
+    : span;
   const cover = coverage(s, p.gapMs);
   const quality = {
-    historyHours: round1(span / HOUR),
+    historyHours: round1(historySpan / HOUR),
     coverage: Math.round(cover * 100) / 100,
   };
-  if (s.length < p.minSamples || span < p.historyMs) {
+  if (s.length < p.minSamples || historySpan < p.historyMs) {
     return {
       ok: false,
-      reason:
-        `za krótka historia (${quality.historyHours} h, ${s.length} próbek; potrzeba ${
-          round1(p.historyMs / HOUR)
-        } h i ${p.minSamples})`,
+      reason: `za krótka historia${
+        p.pauses?.length ? " poza ciszą" : ""
+      } (${quality.historyHours} h, ${s.length} próbek; potrzeba ${
+        round1(p.historyMs / HOUR)
+      } h i ${p.minSamples})`,
       ...withReset,
       ...quality,
     };
@@ -404,28 +452,69 @@ function forecastRaw(
     };
   }
   const perDay = usageRate(seg, closed, p);
+  if (!Number.isFinite(perDay)) {
+    return {
+      ok: false,
+      reason: "tempo nieznane (historia bez czasu poza ciszą)",
+      ...withReset,
+      ...quality,
+    };
+  }
   // Zużycie liczymy od bieżącego pomiaru, nie od ostatniej próbki historii,
   // a przyrost – od chwili tego pomiaru (nie od teraz): czas od pomiaru do
   // teraz też mógł zużywać limit.
   const used = Math.max(m.used, s[s.length - 1][1]);
   const since = Math.min(m.at, s[s.length - 1][0]);
-  const projected = Math.min(100, used + perDay * (m.reset - since) / DAY);
+  // Przy oknach ciszy prognoza tylko za czas poza nimi. Reset dalej niż
+  // horyzont i tak nie daje sygnału: granic okien do niego się nie liczy
+  // (odległy reset to długie obliczenia blokujące demona).
+  const beyond = m.reset - now > p.horizonMs;
+  const active = beyond
+    ? (a: number, b: number) => b - a
+    : spanOf(p, Math.min(since, now), m.reset);
+  const projected = Math.min(
+    100,
+    used + perDay * active(since, m.reset) / DAY,
+  );
   const reserve = 100 - p.buffer - projected;
+  const paused: Pick<Forecast, "usefulMs" | "pauseStart"> =
+    p.pauses?.length && !beyond
+      ? { usefulMs: active(now, m.reset), ...pauseStartOf(p, now, m.reset) }
+      : {};
+  // Reset poza horyzontem przy oknach ciszy: prognoza bez granic okien
+  // liczyłaby ciszę jako pracę – w raporcie bez prognozy i rezerwy.
+  const shown = !beyond || !p.pauses?.length;
   const numbers = {
     ...withReset,
     ...quality,
     used,
     ratePerDay: round1(perDay),
-    projected: round1(projected),
-    reserve: round1(reserve),
-    reserveRaw: reserve,
+    ...(shown
+      ? {
+        projected: round1(projected),
+        reserve: round1(reserve),
+        reserveRaw: reserve,
+      }
+      : {}),
+    ...paused,
   };
-  if (m.reset - now > p.horizonMs) {
+  if (beyond) {
     return {
       ok: false,
       reason: `reset za ${round1((m.reset - now) / HOUR)} h (horyzont ${
         round1(p.horizonMs / HOUR)
       } h)`,
+      ...numbers,
+    };
+  }
+  if (
+    paused.usefulMs !== undefined && paused.usefulMs < p.minUsefulMs
+  ) {
+    return {
+      ok: false,
+      reason: `za mało czasu poza ciszą do resetu (${
+        round1(paused.usefulMs / HOUR)
+      } h; potrzeba ${round1(p.minUsefulMs / HOUR)} h)`,
       ...numbers,
     };
   }
@@ -438,6 +527,16 @@ function forecastRaw(
     };
   }
   return { ok: true, ...numbers };
+}
+
+/** Początek pierwszej ciszy po `now` i przed resetem (twardy stop pracy). */
+function pauseStartOf(
+  p: Params,
+  now: number,
+  reset: number,
+): { pauseStart?: number } {
+  const next = pauseIntervals(p.pauses, now, reset).find((x) => x.start > now);
+  return next ? { pauseStart: next.start } : {};
 }
 
 /**

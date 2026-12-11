@@ -8,8 +8,9 @@ import {
   quietState,
 } from "./czas.ts";
 import { runChain } from "./filters/filter.ts";
+import { type Interval, pausedAt } from "./okna_ciszy.ts";
 import { digest } from "./hash.ts";
-import { formatMessage, type Match } from "./message.ts";
+import { formatMessage, type Match, WAKE_CHARS } from "./message.ts";
 import { redact } from "./secrets.ts";
 import type {
   Delivery,
@@ -29,6 +30,19 @@ export const ITEM_LIMIT = 50;
  */
 export const ROUNDS = 10;
 export const TICK_MS = 5_000;
+/** Największe łączne wybudzenie z wybudzeń zebranych w oknie ciszy. */
+export const BATCH_CHARS = 3 * WAKE_CHARS;
+/** Separator wybudzeń w porcji po oknie ciszy. */
+const BATCH_SEPARATOR = "\n\n---\n\n";
+
+/** Treść wybudzenia: jedno – bez zmian, porcja – z nagłówkiem i separatorami. */
+function batchText(watchId: string, batch: Delivery[]): string {
+  if (batch.length === 1) return batch[0].text;
+  return [
+    `[czujka] ${watchId}: wybudzenia zebrane w oknie ciszy (${batch.length}), po kolei:`,
+    ...batch.map((d) => d.text),
+  ].join(BATCH_SEPARATOR);
+}
 
 export interface DaemonOptions {
   botsDir: string;
@@ -149,6 +163,9 @@ export async function pollRounds(
   return out;
 }
 
+/** Sygnał przerwania przebiegu doręczania (katalog botów nieczytelny). */
+const STOP = Symbol("stop");
+
 /** Bot, do którego należy czujka (`bot/nazwa`). */
 function botOf(watchId: string): string {
   return watchId.slice(0, watchId.lastIndexOf("/"));
@@ -157,6 +174,10 @@ function botOf(watchId: string): string {
 export class Daemon {
   state!: State;
   private readonly files = new Map<string, BotFile>();
+  /** Numer ostatnio rozpoczętego odczytu pliku bota (wszystkich botów). */
+  private readSeq = 0;
+  /** Numer odczytu, którego wynik przyjęto dla pliku bota. */
+  private readonly readApplied = new Map<string, number>();
   /** Ostatni odczyt katalogu botów się udał: wolno kasować stan zniknięć. */
   private listed = false;
   private readonly running = new Map<string, Promise<void>>();
@@ -309,8 +330,9 @@ export class Daemon {
         if (entry.name.startsWith(".") || entry.isFile) continue;
         const result = await this.loadBot(entry.name);
         if (result === null) continue;
+        // Nieaktualny odczyt: obowiązuje wynik nowszego, czujki zostają.
         seen.add(entry.name);
-        changed = result || changed;
+        changed = result === true || changed;
       }
       this.listed = true;
       if (this.state.dirError) {
@@ -360,20 +382,33 @@ export class Daemon {
 
   /**
    * Czyta plik czujki.toml jednego bota (zmiana wykrywana po skrócie treści, bo
-   * mtime i rozmiar mogą się nie zmienić). Zwraca, czy coś się zmieniło, albo
-   * `null`, gdy pliku nie ma.
+   * mtime i rozmiar mogą się nie zmienić). Zwraca, czy coś się zmieniło,
+   * `null`, gdy pliku nie ma, albo `"stale"`, gdy w trakcie odczytu przyjęto
+   * wynik nowszego (wtedy ten odczyt niczego nie zmienia ani nie potwierdza).
    */
-  private async loadBot(bot: string): Promise<boolean | null> {
+  private async loadBot(
+    bot: string,
+    seq = ++this.readSeq,
+  ): Promise<boolean | null | "stale"> {
     const path = `${this.options.botsDir}/${bot}/czujki.toml`;
+    // Odczyty jednego pliku mogą się nakładać (przeładowanie i sprawdzenie
+    // przed wysyłką): wynik starszego nie zastępuje już przyjętego nowszego.
+    // Każdy przyjęty wynik – treść, błąd składni, błąd odczytu, brak pliku –
+    // unieważnia starsze odczyty.
+    const stale = () => (this.readApplied.get(bot) ?? 0) > seq;
     let stamp: string;
     let text: string;
     try {
       text = await Deno.readTextFile(path);
       stamp = await digest(text);
     } catch (error) {
+      if (stale()) return "stale";
+      this.readApplied.set(bot, seq);
       if (error instanceof Deno.errors.NotFound) return null;
       return this.fileError(bot, path, error);
     }
+    if (stale()) return "stale";
+    this.readApplied.set(bot, seq);
     if (this.files.get(bot)?.stamp === stamp) return false;
     try {
       const { watches, broken } = parseBot(
@@ -403,21 +438,32 @@ export class Daemon {
 
   /**
    * Ponowny odczyt pliku bota tuż przed zatwierdzeniem wyniku albo doręczeniem.
-   * `true`, gdy plik jest czytelny i poprawny; konfiguracja w pamięci jest wtedy
-   * aktualna (po zmianie – wczytana na nowo).
+   * Numer odczytu, gdy plik jest czytelny i poprawny (konfiguracja w pamięci
+   * jest wtedy aktualna – po zmianie wczytana na nowo), inaczej `null`. Po
+   * każdym dalszym oczekiwaniu ważność potwierdza {@link confirmed}.
    */
-  private async fresh(bot: string): Promise<boolean> {
-    let result: boolean | null;
+  private async fresh(bot: string): Promise<number | null> {
+    const seq = ++this.readSeq;
+    let result: boolean | null | "stale";
     try {
-      result = await this.loadBot(bot);
+      result = await this.loadBot(bot, seq);
     } catch (error) {
       this.log(
         `czujka: nie można sprawdzić pliku bota ${bot}: ${message(error)}`,
       );
-      return false;
+      return null;
     }
-    if (result) await this.persist();
-    return result !== null && !this.files.get(bot)?.error;
+    if (result === true) await this.persist();
+    // Odczyt wyprzedzony przez nowszy (także w trakcie zapisu stanu) niczego
+    // nie potwierdza – nowszy mógł zastać brak pliku albo inną treść: wysyłka
+    // czeka na następny odczyt.
+    if (result === null || !this.confirmed(bot, seq)) return null;
+    return this.files.get(bot)?.error ? null : seq;
+  }
+
+  /** Odczyt `seq` jest nadal ostatnim przyjętym wynikiem odczytu pliku bota. */
+  private confirmed(bot: string, seq: number): boolean {
+    return this.readApplied.get(bot) === seq;
   }
 
   /** Zapisuje błąd pliku bota; jego czujki stoją, a ich stan zostaje. */
@@ -587,6 +633,25 @@ export class Daemon {
     return state;
   }
 
+  /**
+   * Trwające okno ciszy czujki albo `null`. W oknie czujka sprawdza źródło i
+   * zbiera zdarzenia, ale nie budzi. Błąd obliczeń (nie powinien się zdarzyć)
+   * daje ciszę: lepiej spóźnić wybudzenie niż zbudzić w oknie ciszy.
+   */
+  pausedUntil(watch: Watch, now = this.now()): Interval | null {
+    if (!watch.pauses?.length) return null;
+    try {
+      return pausedAt(watch.pauses, now);
+    } catch (error) {
+      this.noteQuiet(
+        watch.id,
+        `nie obliczono okna ciszy (${message(error)}); wybudzenia czekają`,
+        "pause",
+      );
+      return { start: now, end: now + QUIET_RECHECK_MS };
+    }
+  }
+
   /** Wpis w dzienniku o kłopocie z ciszą, raz na rodzaj kłopotu. */
   private noteQuiet(id: string, text: string, kind = "error"): void {
     if (this.quietNotes.get(id) === kind) return;
@@ -719,7 +784,9 @@ export class Daemon {
    */
   private async stale(watch: Watch): Promise<boolean> {
     const fresh = await this.fresh(botOf(watch.id));
-    if (fresh && this.current(watch.id)?.signature === watch.signature) {
+    if (
+      fresh !== null && this.current(watch.id)?.signature === watch.signature
+    ) {
       return false;
     }
     this.log(
@@ -984,100 +1051,222 @@ export class Daemon {
   }
 
   /**
+   * Wpis zebrany w oknie ciszy (kandydat do porcji po oknie): bez terminu
+   * ważności i ponownej oceny, utworzony w oknie. Błąd obliczeń okien: nie.
+   */
+  private collected(watch: Watch | undefined, d: Delivery): boolean {
+    if (!watch?.pauses?.length) return false;
+    if (d.check !== undefined || d.expires !== undefined) return false;
+    try {
+      return pausedAt(watch.pauses, d.created) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Wybudzenia zebrane w oknie ciszy wychodzą po nim razem, jednym
+   * wybudzeniem (do {@link BATCH_CHARS} znaków razem z nagłówkiem i
+   * separatorami), a nie serią: należne, trwale zapisane wersje, bez terminu
+   * ważności i ponownej oceny, utworzone w oknie ciszy.
+   */
+  private pauseBatch(watch: Watch, first: Delivery): Delivery[] {
+    const plain = (d: Delivery) =>
+      d.watch === first.watch && d.next <= this.now() &&
+      this.durable.has(versionKey(d)) && this.collected(watch, d);
+    if (!plain(first)) return [first];
+    const batch: Delivery[] = [];
+    for (const d of this.state.deliveries) {
+      if (!plain(d)) continue;
+      if (
+        batch.length &&
+        batchText(watch.id, [...batch, d]).length > BATCH_CHARS
+      ) break;
+      batch.push(d);
+    }
+    return batch.length ? batch : [first];
+  }
+
+  /**
    * Wysyła należne, trwale zapisane wersje wpisów. Po każdym oczekiwaniu
    * (odczyt pliku, ponowna ocena) sprawdza, czy ta wersja wciąż jest w
    * kolejce: wynik pracy nad wersją zastąpioną albo usuniętą jest odrzucany.
+   * Wpis wysłany już razem z innymi z okna ciszy nie jest w kolejce.
    */
   private async deliver(): Promise<void> {
+    // Czujki, których wpis został w kolejce na później (ponowienie, niezapisana
+    // wersja, cisza, odrzucona ocena, błąd wysyłki): ich późniejsze wpisy
+    // czekają za nim do następnego przebiegu, żeby odbiorca nie dostał
+    // nowszych zdarzeń przed starszymi. Jedyny wyjątek: sygnał zależny od
+    // stanu (osobny dla każdego okna, z terminem ważności), który czeka na
+    // przyszły termin ponowienia – sygnały innych okien nie czekają za nim, bo
+    // wygasłyby w kolejce. Sygnał z należną próbą, którego wersja czeka tylko
+    // na trwały zapis, wstrzymuje resztę jak każdy inny wpis.
+    // O wyjątku decyduje wersja, która po próbie czeka w kolejce (mogła
+    // zastąpić tę z początku przebiegu); próba nieudana w tym przebiegu
+    // wstrzymuje resztę do następnego.
+    const held = new Set<string>();
     for (const delivery of [...this.state.deliveries]) {
-      if (
-        !this.live(delivery) || delivery.next > this.now() ||
-        !this.durable.has(versionKey(delivery))
-      ) {
-        continue;
+      if (held.has(delivery.watch)) continue;
+      const tried = delivery.next <= this.now();
+      try {
+        await this.deliverOne(delivery);
+      } catch (error) {
+        if (error === STOP) break;
+        throw error;
+      } finally {
+        const queued = this.waiting(delivery);
+        const retryLater = queued !== undefined &&
+          queued.check !== undefined && queued.next > this.now() &&
+          !(queued === delivery && tried);
+        if (queued && !retryLater) held.add(delivery.watch);
       }
-      // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
-      // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
-      // wysyłamy na cel z pamięci).
-      if (!this.listed) break;
+    }
+  }
+
+  /** Wersja tego wpisu, która nadal czeka w kolejce. */
+  private waiting(delivery: Delivery): Delivery | undefined {
+    return this.state.deliveries.find((d) =>
+      d.watch === delivery.watch && d.id === delivery.id
+    );
+  }
+
+  /** Jedna próba doręczenia wpisu ({@link deliver}); `STOP` kończy przebieg. */
+  private async deliverOne(delivery: Delivery): Promise<void> {
+    if (!this.live(delivery)) return;
+    if (
+      delivery.next > this.now() || !this.durable.has(versionKey(delivery))
+    ) {
+      return;
+    }
+    // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
+    // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
+    // wysyłamy na cel z pamięci).
+    if (!this.listed) throw STOP;
+    if (this.expired(delivery)) {
+      await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
+      return;
+    }
+    let batch = [delivery];
+    try {
+      // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
+      // Tak samo w oknie ciszy (zdarzenia są już zebrane, wyjdą po oknie).
+      const before = this.current(delivery.watch);
+      if (before && (this.quietUntil(before) || this.pausedUntil(before))) {
+        return;
+      }
+      const bot = botOf(delivery.watch);
+      let read = await this.fresh(bot);
+      if (read === null) return;
+      if (!this.live(delivery)) return;
+      const watch = this.current(delivery.watch);
+      if (!watch || this.quietUntil(watch) || this.pausedUntil(watch)) {
+        return;
+      }
+      // Sygnał zależny od stanu (np. nadwyżka limitów) sprawdzany ponownie
+      // tuż przed każdą próbą: nieaktualny jest wycofywany, nie wysyłany.
+      if (delivery.check !== undefined) {
+        const reason = watch.source.revalidate
+          ? await watch.source.revalidate(delivery.check)
+          : "źródło czujki nie potwierdza już tego sygnału";
+        // Ocena dotyczyła tej wersji; nowsza oceni się sama.
+        if (!this.live(delivery)) return;
+        // Ocena wiąże się z konfiguracją, według której ją wykonano: plik
+        // czytany ponownie; po zmianie czujki (np. okno ciszy, historia,
+        // wątek) wynik przepada, a wpis oceni się według nowej.
+        read = await this.fresh(bot);
+        if (read === null) return;
+        if (this.current(delivery.watch)?.signature !== watch.signature) {
+          this.log(
+            `${delivery.watch}: konfiguracja zmieniła się w trakcie ponownej oceny ${delivery.id}; ocena powtórzy się według nowej`,
+          );
+          return;
+        }
+        if (!this.live(delivery)) return;
+        if (reason !== null) {
+          await this.abandon(
+            delivery,
+            `wycofane przed doręczeniem: ${reason}`,
+          );
+          return;
+        }
+      }
+      // Ponowna ocena i sprawdzanie wątku trwają: termin ważności jeszcze
+      // raz, tuż przed samą wysyłką.
       if (this.expired(delivery)) {
         await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
-        continue;
+        return;
       }
-      try {
-        // W ciszy czujka nie budzi: wybudzenie czeka do jej końca.
-        const before = this.current(delivery.watch);
-        if (before && this.quietUntil(before)) continue;
-        if (!(await this.fresh(botOf(delivery.watch)))) continue;
-        if (!this.live(delivery)) continue;
-        const watch = this.current(delivery.watch);
-        if (!watch || this.quietUntil(watch)) continue;
-        // Sygnał zależny od stanu (np. nadwyżka limitów) sprawdzany ponownie
-        // tuż przed każdą próbą: nieaktualny jest wycofywany, nie wysyłany.
-        if (delivery.check !== undefined) {
-          const reason = watch.source.revalidate
-            ? await watch.source.revalidate(delivery.check)
-            : "źródło czujki nie potwierdza już tego sygnału";
-          // Ocena dotyczyła tej wersji; nowsza oceni się sama.
-          if (!this.live(delivery)) continue;
-          if (reason !== null) {
-            await this.abandon(
-              delivery,
-              `wycofane przed doręczeniem: ${reason}`,
-            );
-            continue;
-          }
+      // Dalej tylko według aktualnej konfiguracji (po ponownej ocenie –
+      // tej samej, według której oceniono).
+      const target = this.current(delivery.watch);
+      if (!target) return;
+      batch = this.pauseBatch(target, delivery);
+      let text = redact(batchText(target.id, batch));
+      // Gotowa wiadomość (po ukryciu sekretów) też mieści się w limicie.
+      while (batch.length > 1 && text.length > BATCH_CHARS) {
+        batch = batch.slice(0, -1);
+        text = redact(batchText(target.id, batch));
+      }
+      // Cisza i okno ciszy sprawdzane po przygotowaniu treści, tuż przed
+      // wysyłką: granica mogła minąć w trakcie oceny albo składania porcji.
+      if (this.quietUntil(target) || this.pausedUntil(target)) {
+        batch = [delivery];
+        return;
+      }
+      // Konfiguracja, według której wysyłamy, nadal jest ostatnim przyjętym
+      // odczytem pliku (po każdym oczekiwaniu od odczytu nowszy mógł zastać
+      // brak pliku albo inną treść).
+      if (!this.confirmed(bot, read)) {
+        batch = [delivery];
+        return;
+      }
+      await this.options.wake(target.thread, text, target.environment);
+      // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
+      // wysyłki zastąpiła wysłaną o tym samym ID, też jest już doręczona –
+      // ale tylko u tego samego adresata (wątek i środowisko z bieżącej
+      // konfiguracji); dla nowego adresata czeka na własną wysyłkę.
+      const latest = this.current(delivery.watch);
+      const same = latest !== undefined && latest.thread === target.thread &&
+        (latest.environment ?? null) === (target.environment ?? null);
+      const ids = new Set(batch.map((d) => d.id));
+      const sent = this.state.deliveries.filter((d) =>
+        batch.includes(d) || (same && ids.has(d.id))
+      );
+      this.state.deliveries = this.state.deliveries.filter((d) =>
+        !sent.includes(d)
+      );
+      for (const d of [...batch, ...sent]) this.durable.delete(versionKey(d));
+      for (const d of batch) {
+        if (d.check !== undefined) {
+          this.markDelivered(d.watch, d.base ?? d.id);
         }
-        // Ponowna ocena i sprawdzanie wątku trwają: termin ważności jeszcze
-        // raz, tuż przed samą wysyłką.
-        if (this.expired(delivery)) {
-          await this.abandon(delivery, "wygasło przed doręczeniem (porzucone)");
-          continue;
-        }
-        await this.options.wake(
-          watch.thread,
-          redact(delivery.text),
-          watch.environment,
-        );
-        // Odbiorca rozpoznaje wybudzenie po ID: wersja, która w trakcie
-        // wysyłki zastąpiła tę o tym samym ID, też jest już doręczona – ale
-        // tylko u tego samego adresata (wątek i środowisko z bieżącej
-        // konfiguracji); dla nowego adresata czeka na własną wysyłkę.
-        const latest = this.current(delivery.watch);
-        const same = latest !== undefined && latest.thread === watch.thread &&
-          (latest.environment ?? null) === (watch.environment ?? null);
-        const sent = this.state.deliveries.filter((d) =>
-          d === delivery || (same && d.id === delivery.id)
-        );
-        this.state.deliveries = this.state.deliveries.filter((d) =>
-          !sent.includes(d)
-        );
-        this.durable.delete(versionKey(delivery));
-        for (const d of sent) this.durable.delete(versionKey(d));
-        if (delivery.check !== undefined) {
-          this.markDelivered(delivery.watch, delivery.base ?? delivery.id);
-        }
-        this.log(`${delivery.watch}: doręczono wybudzenie ${delivery.id}`);
-        if (sent.some((d) => d !== delivery)) {
-          this.log(
-            `${delivery.watch}: nowsza wersja wybudzenia ${delivery.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
-          );
-        } else if (
-          this.state.deliveries.some((d) => d.id === delivery.id)
-        ) {
-          this.log(
-            `${delivery.watch}: nowsza wersja wybudzenia ${delivery.id} czeka na wysyłkę do zmienionego adresata`,
-          );
-        }
-      } catch (error) {
-        delivery.attempts++;
-        delivery.error = message(error);
-        delivery.next = this.now() + backoff(delivery.attempts, 30_000);
+      }
+      this.log(
+        `${delivery.watch}: doręczono wybudzenie ${[...ids].join(", ")}`,
+      );
+      for (const d of sent) {
+        if (batch.includes(d)) continue;
         this.log(
-          `${delivery.watch}: nie doręczono ${delivery.id} (${delivery.attempts}. próba): ${delivery.error}`,
+          `${d.watch}: nowsza wersja wybudzenia ${d.id} zastąpiła je w trakcie wysyłki; uznana za doręczoną`,
         );
       }
-      await this.persist();
+      for (const d of this.state.deliveries) {
+        if (!ids.has(d.id)) continue;
+        this.log(
+          `${d.watch}: nowsza wersja wybudzenia ${d.id} czeka na wysyłkę do zmienionego adresata`,
+        );
+      }
+    } catch (error) {
+      for (const d of batch) {
+        d.attempts++;
+        d.error = message(error);
+        d.next = this.now() + backoff(d.attempts, 30_000);
+        this.log(
+          `${d.watch}: nie doręczono ${d.id} (${d.attempts}. próba): ${d.error}`,
+        );
+      }
     }
+    await this.persist();
   }
 }
