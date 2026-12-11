@@ -54,6 +54,11 @@ export function deliveryId(
   );
 }
 
+/** Bot, do którego należy czujka (`bot/nazwa`). */
+function botOf(watchId: string): string {
+  return watchId.slice(0, watchId.lastIndexOf("/"));
+}
+
 export class Daemon {
   state!: State;
   private readonly files = new Map<string, BotFile>();
@@ -86,8 +91,7 @@ export class Daemon {
 
   /** Czujka o tym ID w aktualnej konfiguracji. */
   current(id: string): Watch | undefined {
-    const bot = id.slice(0, id.lastIndexOf("/"));
-    return this.files.get(bot)?.watches.find((w) => w.id === id);
+    return this.files.get(botOf(id))?.watches.find((w) => w.id === id);
   }
 
   /** Jedno tyknięcie; czeka na wszystko, co uruchomiło (wygodne w testach). */
@@ -127,35 +131,10 @@ export class Daemon {
     try {
       for await (const entry of Deno.readDir(this.options.botsDir)) {
         if (entry.name.startsWith(".") || entry.isFile) continue;
-        const path = `${this.options.botsDir}/${entry.name}/czujki.toml`;
-        let stamp: string;
-        let text: string;
-        try {
-          // Zmiana wykrywana po skrócie treści (mtime i rozmiar mogą się nie zmienić).
-          text = await Deno.readTextFile(path);
-          stamp = await digest(text);
-        } catch (error) {
-          if (error instanceof Deno.errors.NotFound) continue;
-          seen.add(entry.name);
-          changed = this.fileError(entry.name, path, error) || changed;
-          continue;
-        }
+        const result = await this.loadBot(entry.name);
+        if (result === null) continue;
         seen.add(entry.name);
-        if (this.files.get(entry.name)?.stamp === stamp) continue;
-        changed = true;
-        try {
-          const watches = parseBotFile(entry.name, text, this.options.deps);
-          this.files.set(entry.name, { stamp, watches });
-          delete this.state.files[entry.name];
-          this.log(`czujka: wczytano ${path} (czujek: ${watches.length})`);
-          for (const w of watches) {
-            this.log(
-              `czujka: ${w.id} → ${w.source.description}; wątek ${w.thread}`,
-            );
-          }
-        } catch (error) {
-          this.fileError(entry.name, path, error, stamp);
-        }
+        changed = result || changed;
       }
       this.listed = true;
       if (this.state.dirError) {
@@ -193,6 +172,58 @@ export class Daemon {
         );
     }
     if (changed) await this.persist();
+  }
+
+  /**
+   * Czyta plik czujki.toml jednego bota (zmiana wykrywana po skrócie treści, bo
+   * mtime i rozmiar mogą się nie zmienić). Zwraca, czy coś się zmieniło, albo
+   * `null`, gdy pliku nie ma.
+   */
+  private async loadBot(bot: string): Promise<boolean | null> {
+    const path = `${this.options.botsDir}/${bot}/czujki.toml`;
+    let stamp: string;
+    let text: string;
+    try {
+      text = await Deno.readTextFile(path);
+      stamp = await digest(text);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return null;
+      return this.fileError(bot, path, error);
+    }
+    if (this.files.get(bot)?.stamp === stamp) return false;
+    try {
+      const watches = parseBotFile(bot, text, this.options.deps);
+      this.files.set(bot, { stamp, watches });
+      delete this.state.files[bot];
+      this.log(`czujka: wczytano ${path} (czujek: ${watches.length})`);
+      for (const w of watches) {
+        this.log(
+          `czujka: ${w.id} → ${w.source.description}; wątek ${w.thread}`,
+        );
+      }
+    } catch (error) {
+      this.fileError(bot, path, error, stamp);
+    }
+    return true;
+  }
+
+  /**
+   * Ponowny odczyt pliku bota tuż przed zatwierdzeniem wyniku albo doręczeniem.
+   * `true`, gdy plik jest czytelny i poprawny; konfiguracja w pamięci jest wtedy
+   * aktualna (po zmianie – wczytana na nowo).
+   */
+  private async fresh(bot: string): Promise<boolean> {
+    let result: boolean | null;
+    try {
+      result = await this.loadBot(bot);
+    } catch (error) {
+      this.log(
+        `czujka: nie można sprawdzić pliku bota ${bot}: ${message(error)}`,
+      );
+      return false;
+    }
+    if (result) await this.persist();
+    return result !== null && !this.files.get(bot)?.error;
   }
 
   /** Zapisuje błąd pliku bota; jego czujki stoją, a ich stan zostaje. */
@@ -291,9 +322,16 @@ export class Daemon {
     }
   }
 
-  /** Wynik przebiegu liczy się tylko, jeśli konfiguracja czujki się nie zmieniła. */
-  private stale(watch: Watch): boolean {
-    if (this.current(watch.id)?.signature === watch.signature) return false;
+  /**
+   * Wynik przebiegu liczy się tylko, jeśli plik bota da się teraz odczytać, a
+   * konfiguracja czujki się nie zmieniła; inaczej kursor zostaje i przebieg
+   * powtórzy się wg aktualnej konfiguracji.
+   */
+  private async stale(watch: Watch): Promise<boolean> {
+    const fresh = await this.fresh(botOf(watch.id));
+    if (fresh && this.current(watch.id)?.signature === watch.signature) {
+      return false;
+    }
     this.log(
       `${watch.id}: konfiguracja zmieniła się w trakcie przebiegu; wynik odrzucony`,
     );
@@ -319,7 +357,7 @@ export class Daemon {
         if (chain.pass) matches.push({ item, verdicts: chain.verdicts });
       }
     } catch (error) {
-      if (this.stale(watch)) return;
+      if (await this.stale(watch)) return;
       const failures = ws.failures + 1;
       const text = message(error);
       this.state.watches[watch.id] = {
@@ -332,7 +370,7 @@ export class Daemon {
       await this.persist();
       return;
     }
-    if (this.stale(watch)) return;
+    if (await this.stale(watch)) return;
     for (const note of result.notes) this.log(`${watch.id}: ${note}`);
     const at = new Date(this.now()).toISOString();
     const failures = result.error ? ws.failures + 1 : 0;
@@ -388,9 +426,11 @@ export class Daemon {
       if (delivery.next > this.now() || !this.durable.has(delivery.id)) {
         continue;
       }
-      // Cel z aktualnej konfiguracji; gdy katalogu albo pliku bota nie da się
-      // odczytać, wybudzenie czeka (nie wysyłamy na cel z pamięci).
+      // Cel z aktualnej konfiguracji, odczytanej z pliku tuż przed wysyłką; gdy
+      // katalogu albo pliku bota nie da się odczytać, wybudzenie czeka (nie
+      // wysyłamy na cel z pamięci).
       if (!this.listed) break;
+      if (!(await this.fresh(botOf(delivery.watch)))) continue;
       const watch = this.current(delivery.watch);
       if (!watch) continue;
       try {

@@ -40,7 +40,7 @@ interface Env {
   wakeFails: { value: boolean };
   jev: { status: number; score?: number };
   saveFails: { value: boolean };
-  gate: { wait?: Promise<void> };
+  gate: { wait?: Promise<void>; reached?: () => void };
   daemon: () => Promise<Daemon>;
 }
 
@@ -82,6 +82,7 @@ async function setup(): Promise<Env> {
       const deps: Deps = {
         secret: flotaSecrets(configTs),
         connect: async () => {
+          env.gate.reached?.();
           await env.gate.wait;
           return server.conn();
         },
@@ -645,4 +646,56 @@ Deno.test("demon: przy nieczytelnym katalogu botów wybudzenia czekają", async 
   later(env);
   await d.tick();
   assertEquals(env.woken.map((w) => w.thread), ["bot-alfa"]);
+});
+
+Deno.test("demon: zmiana wątku w trakcie przebiegu IMAP – nic do starego wątku, mail dochodzi do nowego", async () => {
+  const env = await setup();
+  const d = await started(env);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  env.server.add(1, mail({ subject: "W trakcie" }));
+  later(env);
+  let release!: () => void;
+  env.gate.wait = new Promise((r) => (release = r));
+  const reached = new Promise<void>((r) => (env.gate.reached = r));
+  const tick = d.tick();
+  await reached;
+  env.gate.reached = undefined;
+  // Plik zmienia się, zanim demon zdąży go przeskanować w kolejnym tyknięciu.
+  await Deno.writeTextFile(path, FILE("maile", "bot-nowy"));
+  release();
+  env.gate.wait = undefined;
+  await tick;
+  assertEquals(env.woken, [], "nic do starego wątku");
+  await d.tick();
+  assertEquals(env.woken.map((w) => w.thread), ["bot-nowy"]);
+  assertStringIncludes(env.woken[0].text, "W trakcie");
+});
+
+Deno.test("demon: plik bota zmieniony albo nieczytelny tuż przed doręczeniem – cel z pliku, nie z pamięci", async () => {
+  const env = await setup();
+  const d = await started(env);
+  const path = `${env.bots}/alfa/czujki.toml`;
+  const delivering = () =>
+    (d as unknown as { delivering?: Promise<void> }).delivering;
+  env.server.add(1, mail({}));
+  env.wakeFails.value = true;
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  env.clock.now += 31_000; // ponowienie należne, przebieg czujki jeszcze nie
+  await d.reload();
+  await Deno.chmod(path, 0o000);
+  try {
+    d.startDue();
+    await delivering();
+    assertEquals(env.woken, [], "nieczytelny plik: wybudzenie czeka");
+  } finally {
+    await Deno.chmod(path, 0o644);
+  }
+  await d.reload();
+  await Deno.writeTextFile(path, FILE("maile", "bot-nowy"));
+  d.startDue();
+  await delivering();
+  assertEquals(env.woken.map((w) => w.thread), ["bot-nowy"]);
 });
