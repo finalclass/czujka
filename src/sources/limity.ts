@@ -41,6 +41,7 @@ import {
   forecast,
   limit,
   measureWindow,
+  percent,
   trusted,
   type WindowState,
 } from "../limity/prognoza.ts";
@@ -290,7 +291,7 @@ function windowLine(w: WindowAssessment, now: number): string {
   const r = w.result;
   return `${w.window.name} [${w.window.role}, ${
     STATE_LABEL[r.state].toLowerCase()
-  }]: ${r.used === undefined ? "—" : `${r.used}%`}, reset ${
+  }]: ${r.used === undefined ? "—" : percent(r.used)}, reset ${
     r.reset ? `${iso(r.reset)} (za ${hours(r.reset - now)} h)` : "—"
   }${r.ratePerDay !== undefined ? `, tempo ${r.ratePerDay} pp/dobę` : ""}${
     r.projected !== undefined ? `, prognoza ${r.projected}%` : ""
@@ -663,7 +664,9 @@ export class LimitsSource implements Source {
     const r = w.result;
     const expires = this.expires(o, now);
     const fields: Record<string, string> = {
-      okno: `${w.window.name}: zużyte ${r.used}%, reset ${iso(r.reset!)} (za ${
+      okno: `${w.window.name}: zużyte ${percent(r.used!)}, reset ${
+        iso(r.reset!)
+      } (za ${
         hours(r.reset! - now)
       } h), tempo ${r.ratePerDay} pp/dobę (z zapasem ×${p.margin}), prognoza przy resecie ${r.projected}%, rezerwa ${r.reserve} pp ponad bufor ${p.buffer} pp`,
       ...pauseFields(r, p),
@@ -672,7 +675,9 @@ export class LimitsSource implements Source {
     };
     for (const a of o.pools) {
       const limits = a.constraints.map((c) =>
-        `${c.window.name} zużyte ${c.result.used}%, najwyżej ${c.result.reserve} pp ponad bufor${
+        `${c.window.name} zużyte ${
+          percent(c.result.used!)
+        }, najwyżej ${c.result.reserve} pp ponad bufor${
           c.result.reset ? ` do ${iso(c.result.reset)}` : ""
         }`
       );

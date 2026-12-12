@@ -37,6 +37,7 @@ import {
   forecast,
   limit,
   measureWindow,
+  percent,
   vet,
 } from "../limity/prognoza.ts";
 import { LimitsSource, opportunities } from "./limity.ts";
@@ -901,6 +902,20 @@ Deno.test("limity prognoza: sprzeczne, nieświeże i bez resetu nie dają sygna�
   );
   const cold = forecast(undefined, [], combine([r(20, RESET)], T0, p), T0, p);
   assertStringIncludes(cold.reason!, "zimny start");
+});
+
+Deno.test("limity prognoza: procent w opisie z jednym miejscem po przecinku", () => {
+  assertEquals(percent(83.00994485616684), "83%");
+  assertEquals(percent(87.37812345678), "87.4%");
+  assertEquals(percent(11.29), "11.3%");
+  const p = config().params;
+  const conflict = combine(
+    [reading(20.123456789, RESET), reading(30.987654321, RESET)],
+    T0,
+    p,
+  );
+  assert(!conflict.ok);
+  assertStringIncludes(conflict.reason, "(20.1% / 31%)");
 });
 
 Deno.test("limity prognoza (L1-5): ograniczenie bez historii lub resetu nie zatwierdza", () => {

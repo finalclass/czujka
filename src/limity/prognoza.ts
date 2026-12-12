@@ -90,8 +90,9 @@ export function vet(
       if (Math.abs(r.usedPercent - prev.used) > p.tolerance) {
         return {
           ok: false,
-          reason:
-            `sprzeczne pomiary kolektora ${collector} (${prev.used}% i ${r.usedPercent}% z tym samym czasem pomiaru)`,
+          reason: `sprzeczne pomiary kolektora ${collector} (${
+            percent(prev.used)
+          } i ${percent(r.usedPercent)} z tym samym czasem pomiaru)`,
         };
       }
     } else if (!sameReset) {
@@ -157,7 +158,7 @@ export function combine(
   if (Math.max(...used) - Math.min(...used) > p.tolerance) {
     return {
       ok: false,
-      reason: `sprzeczne pomiary (${used.join(" / ")}%)`,
+      reason: `sprzeczne pomiary (${used.map(percent).join(" / ")})`,
     };
   }
   const resets = fresh.map((r) => r.resetsAt);
@@ -214,6 +215,9 @@ export interface Forecast {
 }
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
+
+/** Procent do wyświetlenia: jedno miejsce po przecinku (porównania używają wartości bez zaokrągleń). */
+export const percent = (n: number): string => `${round1(n)}%`;
 
 /** Udział czasu odcinka pokryty próbkami (przerwy ponad `gapMs` się nie liczą). */
 export function coverage(samples: Segment["samples"], gapMs: number): number {
@@ -346,7 +350,9 @@ function clash(
   }
   const other = twins.find(([, used]) => Math.abs(used - m.used) > p.tolerance);
   return other
-    ? `sprzeczne pomiary (${other[1]}% i ${m.used}% z tym samym czasem pomiaru)`
+    ? `sprzeczne pomiary (${percent(other[1])} i ${
+      percent(m.used)
+    } z tym samym czasem pomiaru)`
     : undefined;
 }
 
@@ -593,7 +599,9 @@ function limitRaw(
   if (used >= 100 - p.buffer) {
     return {
       ok: false,
-      reason: `ograniczenie wyczerpane (${used}% zużyte, bufor ${p.buffer} pp)`,
+      reason: `ograniczenie wyczerpane (${
+        percent(used)
+      } zużyte, bufor ${p.buffer} pp)`,
       ...withReset,
     };
   }
