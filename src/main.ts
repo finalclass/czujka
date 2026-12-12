@@ -35,7 +35,7 @@ import {
 import { flotaSecrets, redact } from "./secrets.ts";
 import { FileSource } from "./sources/file.ts";
 import { StateStore } from "./state.ts";
-import { t3Waker } from "./wake.ts";
+import { answerGuard, NO_ANSWER_UNSUPPORTED, t3Waker } from "./wake.ts";
 
 const USAGE =
   `czujka-botow – demon, który budzi boty T3, gdy w źródle pojawi się coś nowego.
@@ -326,6 +326,7 @@ async function check(args: string[]): Promise<number> {
     if (watch.environment) {
       if (remoteCommand) {
         problems += await checkRemoteThread(watch.environment, remoteCommand);
+        problems += await checkAnswerGuard([remoteCommand]);
       }
       continue;
     }
@@ -342,12 +343,35 @@ async function check(args: string[]): Promise<number> {
         `  BŁĄD  nie znaleziono wątku ${watch.thread} (t3 thread show)`,
       );
     }
+    problems += await checkAnswerGuard([
+      t3Path(),
+      ...(remoteCommand ? [remoteCommand] : []),
+    ]);
   }
   if (!watches.length && !broken.length) {
     console.log("Plik nie zawiera czujek ([[czujka]]).");
   }
   console.log(problems ? `Problemów: ${problems}.` : "Wszystko w porządku.");
   return problems ? 1 : 0;
+}
+
+/**
+ * Czy któreś z poleceń (w kolejności, w jakiej używa ich demon) potrafi
+ * budzić bez odpowiadania na pytanie do użytkownika. Nic nie jest wysyłane.
+ */
+async function checkAnswerGuard(commands: string[]): Promise<number> {
+  for (const command of commands) {
+    const guard = await answerGuard(command);
+    if (guard === "brak") continue;
+    console.log(
+      guard === "flaga"
+        ? `  ok    thread send zna --no-answer (${command})`
+        : `  ok    thread send bez --no-answer, ale ta wersja T3 nie odpowiada na pytania (${command})`,
+    );
+    return 0;
+  }
+  console.log(`  BŁĄD  ${NO_ANSWER_UNSUPPORTED}`);
+  return 1;
 }
 
 /**
@@ -611,7 +635,13 @@ async function status(): Promise<number> {
       `Wybudzenie ${d.id} dla ${d.watch} czeka od ${
         new Date(d.created).toISOString()
       } (prób: ${d.attempts}, następna: ${new Date(d.next).toISOString()})${
-        d.error ? `: ${d.error}` : ""
+        d.awaitsAnswer !== undefined
+          ? `: wątek od ${
+            new Date(d.awaitsAnswer).toISOString()
+          } czeka na odpowiedź użytkownika na pytanie; nic nie wysłano, to nie awaria`
+          : d.error
+          ? `: ${d.error}`
+          : ""
       }`,
     );
   }

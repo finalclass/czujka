@@ -20,7 +20,7 @@ import type {
   Withdrawal,
 } from "./state.ts";
 import type { PollResult } from "./types.ts";
-import type { Waker } from "./wake.ts";
+import { AwaitsAnswerError, type Waker } from "./wake.ts";
 
 export const ITEM_LIMIT = 50;
 /**
@@ -30,6 +30,8 @@ export const ITEM_LIMIT = 50;
  */
 export const ROUNDS = 10;
 export const TICK_MS = 5_000;
+/** Co ile ponawiać wybudzenie wątku, który czeka na odpowiedź użytkownika. */
+export const AWAITS_ANSWER_MS = 5 * 60_000;
 /** Największe łączne wybudzenie z wybudzeń zebranych w oknie ciszy. */
 export const BATCH_CHARS = 3 * WAKE_CHARS;
 /** Separator wybudzeń w porcji po oknie ciszy. */
@@ -992,6 +994,9 @@ export class Daemon {
           created: old.created,
           attempts: old.attempts,
           ...(old.error !== undefined ? { error: old.error } : {}),
+          ...(old.awaitsAnswer !== undefined
+            ? { awaitsAnswer: old.awaitsAnswer }
+            : {}),
         };
         this.log(`${watch.id}: wybudzenie ${id} zastąpione nową wersją`);
       }
@@ -1259,6 +1264,18 @@ export class Daemon {
       }
     } catch (error) {
       for (const d of batch) {
+        // Pytanie do użytkownika to nie awaria: bez licznika prób i bez
+        // rosnącej przerwy; w dzienniku tylko początek czekania.
+        if (error instanceof AwaitsAnswerError) {
+          if (d.awaitsAnswer === undefined) {
+            d.awaitsAnswer = this.now();
+            this.log(`${d.watch}: ${d.id} czeka w kolejce: ${error.message}`);
+          }
+          delete d.error;
+          d.next = this.now() + AWAITS_ANSWER_MS;
+          continue;
+        }
+        delete d.awaitsAnswer;
         d.attempts++;
         d.error = message(error);
         d.next = this.now() + backoff(d.attempts, 30_000);

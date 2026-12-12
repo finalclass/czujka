@@ -5,6 +5,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import {
+  AWAITS_ANSWER_MS,
   backoff,
   BATCH_CHARS,
   Daemon,
@@ -15,8 +16,14 @@ import {
 import { REST_CHARS, WAKE_CHARS, WAKE_LIMIT } from "./message.ts";
 import { flotaSecrets } from "./secrets.ts";
 import { type Delivery, type State, StateStore } from "./state.ts";
-import { fakeConfigScript, FakeImap, mail, script } from "./testing/fakes.ts";
-import { t3Waker, type Waker } from "./wake.ts";
+import {
+  fakeConfigScript,
+  FakeImap,
+  mail,
+  script,
+  t3Cli,
+} from "./testing/fakes.ts";
+import { AwaitsAnswerError, t3Waker, type Waker } from "./wake.ts";
 import type { Deps } from "./config.ts";
 import type { Quiet } from "./czas.ts";
 
@@ -2428,8 +2435,101 @@ Deno.test("demon (U-2): wątek w połączonym środowisku tylko osobnym poleceni
   assert(lines.every((l) => l.startsWith("t3-srodowiska ")), lines.join("\n"));
   assertEquals(
     lines.at(-1),
-    "t3-srodowiska thread send --environment srodowisko-1 bot-alfa - --json",
+    "t3-srodowiska thread send --environment srodowisko-1 --no-answer bot-alfa - --json",
   );
+});
+
+Deno.test("demon (--no-answer): pytanie w wątku wstrzymuje wybudzenie, nie jest awarią i nic nie ginie", async () => {
+  for (const environment of [undefined, "srodowisko-1"]) {
+    const env = await setup();
+    const cli = await t3Cli(env.dir, "cli", {
+      version: "0.1.16",
+      flag: true,
+      answers: true,
+    });
+    env.wake = environment ? t3Waker("/nie-ma-t3", cli) : t3Waker(cli);
+    const sent = () => Deno.readTextFile(`${env.dir}/wyslane`).catch(() => "");
+    env.server.add(1, mail({ subject: "Stary" }));
+    await Deno.writeTextFile(
+      `${env.bots}/alfa/czujki.toml`,
+      environment
+        ? FILE("maile", "bot-alfa").replace(
+          'watek = "bot-alfa"',
+          `watek = "bot-alfa"\nsrodowisko = "${environment}"`,
+        )
+        : FILE("maile", "bot-alfa"),
+    );
+    let d = await env.daemon();
+    await d.tick();
+    await Deno.writeTextFile(`${env.dir}/pytanie`, "");
+    env.server.add(2, mail({ subject: "Pierwszy" }));
+    later(env);
+    const since = env.clock.now;
+    await d.tick();
+    // Doba czekania: dużo prób, żadna nie liczy się jako awaria.
+    for (let i = 0; i < 24; i++) {
+      later(env, 60 * 60_000);
+      await d.tick();
+    }
+    env.server.add(3, mail({ subject: "Drugi" }));
+    later(env, 60 * 60_000);
+    await d.tick();
+    assertEquals(d.state.deliveries.length, 2);
+    const [first, second] = d.state.deliveries;
+    assertEquals(first.attempts, 0);
+    assertEquals(first.error, undefined);
+    assertEquals(first.awaitsAnswer, since);
+    assertEquals(first.next, env.clock.now + AWAITS_ANSWER_MS);
+    assertEquals(second.awaitsAnswer, undefined, "czeka za pierwszym");
+    assertEquals(await sent(), "");
+    assertEquals(
+      env.logs.filter((l) => l.includes("czeka na odpowiedź")).length,
+      1,
+      "jeden wpis w dzienniku na czekanie",
+    );
+    assert(!env.logs.some((l) => l.includes("nie doręczono")));
+    // Restart demona: kolejka z dysku, po odpowiedzi użytkownika wychodzi
+    // wszystko, po kolei.
+    d = await env.daemon();
+    assertEquals(d.state.deliveries[0].awaitsAnswer, since);
+    await Deno.remove(`${env.dir}/pytanie`);
+    later(env, AWAITS_ANSWER_MS);
+    await d.tick();
+    assertEquals(d.state.deliveries.length, 0);
+    const text = await sent();
+    assert(text.indexOf("Pierwszy") >= 0, text);
+    assert(text.indexOf("Drugi") > text.indexOf("Pierwszy"), text);
+    assert(!text.includes("ODPOWIEDŹ"), text);
+  }
+});
+
+Deno.test("demon (--no-answer): awaria i pytanie na przemian – licznik tylko z awarii", async () => {
+  const env = await setup();
+  env.server.add(1, mail({ subject: "Stary" }));
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa"),
+  );
+  let failure: Error = new Error("serwer T3 nie działa");
+  env.wake = () => Promise.reject(failure);
+  const d = await env.daemon();
+  await d.tick();
+  env.server.add(2, mail({ subject: "Nowy" }));
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries[0].attempts, 1);
+  failure = new AwaitsAnswerError();
+  later(env);
+  await d.tick();
+  assertEquals(d.state.deliveries[0].attempts, 1);
+  assertEquals(d.state.deliveries[0].error, undefined);
+  assertEquals(d.state.deliveries[0].awaitsAnswer, env.clock.now);
+  failure = new Error("serwer T3 nie działa");
+  later(env, AWAITS_ANSWER_MS);
+  await d.tick();
+  assertEquals(d.state.deliveries[0].attempts, 2);
+  assertEquals(d.state.deliveries[0].awaitsAnswer, undefined);
+  assertEquals(d.state.deliveries[0].error, "serwer T3 nie działa");
 });
 
 // ---------------------------------------------------------------- okna ciszy

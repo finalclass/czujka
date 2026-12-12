@@ -65,6 +65,11 @@ export interface Delivery {
   attempts: number;
   next: number;
   error?: string;
+  /**
+   * Od kiedy (ms od epoki) wysyłkę wstrzymuje pytanie do użytkownika w wątku.
+   * To nie awaria: nie liczy się do `attempts` i nie ma `error`.
+   */
+  awaitsAnswer?: number;
   /** Po tej chwili (ms od epoki) niedoręczone wybudzenie jest porzucane. */
   expires?: number;
   /** Dane do ponownej oceny przez źródło tuż przed każdą próbą wysyłki. */
@@ -124,6 +129,7 @@ function validDelivery(v: unknown): boolean {
     typeof v.watch === "string" && typeof v.text === "string" &&
     isNumber(v.created) && Number.isSafeInteger(v.attempts) &&
     isNumber(v.next) && optString(v.error) && optString(v.check) &&
+    (v.awaitsAnswer === undefined || isNumber(v.awaitsAnswer)) &&
     (v.expires === undefined || isNumber(v.expires)) &&
     (v.version === undefined || isNumber(v.version)) && optString(v.base);
 }

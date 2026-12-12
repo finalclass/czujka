@@ -198,3 +198,41 @@ export function fakeConfigScript(
     `case "$1" in\n${cases}\n  *) echo "missing $1" >&2; exit 1 ;;\nesac`,
   );
 }
+
+/**
+ * Atrapa CLI T3: `thread send`, `--version` i pomoc. Bez `flag` odrzuca
+ * `--no-answer` jak prawdziwe (kod 1, bez czytania stdin). Gdy istnieje plik
+ * `<dir>/pytanie`, wątek czeka na odpowiedź: z flagą kod 4, bez flagi wersja
+ * od 0.1.16 zapisuje ODPOWIEDŹ. Wysyłki trafiają do `<dir>/wyslane`, każde
+ * wywołanie do `<dir>/wywolania`.
+ */
+export function t3Cli(
+  dir: string,
+  name: string,
+  o: { version: string; flag: boolean; answers?: boolean },
+): Promise<string> {
+  return script(
+    dir,
+    name,
+    `echo "${name} $*" >> "${dir}/wywolania"
+if [ "$1" = "--version" ]; then echo "t3 v${o.version}"; exit 0; fi
+case " $* " in
+  *" --help "*) echo "Usage: t3 thread send --environment ${
+      o.flag ? "--no-answer" : ""
+    }"; exit 0 ;;
+  *" --no-answer "*)
+    ${
+      o.flag
+        ? `if [ -e "${dir}/pytanie" ]; then cat >/dev/null; echo "Not sent: thread x is waiting for an answer to a question, and --no-answer is set." >&2; exit 4; fi`
+        : `echo "USAGE"; echo "ERROR" >&2; echo "  Unrecognized flag: --no-answer in command t3 thread send" >&2; exit 1`
+    } ;;
+esac
+tresc=$(cat)
+if [ -e "${dir}/pytanie" ] && ${o.answers ? "true" : "false"}; then
+  echo "ODPOWIEDŹ ${name}" >> "${dir}/wyslane"
+else
+  echo "${name}: $tresc" >> "${dir}/wyslane"
+fi
+echo '{"delivery":"queued"}'`,
+  );
+}

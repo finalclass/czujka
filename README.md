@@ -418,6 +418,35 @@ ograniczenia = ["piec-godzin"]       # okna, które nie mogą być bliskie wycze
   `--allow-read` usługi, adres usługi `usage` do `--allow-net`; po zmianie
   trzeba `czujka-botow instaluj`.
 
+### Pytania do użytkownika (`--no-answer`)
+
+Od T3 0.1.16 `t3 thread send` do wątku, który czeka na odpowiedź użytkownika na
+pytanie, **staje się tą odpowiedzią**. Wybudzenie nigdy nie może odpowiedzieć za
+użytkownika, więc każda wysyłka (lokalna i do połączonego środowiska) idzie z
+`--no-answer`.
+
+- Kod 4 (wątek czeka na odpowiedź): nic nie wysłano, wybudzenie zostaje w
+  kolejce i jest ponawiane co 5 minut, bez końca. To nie awaria: nie rośnie
+  licznik prób ani przerwa, w dzienniku jest jeden wpis na początku czekania, a
+  `czujka-botow status` pokazuje, od kiedy wątek czeka na odpowiedź. Późniejsze
+  wybudzenia tej czujki czekają w kolejności. Sygnał z terminem ważności (np.
+  nadwyżka limitów) nadal wygasa w swoim terminie i jest oceniany ponownie.
+- Obsługi flagi czujka nie zapamiętuje. Polecenie, które jej nie zna, odrzuca ją
+  przed wysłaniem czegokolwiek; dopiero wtedy czujka pyta je o wersję i tylko
+  dla T3 0.1.0–0.1.15 (te wersje nie odpowiadają na pytania) wysyła bez flagi.
+  Po podmianie CLI flaga działa więc od najbliższej próby, bez ponownej
+  instalacji i restartu.
+- Nowsze albo nierozpoznane T3 bez tej flagi nie dostaje wybudzeń. Wątek lokalny
+  budzi wtedy polecenie z `CZUJKA_T3_SRODOWISKA` (bez `--environment`), o ile
+  jest ustawione i samo jest bezpieczne; inaczej wybudzenie czeka w kolejce z
+  błędem. To zwykły stan po aktualizacji: wydanie T3 nie ma `--no-answer`, ma ją
+  tylko CLI forka.
+- `czujka-botow sprawdz` (bez `--bez-t3`) pokazuje, którym poleceniem i jak
+  zabezpieczone pójdą wybudzenia.
+- Pytanie zadane dokładnie między sprawdzeniem a wysyłką nie dostanie
+  odpowiedzi: wiadomość staje wtedy w kolejce wątku. Prośby o zgodę
+  (uprawnienia) to nie pytania; wiadomość ich nie zatwierdza.
+
 ### Połączone środowiska (`srodowisko`)
 
 `srodowisko` (dowolna czujka) wskazuje wątek w połączonym środowisku T3. Zwykłe
@@ -425,7 +454,8 @@ polecenie `t3` nie zna flagi `--environment`, więc takie dostawy idą osobnym
 poleceniem ze zmiennej `CZUJKA_T3_SRODOWISKA` (bezwzględna ścieżka do CLI T3 ze
 wsparciem `t3 thread send --environment <id>`). Ustaw ją przed
 `czujka-botow instaluj`; trafi do jednostki i do `--allow-run`. Dostawy bez
-`srodowisko` nadal idą przez `CZUJKA_T3`.
+`srodowisko` idą przez `CZUJKA_T3`, a tym poleceniem tylko wtedy, gdy
+`CZUJKA_T3` nie ma bezpiecznej wysyłki (`--no-answer`, wyżej).
 
 - Bez tej zmiennej demon nie wysyła dostaw do połączonych środowisk (nigdy do
   lokalnego wątku o tym samym identyfikatorze); zostają w kolejce z błędem.
@@ -562,6 +592,8 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   jest w uprawnieniach usługi, czy obserwowany plik leży w katalogu bota, i
   istnienie wątku. Dla czujek ze `srodowisko` sprawdza `CZUJKA_T3_SRODOWISKA`
   (także w zainstalowanej usłudze) i flagę `--environment` tego polecenia.
+  Sprawdza też, czy wybudzenie nie odpowie na pytanie do użytkownika
+  (`--no-answer`).
 - `czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia
   ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, pasujące linie
   pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi i nie
@@ -574,11 +606,11 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   sprawdzania źródeł i bez wysyłki. Niemożliwa data albo godzina to błąd.
 - `czujka-botow status` – puls demona, błędy plików i katalogu, konto i wątek
   każdej czujki, plan i okno ciszy (czy czujka jest w ciszy i do kiedy), stan
-  czujek i kolejka wybudzeń (próby, następna próba, błąd). Dla źródła `limity`
-  także każdy kolektor osobno: stan odczytu (czy plik albo odpowiedź dało się
-  przeczytać, ostatnia próba i sukces) i wiek najnowszego pomiaru (udany odczyt
-  starych danych to problem), odkryci dostawcy i okna oraz ostatnia ocena każdej
-  puli.
+  czujek i kolejka wybudzeń (próby, następna próba, błąd albo czekanie na
+  odpowiedź użytkownika). Dla źródła `limity` także każdy kolektor osobno: stan
+  odczytu (czy plik albo odpowiedź dało się przeczytać, ostatnia próba i sukces)
+  i wiek najnowszego pomiaru (udany odczyt starych danych to problem), odkryci
+  dostawcy i okna oraz ostatnia ocena każdej puli.
 - `czujka-botow porzuc <ID>` – usuwa niedoręczone wybudzenie z kolejki; tylko
   przy zatrzymanej usłudze (`systemctl --user stop czujka-botow`).
 - `czujka-botow demon` – sam demon (zwykle uruchamia go systemd).

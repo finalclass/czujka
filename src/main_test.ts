@@ -10,6 +10,7 @@ import { parseBot } from "./config.ts";
 import { pausedAt } from "./okna_ciszy.ts";
 import { quietState } from "./czas.ts";
 import { StateStore } from "./state.ts";
+import { t3Cli } from "./testing/fakes.ts";
 
 const TOML = `
 [[czujka]]
@@ -295,6 +296,7 @@ Deno.test("sprawdz (U-2): czujka ze srodowisko wymaga osobnego polecenia T3 z --
       `case "$1 $2" in
   "environment list") echo '[{"environmentId":"srodowisko-1"}]' ;;
   "thread send") echo '${help}' ;;
+  "--version ") echo 't3 v0.1.13' ;;
 esac`,
     );
   await remote("Usage: t3 thread send <thread> <text>");
@@ -343,6 +345,76 @@ esac`,
   const log = await Deno.readTextFile(calls);
   assert(!log.includes(`t3 `), `zwykłe polecenie T3 wołane: ${log}`);
   assert(!log.includes("thread send bot-alfa"), "nic nie wysłano");
+});
+
+Deno.test("sprawdz (--no-answer): bez bezpiecznej wysyłki błąd, niczego nie wysyła", async () => {
+  const dir = await Deno.makeTempDir();
+  await Deno.writeTextFile(`${dir}/czujki.toml`, TOML);
+  await Deno.writeTextFile(`${dir}/config.ts`, CONFIG, { mode: 0o755 });
+  await Deno.writeTextFile(
+    `${dir}/czujka.service`,
+    unit("api.typesafe.ai:443,imap.example.com:993"),
+  );
+  const t3 = (version: string, flag: boolean, name = "t3") =>
+    t3Cli(dir, name, { version, flag, answers: true });
+  const sprawdz = (remote = "") =>
+    captured(() =>
+      withEnv({
+        CZUJKA_JEDNOSTKA: `${dir}/czujka.service`,
+        CZUJKA_FLOTA_CONFIG_TS: `${dir}/config.ts`,
+        CZUJKA_T3: `${dir}/t3`,
+        CZUJKA_T3_SRODOWISKA: remote,
+      }, () => main(["sprawdz", `${dir}/czujki.toml`]))
+    );
+  // Wysyłki (poza `thread show` i pomocą) atrapa zapisałaby w `wywolania`.
+  await t3("0.1.13", false);
+  let run = await sprawdz();
+  assertEquals(run.code, 0, run.out);
+  assertStringIncludes(run.out, "ta wersja T3 nie odpowiada na pytania");
+  await t3("0.1.16", true);
+  run = await sprawdz();
+  assertEquals(run.code, 0, run.out);
+  assertStringIncludes(run.out, "ok    thread send zna --no-answer");
+  await t3("0.1.16", false);
+  run = await sprawdz();
+  assertEquals(run.code, 1);
+  assertStringIncludes(run.out, "nie zna --no-answer");
+  run = await sprawdz(await t3("0.1.16", true, "t3-fork"));
+  assertEquals(run.code, 0, run.out);
+  assertStringIncludes(run.out, "t3-fork)");
+  const calls = (await Deno.readTextFile(`${dir}/wywolania`)).split("\n");
+  assert(
+    calls.every((c) => !c.includes("thread send") || c.endsWith("--help")),
+    calls.join("\n"),
+  );
+});
+
+Deno.test("status (--no-answer): wybudzenie czekające na odpowiedź użytkownika opisane wprost", async () => {
+  const dir = await Deno.makeTempDir();
+  await Deno.mkdir(`${dir}/boty`);
+  const store = new StateStore(`${dir}/dane`);
+  const state = await store.load();
+  state.deliveries.push({
+    id: "abc",
+    watch: "alfa/maile",
+    text: "x",
+    created: 0,
+    attempts: 0,
+    next: 600_000,
+    awaitsAnswer: 60_000,
+  });
+  await store.save(state);
+  const run = await captured(() =>
+    withEnv(
+      { CZUJKA_DANE: `${dir}/dane`, CZUJKA_BOTY: `${dir}/boty` },
+      () => main(["status"]),
+    )
+  );
+  assertEquals(run.code, 0);
+  assertStringIncludes(
+    run.out,
+    "wątek od 1970-01-01T00:01:00.000Z czeka na odpowiedź użytkownika na pytanie; nic nie wysłano, to nie awaria",
+  );
 });
 
 Deno.test("test --cisza-na i sprawdz: granice okien ciszy bez wysyłki", async () => {
