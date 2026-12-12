@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   answerGuard,
   AwaitsAnswerError,
@@ -8,7 +8,8 @@ import {
   t3Waker,
   validThread,
 } from "./wake.ts";
-import { script, t3Cli } from "./testing/fakes.ts";
+import { pin, pinnedPaths } from "./pinned.ts";
+import { script, t3Cli, t3Wrapped } from "./testing/fakes.ts";
 
 Deno.test("wake: t3 thread send z treścią przez stdin", async () => {
   const dir = await Deno.makeTempDir();
@@ -73,7 +74,7 @@ Deno.test("wake (U-2): wątek w połączonym środowisku tylko osobnym polecenie
   );
 });
 
-Deno.test("wake: błąd t3, zły JSON i zły identyfikator", async () => {
+Deno.test("wake: błąd t3 i zły identyfikator", async () => {
   const dir = await Deno.makeTempDir();
   const fail = await script(
     dir,
@@ -85,14 +86,8 @@ Deno.test("wake: błąd t3, zły JSON i zły identyfikator", async () => {
     Error,
     "kodem 3: server not running",
   );
-  const garbage = await script(dir, "garbage", `cat >/dev/null; echo nie-json`);
   await assertRejects(
-    () => t3Waker(garbage)("bot-1", "x"),
-    Error,
-    "nieczytelny",
-  );
-  await assertRejects(
-    () => t3Waker(garbage)("-x", "x"),
+    () => t3Waker(fail)("-x", "x"),
     Error,
     "identyfikator",
   );
@@ -114,8 +109,10 @@ const PATHS = [
 ];
 
 for (const { track, environment, args } of PATHS) {
-  const waker = (cli: string) =>
-    environment ? t3Waker("/nie-ma-t3", cli) : t3Waker(cli);
+  const waker = (cli: string, copy?: string) =>
+    environment
+      ? t3Waker("/nie-ma-t3", cli, { copies: { environments: copy } })
+      : t3Waker(cli, undefined, { copies: { t3: copy } });
 
   Deno.test(`wake (--no-answer, ${track}): pytanie w wątku to kod 4, nic nie wysłano`, async () => {
     const dir = await Deno.makeTempDir();
@@ -139,17 +136,21 @@ for (const { track, environment, args } of PATHS) {
 
   Deno.test(`wake (--no-answer, ${track}): stare CLI bez flagi, po podmianie od razu z flagą`, async () => {
     const dir = await Deno.makeTempDir();
-    const cli = await t3Cli(dir, "cli", { version: "0.1.13", flag: false });
-    const wake = waker(cli);
+    const cli = await t3Wrapped(dir, "cli", { version: "0.1.13", flag: false });
+    const copy = pinnedPaths(`${dir}/dane`).t3;
+    assertEquals(await pin(cli, copy), true);
+    await Deno.remove(`${dir}/wywolania`);
+    const wake = waker(cli, copy);
+    const old = "wersje/cli-0.1.13/cli";
     // Duża treść: stare CLI odrzuca flagę bez czytania stdin (zerwany potok).
     const big = "x".repeat(300_000);
     await wake("bot-1", big, environment);
-    assertEquals(await read(`${dir}/wyslane`), `cli: ${big}\n`);
+    assertEquals(await read(`${dir}/wyslane`), `${old}: ${big}\n`);
     assertEquals(
       await read(`${dir}/wywolania`),
-      `cli thread send ${args}--no-answer bot-1 - --json\n` +
-        "cli --version\n" +
-        `cli thread send ${args}bot-1 - --json\n`,
+      `${old} thread send ${args}--no-answer bot-1 - --json\n` +
+        `${old} --version\n` +
+        `${old} thread send ${args}bot-1 - --json\n`,
     );
     // Podmiana pod tą samą ścieżką, ten sam waker: już pierwsza próba z flagą.
     await Deno.remove(`${dir}/wywolania`);
@@ -163,6 +164,66 @@ for (const { track, environment, args } of PATHS) {
       await read(`${dir}/wywolania`),
       `cli thread send ${args}--no-answer bot-1 - --json\n`,
     );
+  });
+
+  Deno.test(`wake (C1-1, ${track}): podmiana CLI między odczytem wersji a wysyłką nie odpowiada na pytanie`, async () => {
+    const dir = await Deno.makeTempDir();
+    const cli = await t3Wrapped(dir, "cli", {
+      version: "0.1.13",
+      flag: false,
+      onVersion:
+        `if [ -e "${dir}/nowe" ]; then mv "${dir}/nowe" "${dir}/cli"; fi`,
+    });
+    const copy = pinnedPaths(`${dir}/dane`).t3;
+    assertEquals(await pin(cli, copy), true);
+    // Aktualizacja: odczyt wersji 0.1.13 i zaraz potem podmiana nakładki.
+    await t3Wrapped(dir, "nowe", {
+      version: "0.1.16",
+      flag: false,
+      answers: true,
+    });
+    await Deno.writeTextFile(`${dir}/pytanie`, "");
+    await waker(cli, copy)("bot-1", "x", environment);
+    assertEquals(await read(`${dir}/wyslane`), "wersje/cli-0.1.13/cli: x\n");
+    await assertRejects(() => Deno.stat(`${dir}/nowe`), Deno.errors.NotFound);
+    // Pliki przypiętej wersji nadpisane w miejscu: kopia odmawia.
+    await Deno.remove(`${dir}/wyslane`);
+    await t3Cli(dir, "wersje/cli-0.1.13/cli", {
+      version: "0.1.13",
+      flag: false,
+      answers: true,
+    });
+    await assertRejects(
+      () => waker(cli, copy)("bot-1", "x", environment),
+      Error,
+      NO_ANSWER_UNSUPPORTED,
+    );
+    assertEquals(await read(`${dir}/wyslane`), "");
+  });
+
+  Deno.test(`wake (C1-1, ${track}): bez przypiętej kopii stare CLI nie wysyła bez flagi`, async () => {
+    const dir = await Deno.makeTempDir();
+    const cli = await t3Cli(dir, "cli", { version: "0.1.13", flag: false });
+    for (const copy of [undefined, `${dir}/nie-ma`]) {
+      await assertRejects(
+        () => waker(cli, copy)("bot-1", "x", environment),
+        Error,
+        NO_ANSWER_UNSUPPORTED,
+      );
+    }
+    assertEquals(await read(`${dir}/wyslane`), "");
+  });
+
+  Deno.test(`wake (C1-3, ${track}): kod 0 z nieczytelnym wynikiem to wysłana wiadomość`, async () => {
+    const dir = await Deno.makeTempDir();
+    const cli = await script(dir, "cli", `cat >/dev/null; echo nie-json`);
+    const logs: string[] = [];
+    const log = (line: string) => logs.push(line);
+    await (environment
+      ? t3Waker("/nie-ma-t3", cli, { log })
+      : t3Waker(cli, undefined, { log }))("bot-1", "x", environment);
+    assertEquals(logs.length, 1);
+    assertStringIncludes(logs[0], "nieczytelny wynik");
   });
 
   Deno.test(`wake (--no-answer, ${track}): nowe CLI bez flagi nie wysyła`, async () => {
@@ -210,11 +271,17 @@ Deno.test("wake (--no-answer): lokalny wątek przez CLI forka, gdy zwykłe t3 ni
   assertEquals(await answerGuard(stock), "brak");
   assertEquals(await answerGuard(fork), "flaga");
   assertEquals(await answerGuard(`${dir}/nie-ma`), "brak");
-  // Między podmianą T3 a przebudową forka: fork sprzed 0.1.16 nie odpowiada.
-  await t3Cli(dir, "fork", { version: "0.1.13", flag: false });
+  // Między podmianą T3 a przebudową forka: budzi kopia forka sprzed 0.1.16.
+  await t3Wrapped(dir, "fork", { version: "0.1.13", flag: false });
   assertEquals(await answerGuard(fork), "stare");
-  await wake("bot-1", "y");
-  assertEquals(await read(`${dir}/wyslane`), "fork: x\nfork: y\n");
+  const copies = pinnedPaths(`${dir}/dane`);
+  assertEquals(await pin(stock, copies.t3), false);
+  assertEquals(await pin(fork, copies.environments), true);
+  await t3Waker(stock, fork, { copies })("bot-1", "y");
+  assertEquals(
+    await read(`${dir}/wyslane`),
+    "fork: x\nwersje/fork-0.1.13/cli: y\n",
+  );
 });
 
 Deno.test("wake (--no-answer): bez flagi tylko dokładnie znane stare wersje", () => {

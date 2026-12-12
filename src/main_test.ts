@@ -10,7 +10,8 @@ import { parseBot } from "./config.ts";
 import { pausedAt } from "./okna_ciszy.ts";
 import { quietState } from "./czas.ts";
 import { StateStore } from "./state.ts";
-import { t3Cli } from "./testing/fakes.ts";
+import { pin, pinnedPaths } from "./pinned.ts";
+import { t3Cli, t3Wrapped } from "./testing/fakes.ts";
 
 const TOML = `
 [[czujka]]
@@ -296,7 +297,6 @@ Deno.test("sprawdz (U-2): czujka ze srodowisko wymaga osobnego polecenia T3 z --
       `case "$1 $2" in
   "environment list") echo '[{"environmentId":"srodowisko-1"}]' ;;
   "thread send") echo '${help}' ;;
-  "--version ") echo 't3 v0.1.13' ;;
 esac`,
     );
   await remote("Usage: t3 thread send <thread> <text>");
@@ -331,7 +331,9 @@ esac`,
   assertStringIncludes(run.out, "thread send nie zna --environment");
   // Usługa z tym poleceniem, flaga jest: w porządku – także gdy zmienną
   // zna tylko usługa.
-  await remote("Usage: t3 thread send [--environment <id>] <thread> <text>");
+  await remote(
+    "Usage: t3 thread send [--environment <id>] [--no-answer] <thread> <text>",
+  );
   await service(`Environment=CZUJKA_T3_SRODOWISKA=${dir}/t3-srodowiska\n`);
   for (const value of [`${dir}/t3-srodowiska`, ""]) {
     run = await sprawdz({ CZUJKA_T3_SRODOWISKA: value });
@@ -364,11 +366,17 @@ Deno.test("sprawdz (--no-answer): bez bezpiecznej wysyłki błąd, niczego nie w
         CZUJKA_FLOTA_CONFIG_TS: `${dir}/config.ts`,
         CZUJKA_T3: `${dir}/t3`,
         CZUJKA_T3_SRODOWISKA: remote,
+        CZUJKA_DANE: `${dir}/dane`,
       }, () => main(["sprawdz", `${dir}/czujki.toml`]))
     );
   // Wysyłki (poza `thread show` i pomocą) atrapa zapisałaby w `wywolania`.
-  await t3("0.1.13", false);
+  const old = await t3Wrapped(dir, "t3", { version: "0.1.13", flag: false });
   let run = await sprawdz();
+  assertEquals(run.code, 1, "stare T3 bez przypiętej kopii");
+  assertStringIncludes(run.out, "kopię robi `czujka-botow instaluj`");
+  const copy = pinnedPaths(`${dir}/dane`).t3;
+  assertEquals(await pin(old, copy), true);
+  run = await sprawdz();
   assertEquals(run.code, 0, run.out);
   assertStringIncludes(run.out, "ta wersja T3 nie odpowiada na pytania");
   await t3("0.1.16", true);
@@ -376,6 +384,7 @@ Deno.test("sprawdz (--no-answer): bez bezpiecznej wysyłki błąd, niczego nie w
   assertEquals(run.code, 0, run.out);
   assertStringIncludes(run.out, "ok    thread send zna --no-answer");
   await t3("0.1.16", false);
+  await Deno.remove(copy);
   run = await sprawdz();
   assertEquals(run.code, 1);
   assertStringIncludes(run.out, "nie zna --no-answer");

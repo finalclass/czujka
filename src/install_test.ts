@@ -8,6 +8,7 @@ import {
   UNIT_MARKER,
 } from "./install.ts";
 import { dataDir, unitPath } from "./paths.ts";
+import { script, t3Cli, t3Wrapped } from "./testing/fakes.ts";
 
 Deno.test("instaluj: jednostka z wąskimi uprawnieniami, dowiązanie, bez systemctl przy --bez-uruchamiania", async () => {
   const dir = await Deno.makeTempDir();
@@ -210,6 +211,65 @@ Deno.test("instaluj (L2-2): ścieżka z cudzysłowem, ukośnikiem i % czytana z 
   }
   assertEquals(systemdUnquote('"bez końca'), undefined);
   assertEquals(systemdUnquote('"zły \\x"'), undefined);
+});
+
+Deno.test("instaluj (C1-1): przypięte kopie starych T3 – tylko do uruchamiania, poza zapisem demona", async () => {
+  const dir = await Deno.makeTempDir();
+  const options = {
+    repo: "/opt/czujka",
+    unitDir: `${dir}/systemd`,
+    binDir: `${dir}/bin`,
+    deno: "/opt/deno/bin/deno",
+    botsDir: "/home/u/.t3/boty",
+    dataDir: `${dir}/dane`,
+    t3: await t3Wrapped(dir, "t3", { version: "0.1.13", flag: false }),
+    t3Environments: await t3Wrapped(dir, "t3-fork", {
+      version: "0.1.13",
+      flag: false,
+    }),
+    configScript: "/opt/config.ts",
+    endpoints: [],
+    start: false,
+    exec: () => Promise.resolve(),
+  };
+  const unit = async () => await Deno.readTextFile(await install(options));
+  const allowed = (text: string, flag: string) =>
+    new RegExp(`--allow-${flag}=(\\S+)`).exec(text)![1].split(",");
+  const copies = [`${dir}/dane-cli/t3`, `${dir}/dane-cli/t3-srodowiska`];
+  let text = await unit();
+  assertEquals(allowed(text, "run"), [
+    options.t3,
+    options.t3Environments,
+    ...copies,
+    options.configScript,
+  ]);
+  assertEquals(allowed(text, "write"), [`${dir}/dane`]);
+  for (const copy of copies) {
+    assertEquals((await Deno.stat(copy)).mode! & 0o777, 0o500);
+  }
+  const copied = (await Deno.readTextFile(copies[0])).trimEnd().split("\n");
+  assertEquals(
+    copied.at(-1),
+    `exec '${await Deno.realPath("/bin/sh")}' '${await Deno.realPath(
+      `${dir}/wersje/t3-0.1.13/cli`,
+    )}' "$@"`,
+  );
+  // Ponowna instalacja po aktualizacji: nowe T3 nie dostaje kopii. Kopii nie ma
+  // też program pod zmienną ścieżką ani nakładka, której nie da się ustalić.
+  await t3Wrapped(dir, "t3", { version: "0.1.16", flag: false });
+  text = await unit();
+  assertEquals(allowed(text, "run").includes(copies[0]), false);
+  await assertRejects(() => Deno.stat(copies[0]), Deno.errors.NotFound);
+  const loose = [
+    () => t3Cli(dir, "t3", { version: "0.1.13", flag: false }),
+    () => script(dir, "t3", `exec "${dir}/wersje/t3-0.1.13/cli" "$@"`),
+    () => script(dir, "t3", `exec ${dir}/nie-ma "$@"`),
+  ];
+  for (const make of loose) {
+    await make();
+    text = await unit();
+    assertEquals(allowed(text, "run").includes(copies[0]), false);
+  }
 });
 
 Deno.test("instaluj: cytowanie ścieżek dla systemd", () => {

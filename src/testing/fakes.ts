@@ -199,6 +199,29 @@ export function fakeConfigScript(
   );
 }
 
+export interface T3Fake {
+  version: string;
+  flag: boolean;
+  answers?: boolean;
+  /** Polecenie powłoki wykonywane przy odczycie wersji. */
+  onVersion?: string;
+}
+
+/**
+ * Układ jak po instalacji T3: atrapa w katalogu wersji i nakładka `name`, która
+ * ją uruchamia. Drugie wywołanie podmienia nakładkę, jak aktualizacja.
+ */
+export async function t3Wrapped(
+  dir: string,
+  name: string,
+  o: T3Fake,
+): Promise<string> {
+  const version = `${name}-${o.version}`;
+  await Deno.mkdir(`${dir}/wersje/${version}`, { recursive: true });
+  const cli = await t3Cli(dir, `wersje/${version}/cli`, o);
+  return await script(dir, name, `exec /bin/sh \\\n  ${cli} "$@"`);
+}
+
 /**
  * Atrapa CLI T3: `thread send`, `--version` i pomoc. Bez `flag` odrzuca
  * `--no-answer` jak prawdziwe (kod 1, bez czytania stdin). Gdy istnieje plik
@@ -209,13 +232,15 @@ export function fakeConfigScript(
 export function t3Cli(
   dir: string,
   name: string,
-  o: { version: string; flag: boolean; answers?: boolean },
+  o: T3Fake,
 ): Promise<string> {
   return script(
     dir,
     name,
     `echo "${name} $*" >> "${dir}/wywolania"
-if [ "$1" = "--version" ]; then echo "t3 v${o.version}"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "t3 v${o.version}"; ${
+      o.onVersion ?? ":"
+    }; exit 0; fi
 case " $* " in
   *" --help "*) echo "Usage: t3 thread send --environment ${
       o.flag ? "--no-answer" : ""

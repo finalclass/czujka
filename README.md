@@ -431,16 +431,29 @@ użytkownika, więc każda wysyłka (lokalna i do połączonego środowiska) idz
   `czujka-botow status` pokazuje, od kiedy wątek czeka na odpowiedź. Późniejsze
   wybudzenia tej czujki czekają w kolejności. Sygnał z terminem ważności (np.
   nadwyżka limitów) nadal wygasa w swoim terminie i jest oceniany ponownie.
-- Obsługi flagi czujka nie zapamiętuje. Polecenie, które jej nie zna, odrzuca ją
-  przed wysłaniem czegokolwiek; dopiero wtedy czujka pyta je o wersję i tylko
-  dla T3 0.1.0–0.1.15 (te wersje nie odpowiadają na pytania) wysyła bez flagi.
-  Po podmianie CLI flaga działa więc od najbliższej próby, bez ponownej
-  instalacji i restartu.
-- Nowsze albo nierozpoznane T3 bez tej flagi nie dostaje wybudzeń. Wątek lokalny
-  budzi wtedy polecenie z `CZUJKA_T3_SRODOWISKA` (bez `--environment`), o ile
-  jest ustawione i samo jest bezpieczne; inaczej wybudzenie czeka w kolejce z
-  błędem. To zwykły stan po aktualizacji: wydanie T3 nie ma `--no-answer`, ma ją
-  tylko CLI forka.
+- Obsługi flagi czujka nie zapamiętuje: każda próba zaczyna się od
+  `--no-answer`, a polecenie, które flagi nie zna, odrzuca ją przed wysłaniem
+  czegokolwiek. Po podmianie CLI flaga działa więc od najbliższej próby, bez
+  ponownej instalacji i restartu. Wątek lokalny budzi `CZUJKA_T3`, a gdy ono nie
+  zna flagi – polecenie z `CZUJKA_T3_SRODOWISKA` (bez `--environment`). To
+  zwykły stan po aktualizacji: wydanie T3 nie ma `--no-answer`, ma ją tylko CLI
+  forka.
+- Bez flagi czujka wysyła tylko przez **przypiętą kopię** T3 0.1.0–0.1.15 (te
+  wersje nie odpowiadają na pytania), nigdy przez samo `CZUJKA_T3`: aktualizacja
+  mogłaby podmienić je między odczytem wersji a wysyłką. Kopie robi
+  `czujka-botow instaluj` w `<katalog danych>-cli/` (poza prawem zapisu demona).
+  Kopia uruchamia wprost pliki, na które nakładka albo dowiązanie wskazywały
+  przy instalacji, i za każdym razem porównuje ich i-węzeł, rozmiar i czas
+  zmiany (dla skryptu także jego katalogu); po zmianie odmawia. Nakładki innej
+  niż samo `exec /ścieżka… "$@"` ani programu leżącego wprost pod `CZUJKA_T3`
+  nie da się przypiąć.
+- Gdy nie ma ani flagi, ani ważnej kopii, wybudzenie czeka w kolejce z błędem.
+- Okno, które zostaje: nadpisanie przypiętych plików w miejscu dokładnie między
+  ich sprawdzeniem a wczytaniem przez uruchamiany właśnie program (np. ręczna
+  przebudowa CLI w tym samym katalogu na wersję bez flagi). Aktualizacja, która
+  instaluje wersję w nowym katalogu i podmienia nakładkę, w to okno nie trafia.
+- Kod 0 to wysłana wiadomość, także z nieczytelnym wynikiem: czujka zapisuje to
+  w dzienniku i nie ponawia.
 - `czujka-botow sprawdz` (bez `--bez-t3`) pokazuje, którym poleceniem i jak
   zabezpieczone pójdą wybudzenia.
 - Pytanie zadane dokładnie między sprawdzeniem a wysyłką nie dostanie

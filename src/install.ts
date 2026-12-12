@@ -1,6 +1,7 @@
 /** `czujka-botow instaluj`: jednostka systemd użytkownika z wąskimi uprawnieniami Deno. */
 
 import { NAZWA } from "./paths.ts";
+import { pin, pinnedPaths } from "./pinned.ts";
 
 /** Pierwsza linia jednostki; tylko jednostkę z nim `instaluj` wolno nadpisać. */
 export const UNIT_MARKER =
@@ -67,7 +68,8 @@ function environmentsCommand(o: InstallOptions): string[] {
   return [path];
 }
 
-export function denoArgs(o: InstallOptions): string[] {
+/** `copies`: przypięte kopie poleceń T3, które udało się zrobić. */
+export function denoArgs(o: InstallOptions, copies: string[] = []): string[] {
   for (const e of o.endpoints) {
     if (!ENDPOINT.test(e)) {
       throw new Error(`Nieprawidłowy adres host:port: ${e}`);
@@ -84,7 +86,7 @@ export function denoArgs(o: InstallOptions): string[] {
     `--allow-write=${o.dataDir}`,
     `--allow-net=${net.join(",")}`,
     `--allow-run=${
-      [o.t3, ...environmentsCommand(o), o.configScript].join(",")
+      [o.t3, ...environmentsCommand(o), ...copies, o.configScript].join(",")
     }`,
     `--allow-env=${ENV.join(",")}`,
     `${o.repo}/src/main.ts`,
@@ -92,7 +94,7 @@ export function denoArgs(o: InstallOptions): string[] {
   ];
 }
 
-export function unitText(o: InstallOptions): string {
+export function unitText(o: InstallOptions, copies: string[] = []): string {
   const denoDir = o.deno.slice(0, o.deno.lastIndexOf("/"));
   const env = {
     PATH: `${denoDir}:/usr/local/bin:/usr/bin:/bin`,
@@ -113,7 +115,7 @@ export function unitText(o: InstallOptions): string {
     ...Object.entries(env).map(([k, v]) =>
       `Environment=${systemdQuote(`${k}=${v}`)}`
     ),
-    `ExecStart=${[o.deno, ...denoArgs(o)].map(systemdQuote).join(" ")}`,
+    `ExecStart=${[o.deno, ...denoArgs(o, copies)].map(systemdQuote).join(" ")}`,
     "Restart=on-failure",
     "RestartSec=10",
     "RestartPreventExitStatus=2",
@@ -191,8 +193,14 @@ export async function install(o: InstallOptions): Promise<string> {
     `--config=${o.repo}/deno.json`,
     `${o.repo}/src/main.ts`,
   ]);
+  const pinned = pinnedPaths(o.dataDir);
+  const copies: string[] = [];
+  if (await pin(o.t3, pinned.t3)) copies.push(pinned.t3);
+  if (await pin(o.t3Environments ?? "", pinned.environments)) {
+    copies.push(pinned.environments);
+  }
   await Deno.mkdir(o.unitDir, { recursive: true });
-  await Deno.writeTextFile(unit, unitText(o));
+  await Deno.writeTextFile(unit, unitText(o, copies));
   if (!linkOk) {
     await Deno.mkdir(o.binDir, { recursive: true });
     await Deno.symlink(target, link);

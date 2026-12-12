@@ -1106,7 +1106,8 @@ export class Daemon {
     // stanu (osobny dla każdego okna, z terminem ważności), który czeka na
     // przyszły termin ponowienia – sygnały innych okien nie czekają za nim, bo
     // wygasłyby w kolejce. Sygnał z należną próbą, którego wersja czeka tylko
-    // na trwały zapis, wstrzymuje resztę jak każdy inny wpis.
+    // na trwały zapis, wstrzymuje resztę jak każdy inny wpis. Tak samo sygnał,
+    // który czeka na odpowiedź użytkownika w wątku (`awaitsAnswer`).
     // O wyjątku decyduje wersja, która po próbie czeka w kolejce (mogła
     // zastąpić tę z początku przebiegu); próba nieudana w tym przebiegu
     // wstrzymuje resztę do następnego.
@@ -1122,6 +1123,7 @@ export class Daemon {
       } finally {
         const queued = this.waiting(delivery);
         const retryLater = queued !== undefined &&
+          queued.awaitsAnswer === undefined &&
           queued.check !== undefined && queued.next > this.now() &&
           !(queued === delivery && tried);
         if (queued && !retryLater) held.add(delivery.watch);

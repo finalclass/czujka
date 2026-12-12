@@ -2532,6 +2532,62 @@ Deno.test("demon (--no-answer): awaria i pytanie na przemian – licznik tylko z
   assertEquals(d.state.deliveries[0].error, "serwer T3 nie działa");
 });
 
+Deno.test("demon (C1-2): sygnał czekający na odpowiedź użytkownika wstrzymuje następne sygnały czujki", async () => {
+  const env = await setup();
+  const cache = `${env.dir}/cache`;
+  await Deno.mkdir(cache);
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    LIMITS(cache, LIMITS_BETA).replace('waznosc = "15m"', 'waznosc = "2h"'),
+  );
+  const d = await env.daemon();
+  await limitsWarmUp(env, d, cache, true);
+  const wake = env.wake;
+  env.wake = () => Promise.reject(new AwaitsAnswerError());
+  await limitsTick(env, d, cache, 11.2, true);
+  const order = d.state.deliveries.map((x) => x.id);
+  assertEquals(order.length, 2, env.logs.join("\n"));
+  assert(d.state.deliveries[0].awaitsAnswer !== undefined);
+  assertEquals(d.state.deliveries[1].awaitsAnswer, undefined);
+  // Użytkownik odpowiedział; pierwszy czeka jeszcze na termin ponowienia.
+  env.wake = wake;
+  later(env, 60_000);
+  await limitsTick(env, d, cache, 11.3, true);
+  assertEquals(env.woken, [], "drugi nie wyprzedza pierwszego");
+  later(env, AWAITS_ANSWER_MS - 60_000);
+  await limitsTick(env, d, cache, 11.4, true);
+  assertEquals(
+    env.woken.map((w) => w.text.match(/Dostawa: (\S+)/)![1]),
+    order,
+    env.logs.join("\n"),
+  );
+});
+
+Deno.test("demon (C1-3): kod 0 z nieczytelnym wynikiem – jedna wysyłka, nic w kolejce", async () => {
+  const env = await setup();
+  const cli = await script(
+    env.dir,
+    "cli",
+    `cat >/dev/null; echo x >> "${env.dir}/wyslane"; echo nie-json`,
+  );
+  env.wake = t3Waker(cli, undefined, { log: (line) => env.logs.push(line) });
+  env.server.add(1, mail({ subject: "Stary" }));
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    FILE("maile", "bot-alfa"),
+  );
+  const d = await env.daemon();
+  await d.tick();
+  env.server.add(2, mail({ subject: "Nowy" }));
+  for (let i = 0; i < 3; i++) {
+    later(env, 60 * 60_000);
+    await d.tick();
+  }
+  assertEquals(await Deno.readTextFile(`${env.dir}/wyslane`), "x\n");
+  assertEquals(d.state.deliveries, []);
+  assert(env.logs.some((l) => l.includes("nieczytelny wynik")));
+});
+
 // ---------------------------------------------------------------- okna ciszy
 
 /** pt 18:00 → sb 20:00 UTC; 2026-12-11 to piątek. */

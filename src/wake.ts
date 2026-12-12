@@ -31,6 +31,9 @@ export const NO_ENVIRONMENTS_COMMAND =
 /** Kod `thread send --no-answer`: wątek czeka na odpowiedź, nic nie wysłano. */
 const AWAITS_ANSWER_CODE = 4;
 
+/** Przypięta kopia odmówiła: pliki T3 się zmieniły, nic nie uruchomiono. */
+const CHANGED_CODE = 126;
+
 /** Wątek czeka na odpowiedź użytkownika na pytanie; nic nie wysłano. */
 export class AwaitsAnswerError extends Error {
   constructor() {
@@ -39,7 +42,7 @@ export class AwaitsAnswerError extends Error {
 }
 
 export const NO_ANSWER_UNSUPPORTED =
-  "polecenie T3 nie zna --no-answer, a jego wersja mogłaby odpowiedzieć wybudzeniem na pytanie do użytkownika; wybudzenie czeka na polecenie T3 z tą flagą";
+  "polecenie T3 nie zna --no-answer i nie ma przypiętej kopii wersji, która na pewno nie odpowie wybudzeniem na pytanie do użytkownika; wybudzenie czeka na polecenie T3 z tą flagą";
 
 /** Odrzucenie flagi przy odczycie argumentów: polecenie nic nie zrobiło. */
 const REJECTED = /unrecognized flag: --no-answer\b/i;
@@ -98,10 +101,24 @@ async function run(
   };
 }
 
+/** Czy wersja tego polecenia nigdy nie odpowiada na pytania. */
+export async function sendsWithoutAnswering(
+  command: string,
+  timeoutMs = 60_000,
+): Promise<boolean> {
+  try {
+    const version = await run(command, ["--version"], timeoutMs);
+    return version.success && neverAnswers(version.stdout);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Jak polecenie T3 chroni pytania do użytkownika: `flaga` – zna `--no-answer`,
- * `stare` – nie zna, ale jego wersja nie odpowiada na pytania, `brak` – nie
- * wolno nim budzić. Tylko do `sprawdz`; niczego nie wysyła.
+ * `stare` – nie zna, ale jego wersja nie odpowiada na pytania (budzi tylko
+ * przypięta kopia), `brak` – nie wolno nim budzić. Tylko do `sprawdz`; niczego
+ * nie wysyła.
  */
 export async function answerGuard(
   command: string,
@@ -110,23 +127,30 @@ export async function answerGuard(
   try {
     const help = await run(command, ["thread", "send", "--help"], timeoutMs);
     if (help.success && help.stdout.includes("--no-answer")) return "flaga";
-    const version = await run(command, ["--version"], timeoutMs);
-    return version.success && neverAnswers(version.stdout) ? "stare" : "brak";
   } catch {
     return "brak";
   }
+  return await sendsWithoutAnswering(command, timeoutMs) ? "stare" : "brak";
 }
 
 /**
  * Każda wysyłka idzie najpierw z `--no-answer`. Obsługi flagi nie zapamiętujemy:
  * polecenie, które jej nie zna, odrzuca ją przed wysłaniem czegokolwiek, więc
- * po podmianie CLI flaga działa od najbliższej próby. Bez flagi wysyła tylko
- * wersja, która nigdy nie odpowiada na pytania ({@link neverAnswers}).
+ * po podmianie CLI flaga działa od najbliższej próby.
+ *
+ * Bez flagi wysyła tylko przypięta kopia (`pinned.ts`) wersji, która nigdy nie
+ * odpowiada na pytania ({@link neverAnswers}). Samego polecenia nigdy tak nie
+ * wołamy: aktualizacja mogłaby je podmienić między odczytem wersji a wysyłką.
  */
 export function t3Waker(
   t3Path: string,
   environmentsPath?: string,
-  timeoutMs = 60_000,
+  { copies = {}, timeoutMs = 60_000, log = console.error }: {
+    /** Przypięte kopie obu poleceń; pliku może nie być. */
+    copies?: { t3?: string; environments?: string };
+    timeoutMs?: number;
+    log?: (line: string) => void;
+  } = {},
 ): Waker {
   return async (thread, text, environment) => {
     if (!validThread(thread)) {
@@ -159,16 +183,7 @@ export function t3Waker(
     const commands = environment !== undefined
       ? [environmentsPath!]
       : [...new Set([t3Path, ...(environmentsPath ? [environmentsPath] : [])])];
-    for (const command of commands) {
-      let output = await send(command, ["--no-answer"]);
-      if (output.code === AWAITS_ANSWER_CODE) throw new AwaitsAnswerError();
-      if (
-        !output.success && REJECTED.test(`${output.stdout}\n${output.stderr}`)
-      ) {
-        const version = await run(command, ["--version"], timeoutMs);
-        if (!version.success || !neverAnswers(version.stdout)) continue;
-        output = await send(command, []);
-      }
+    const finish = (output: Output) => {
       // Odmowy połączonego środowiska (`Linked environment <id>: …`) przychodzą
       // z niezerowym kodem: zwykły błąd dostawy, ponawiany jak każdy inny.
       if (!output.success) {
@@ -180,12 +195,33 @@ export function t3Waker(
             redact(stderr).slice(0, 200),
         );
       }
+      // Kod 0 to wysłana wiadomość: błąd dostawy wysłałby ją drugi raz.
       try {
         JSON.parse(output.stdout);
       } catch {
-        throw new Error("t3 thread send zwrócił nieczytelny wynik.");
+        log(
+          "t3 thread send zwrócił nieczytelny wynik, ale zakończył się kodem 0: wiadomość wysłana, nie ponawiam",
+        );
       }
-      return;
+    };
+    for (const command of commands) {
+      const output = await send(command, ["--no-answer"]);
+      if (output.code === AWAITS_ANSWER_CODE) throw new AwaitsAnswerError();
+      if (
+        !output.success && REJECTED.test(`${output.stdout}\n${output.stderr}`)
+      ) continue;
+      return finish(output);
+    }
+    // Żadne polecenie nie zna flagi. Kopia sprawdza tożsamość plików przy
+    // każdym uruchomieniu, więc wersja i wysyłka dotyczą tych samych plików.
+    const pinned = environment !== undefined
+      ? [copies.environments]
+      : [copies.t3, copies.environments];
+    for (const copy of pinned) {
+      if (!copy || !await sendsWithoutAnswering(copy, timeoutMs)) continue;
+      const output = await send(copy, []);
+      if (output.code === CHANGED_CODE) continue;
+      return finish(output);
     }
     throw new Error(NO_ANSWER_UNSUPPORTED);
   };

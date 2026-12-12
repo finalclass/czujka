@@ -35,7 +35,13 @@ import {
 import { flotaSecrets, redact } from "./secrets.ts";
 import { FileSource } from "./sources/file.ts";
 import { StateStore } from "./state.ts";
-import { answerGuard, NO_ANSWER_UNSUPPORTED, t3Waker } from "./wake.ts";
+import {
+  answerGuard,
+  NO_ANSWER_UNSUPPORTED,
+  sendsWithoutAnswering,
+  t3Waker,
+} from "./wake.ts";
+import { pinnedPaths } from "./pinned.ts";
 
 const USAGE =
   `czujka-botow – demon, który budzi boty T3, gdy w źródle pojawi się coś nowego.
@@ -326,7 +332,9 @@ async function check(args: string[]): Promise<number> {
     if (watch.environment) {
       if (remoteCommand) {
         problems += await checkRemoteThread(watch.environment, remoteCommand);
-        problems += await checkAnswerGuard([remoteCommand]);
+        problems += await checkAnswerGuard([remoteCommand], [
+          pinnedPaths(dataDir()).environments,
+        ]);
       }
       continue;
     }
@@ -346,7 +354,7 @@ async function check(args: string[]): Promise<number> {
     problems += await checkAnswerGuard([
       t3Path(),
       ...(remoteCommand ? [remoteCommand] : []),
-    ]);
+    ], Object.values(pinnedPaths(dataDir())));
   }
   if (!watches.length && !broken.length) {
     console.log("Plik nie zawiera czujek ([[czujka]]).");
@@ -359,18 +367,30 @@ async function check(args: string[]): Promise<number> {
  * Czy któreś z poleceń (w kolejności, w jakiej używa ich demon) potrafi
  * budzić bez odpowiadania na pytanie do użytkownika. Nic nie jest wysyłane.
  */
-async function checkAnswerGuard(commands: string[]): Promise<number> {
+async function checkAnswerGuard(
+  commands: string[],
+  copies: string[],
+): Promise<number> {
+  let old = false;
   for (const command of commands) {
     const guard = await answerGuard(command);
-    if (guard === "brak") continue;
+    if (guard === "stare") old = true;
+    if (guard !== "flaga") continue;
+    console.log(`  ok    thread send zna --no-answer (${command})`);
+    return 0;
+  }
+  for (const copy of copies) {
+    if (!await sendsWithoutAnswering(copy)) continue;
     console.log(
-      guard === "flaga"
-        ? `  ok    thread send zna --no-answer (${command})`
-        : `  ok    thread send bez --no-answer, ale ta wersja T3 nie odpowiada na pytania (${command})`,
+      `  ok    thread send bez --no-answer, ale ta wersja T3 nie odpowiada na pytania (przypięta kopia ${copy})`,
     );
     return 0;
   }
-  console.log(`  BŁĄD  ${NO_ANSWER_UNSUPPORTED}`);
+  console.log(
+    `  BŁĄD  ${NO_ANSWER_UNSUPPORTED}${
+      old ? "; przypiętą kopię robi `czujka-botow instaluj`" : ""
+    }`,
+  );
   return 1;
 }
 
@@ -719,7 +739,9 @@ async function daemon(): Promise<number> {
   await new Daemon({
     botsDir: botsDir(),
     store: new StateStore(dir),
-    wake: t3Waker(t3Path(), t3EnvironmentsPath()),
+    wake: t3Waker(t3Path(), t3EnvironmentsPath(), {
+      copies: pinnedPaths(dir),
+    }),
     deps: { secret, dataDir: dir },
   }).run(new AbortController().signal);
   return 0;
