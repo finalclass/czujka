@@ -95,7 +95,8 @@ export interface Source {
   /** Pary host:port, z którymi źródło się łączy (do uprawnień usługi). */
   endpoints(): Promise<string[]>;
   /**
-   * Pierwszy przebieg tylko ustala punkt startowy „od teraz” (poczta, Zulip).
+   * Pierwszy przebieg tylko ustala punkt startowy „od teraz” (poczta, Zulip,
+   * Forgejo).
    * Nowa czujka z harmonogramem robi go od razu; inne źródła czekają do
    * pierwszego terminu.
    */

@@ -1,9 +1,9 @@
 # czujka
 
 Demon dla botów T3. Pilnuje źródeł (skrzynka pocztowa IMAP, kanał albo
-wiadomości bezpośrednie w Zulipie, plik w katalogu bota, limity subskrypcji
-modeli) i budzi wątek bota dopiero wtedy, gdy pojawi się coś, co go dotyczy. Bot
-nie musi co kilka godzin sprawdzać tego w rutynie T3.
+wiadomości bezpośrednie w Zulipie, zgłoszenia w Forgejo, plik w katalogu bota,
+limity subskrypcji modeli) i budzi wątek bota dopiero wtedy, gdy pojawi się coś,
+co go dotyczy. Bot nie musi co kilka godzin sprawdzać tego w rutynie T3.
 
 ## Jak działa
 
@@ -48,7 +48,7 @@ nie musi co kilka godzin sprawdzać tego w rutynie T3.
    po restarcie demona i po naprawie błędnego pliku bota – oznacza tylko
    zgłoszenie tej wersji. Każde zgłoszenie wychodzi najwyżej raz i nie ginie,
    dopóki jest aktualne i ważne. Stan i kolejka bez wersji (sprzed tej zmiany)
-   są przyjmowane bez zmian zachowania źródeł `poczta`, `zulip` i `plik`.
+   są przyjmowane bez zmian zachowania źródeł innych niż `limity`.
 6. Wątek docelowy jest brany z pliku bota czytanego ponownie tuż przed wysyłką;
    gdy katalogu botów albo pliku bota nie da się odczytać, wybudzenie czeka.
    Zmiany pliku są wykrywane po skrócie treści. Przed zatwierdzeniem wyniku
@@ -104,9 +104,9 @@ stanu ani komunikatów błędów.
 Jeden przebieg zbiera do 500 elementów (10 porcji po 50); dalsze przyjdą w
 następnym przebiegu kilka sekund później. Wybudzenie zawiera szczegóły najwyżej
 20 elementów i ok. 8 tys. znaków; o reszcie mówi wprost: ile ich łącznie,
-odnośniki (UID, id wiadomości, numery linii) albo zakres „do … włącznie” i jak
-do nich dotrzeć w źródle. Nic nie jest pomijane po cichu. Dotyczy to też
-nadrabiania po ciszy i po przerwie.
+odnośniki (UID, id wiadomości, numery zgłoszeń albo linii) albo zakres „do …
+włącznie” i jak do nich dotrzeć w źródle. Nic nie jest pomijane po cichu.
+Dotyczy to też nadrabiania po ciszy i po przerwie.
 
 ## Instalacja
 
@@ -125,14 +125,15 @@ Program instaluje się pod nazwą `czujka-botow` (polecenie, jednostka
 pod tymi nazwami leży jednostka albo dowiązanie, których sam nie zapisał.
 
 `instaluj` przyjmuje `--katalog DIR` (katalog jednostek), `--bin DIR`,
-`--imap host:port,...` (dodatkowe serwery) i `--bez-uruchamiania`. Serwery (IMAP
-i Zulip) są wyliczane z kont użytych w istniejących `czujki.toml`; po dodaniu
-czujki z nowym kontem trzeba ponowić `czujka-botow instaluj`
-(`czujka-botow sprawdz` to wykrywa). `instaluj` (bez `--bez-uruchamiania`)
-zawsze restartuje usługę, żeby działała z zapisaną jednostką. Usługa działa z
-wąskimi uprawnieniami Deno: odczyt katalogu botów i danych, zapis tylko danych,
-sieć tylko do Jev i tych serwerów, uruchamianie tylko `t3` i `config.ts`. Pliki
-źródła `plik` leżą w katalogu bota, więc obejmuje je odczyt katalogu botów.
+`--imap host:port,...` (dodatkowe serwery, także inne niż IMAP) i
+`--bez-uruchamiania`. Serwery (IMAP, Zulip i Forgejo) są wyliczane z kont
+użytych w istniejących `czujki.toml`; po dodaniu czujki z nowym kontem trzeba
+ponowić `czujka-botow instaluj` (`czujka-botow sprawdz` to wykrywa). `instaluj`
+(bez `--bez-uruchamiania`) zawsze restartuje usługę, żeby działała z zapisaną
+jednostką. Usługa działa z wąskimi uprawnieniami Deno: odczyt katalogu botów i
+danych, zapis tylko danych, sieć tylko do Jev i tych serwerów, uruchamianie
+tylko `t3` i `config.ts`. Pliki źródła `plik` leżą w katalogu bota, więc
+obejmuje je odczyt katalogu botów.
 
 Ścieżki można zmienić zmiennymi: `CZUJKA_BOTY`, `CZUJKA_DANE`, `CZUJKA_T3`,
 `CZUJKA_T3_SRODOWISKA` (polecenie dla połączonych środowisk, niżej),
@@ -200,6 +201,66 @@ wybudzeniu. Po utracie stanu czujka nadrabia według znacznika czasu (najwyżej
 2000 wiadomości wstecz). Filtry widzą pola `od`, `od_adres`, `temat` i treść;
 wybudzenie, jak przy poczcie, zawiera tylko nadawcę, kanał, temat, datę i
 odnośnik do wiadomości – treść bot czyta sam (skill `zulip`).
+
+### Źródło `forgejo`
+
+Nowe zgłoszenia w repozytorium; opcjonalnie także zmiany zgłoszeń otwartych.
+Jedno wybudzenie na niepusty przebieg, więc `co = "3h"` albo stałe godziny `o`
+dają jedną paczkę na okno, a puste okno nikogo nie budzi.
+
+```toml
+[[czujka]]
+nazwa = "zgloszenia"
+watek = "bot-0000-przyklad"
+strefa = "Europe/Warsaw"
+o = ["07:00", "10:00", "13:00", "16:00", "19:00"]   # okna po 3 h, tylko za dnia
+wiadomosc = "Przejrzyj zgłoszenia z listy."
+
+[czujka.cisza]                       # także ponowienia i zaległe dostawy
+godziny = "07:00-21:00"
+
+[czujka.zrodlo]
+typ = "forgejo"
+konto = "przyklad.git"               # klucze <konto>.url i <konto>.token
+repo = "przyklad/projekt"            # właściciel/nazwa
+# zmiany = true                      # także wznowienia, zmiany treści, komentarze
+# pomin_autorow = ["bot"]            # loginy; ich zgłoszenia i komentarze nie budzą
+# pomin_znaczniki = ["<!-- bot:"]    # wpis z ostatnią linią od tego tekstu nie budzi
+# pomin_zamkniete = true             # nowe, ale już zamknięte przed odczytem nie budzi
+# start_numer = 120                  # opcjonalnie: zacznij po tym zgłoszeniu
+```
+
+- **Dostęp**: tylko odczyt (`GET /api/v1/repos/…`), tylko `https://`, adres bez
+  ścieżki, bez podążania za przekierowaniami; token idzie wyłącznie w nagłówku i
+  wystarcza mu odczyt repozytorium i zgłoszeń. Adres serwera (`.url`) nie jest
+  maskowany, bo jest częścią odnośników.
+- **Nowe zgłoszenia**: kursorem jest najwyższy widziany numer. Pierwszy przebieg
+  ustala punkt „od teraz” bez budzenia (albo `start_numer`). Każdy następny
+  czyta strony od najnowszych do punktu, więc zgłoszenia z nocy, z ciszy i z
+  postoju dochodzą raz, w kolejności numerów. PR-y nie budzą. Gdy lista zmieni
+  się między stronami, jest czytana od nowa; przy błędzie kursor zostaje, a
+  czujka ponawia.
+- **`zmiany`**: jedno zgłoszenie to jeden element z polem `powod`: `nowe`,
+  `wznowione`, `zmieniony tytuł albo opis`, `komentarze: N (autorzy)` (także
+  edytowane). Dotyczy tylko zgłoszeń otwartych w chwili odczytu. Etykiety,
+  przypisania, kamienie milowe i zamknięcie nie budzą. Włączenie w działającej
+  czujce ustala punkt zmian „od teraz”; punkt nowych zgłoszeń zostaje. Gdy
+  odczyt zmian się nie uda, nowe zgłoszenia i tak wychodzą, a zmiany dochodzą w
+  ponowieniu.
+- **Bez pętli**: bot, który przy `zmiany` sam komentuje zgłoszenia, budziłby się
+  własnymi wpisami. Gdy pisze z osobnego konta, podaj je w `pomin_autorow`; gdy
+  z konta, którego używa też człowiek, niech kończy komentarze znacznikiem (np.
+  `<!-- bot:… -->`) z `pomin_znaczniki`. Liczy się tylko ostatnia niepusta linia
+  wpisu, więc odpowiedź cytująca wpis bota budzi.
+- **Ciągłość**: kursor jest związany z serwerem i stałym id repozytorium: zmiana
+  jego nazwy nie gubi punktu (nową nazwę trzeba wpisać w `repo`), a inne
+  repozytorium to nowy punkt z uwagą w wybudzeniu. Po utracie stanu czujka
+  nadrabia od daty znacznika: nowe zgłoszenia, a przy `zmiany` także komentarze
+  i wznowienia (samych zmian treści z tego czasu nie wykryje).
+- Filtry widzą pola `od`, `od_adres` (login), `temat` i treść (opis i nowe
+  komentarze). Wybudzenie zawiera numer (`#12`; dla zmian `#12 (zmiana …)`),
+  autora, tytuł, stan, etykiety, datę założenia i odnośnik – treść bot czyta
+  sam.
 
 ### Źródło `plik`
 
@@ -499,24 +560,24 @@ zakresy. Przebieg `o` pominięty przez postój, ciszę albo długi poprzedni
 przebieg wykonuje się raz, nie tyle razy, ile terminów minęło (następny termin
 liczy się od chwili odczytu źródła). Nowa czujka z `o` sprawdza źródło dopiero o
 pierwszym terminie; od razu (także w ciszy, bez budzenia) ustala tylko punkt „od
-teraz” poczty i Zulipa, gdy plik nie podaje `start_uid`/`start_id` (po błędzie
-połączenia ponawia to w zwykłym rytmie, także w ciszy). Czujka pliku, która nie
-ma jeszcze punktu, w ciszy tylko sprawdza dostęp do pliku (błąd widać w
-statusie, próby w zwykłym rytmie), a cały stan pliku zgłasza po ciszy. W ciszy
-czujka nie sprawdza źródła i nie budzi; wybudzenia z kolejki czekają. Po ciszy
-jeden przebieg nadrabia wszystko jednym wybudzeniem. Szabat trwa od zachodu
-słońca w piątek (minus margines) do zachodu w sobotę (plus margines) we
-wskazanym miejscu. Wszystko jest liczone z bieżącej chwili w podanej strefie,
-więc zmiana czasu ani zmiana strefy w pliku niczego nie gubią ani nie dublują;
-zmiana `co`/`o`/`strefa` przelicza następny termin (najwyżej jeden dodatkowy
-przebieg). Ustawienia, przy których cisza nie miałaby końca (np. godziny
-aktywności w całości w szabat) albo miejsce, gdzie w niektóre dni słońce nie
-zachodzi, są błędem tej czujki: wstrzymują tylko ją, pozostałe czujki z pliku
-działają, a błąd widać w `sprawdz`, `status` i dzienniku. Okno godzin, które w
-tygodniu zmiany czasu wypada w luce (np. `02:15-02:45` w Warszawie), jest w tym
-jednym tygodniu pominięte – to nie błąd; powtórzona jesienią godzina liczy się w
-obu wystąpieniach. Gdy końca ciszy nie da się wyznaczyć, demon sprawdza ją co
-kwadrans i odnotowuje to w dzienniku.
+teraz” poczty, Zulipa i Forgejo, gdy plik nie podaje
+`start_uid`/`start_id`/`start_numer` (po błędzie połączenia ponawia to w zwykłym
+rytmie, także w ciszy). Czujka pliku, która nie ma jeszcze punktu, w ciszy tylko
+sprawdza dostęp do pliku (błąd widać w statusie, próby w zwykłym rytmie), a cały
+stan pliku zgłasza po ciszy. W ciszy czujka nie sprawdza źródła i nie budzi;
+wybudzenia z kolejki czekają. Po ciszy jeden przebieg nadrabia wszystko jednym
+wybudzeniem. Szabat trwa od zachodu słońca w piątek (minus margines) do zachodu
+w sobotę (plus margines) we wskazanym miejscu. Wszystko jest liczone z bieżącej
+chwili w podanej strefie, więc zmiana czasu ani zmiana strefy w pliku niczego
+nie gubią ani nie dublują; zmiana `co`/`o`/`strefa` przelicza następny termin
+(najwyżej jeden dodatkowy przebieg). Ustawienia, przy których cisza nie miałaby
+końca (np. godziny aktywności w całości w szabat) albo miejsce, gdzie w niektóre
+dni słońce nie zachodzi, są błędem tej czujki: wstrzymują tylko ją, pozostałe
+czujki z pliku działają, a błąd widać w `sprawdz`, `status` i dzienniku. Okno
+godzin, które w tygodniu zmiany czasu wypada w luce (np. `02:15-02:45` w
+Warszawie), jest w tym jednym tygodniu pominięte – to nie błąd; powtórzona
+jesienią godzina liczy się w obu wystąpieniach. Gdy końca ciszy nie da się
+wyznaczyć, demon sprawdza ją co kwadrans i odnotowuje to w dzienniku.
 
 ### Okna ciszy (`okno_ciszy`)
 
@@ -565,13 +626,14 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
 - W oknie demon nie wysyła żadnych wybudzeń. Ciszę i okno sprawdza jeszcze raz
   według aktualnej konfiguracji, po przygotowaniu treści i tuż przed wysyłką
   (także po ponownej ocenie).
-- Źródła `poczta`, `zulip` i `plik` w oknie **zbierają** zdarzenia normalnie, a
-  wybudzenia czekają w kolejce do końca okna. Po oknie wybudzenia zebrane w
-  oknie wychodzą jako jedno łączne wybudzenie („wybudzenia zebrane w oknie ciszy
-  (N), po kolei:”), do 24 000 znaków razem z nagłówkiem i separatorami; reszta w
-  kolejnych. Te wybudzenia nie mają terminu ważności, więc cisza niczego nie
-  unieważnia. Dopóki zebrane w oknie czekają (np. na ponowienie po błędzie
-  wysyłki), późniejsze wybudzenia tej czujki czekają za nimi.
+- Źródła `poczta`, `zulip`, `forgejo` i `plik` w oknie **zbierają** zdarzenia
+  normalnie, a wybudzenia czekają w kolejce do końca okna. Po oknie wybudzenia
+  zebrane w oknie wychodzą jako jedno łączne wybudzenie („wybudzenia zebrane w
+  oknie ciszy (N), po kolei:”), do 24 000 znaków razem z nagłówkiem i
+  separatorami; reszta w kolejnych. Te wybudzenia nie mają terminu ważności,
+  więc cisza niczego nie unieważnia. Dopóki zebrane w oknie czekają (np. na
+  ponowienie po błędzie wysyłki), późniejsze wybudzenia tej czujki czekają za
+  nimi.
 - Znane ograniczenie: dostawa jest „co najmniej raz”. Gdy wybudzenie (także
   łączne) zostanie przyjęte, a zapis stanu się nie uda i demon wystartuje od
   nowa, wyjdzie jeszcze raz, być może w innym składzie porcji. Każda część ma
@@ -608,11 +670,11 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   Sprawdza też, czy wybudzenie nie odpowie na pytanie do użytkownika
   (`--no-answer`).
 - `czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia
-  ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, pasujące linie
-  pliku) i pokazuje wiadomość, którą dostałby bot. Nikogo nie budzi i nie
-  zmienia stanu. Okna ciszy go nie wstrzymują, ale pokazuje ich stan teraz (czy
-  cisza trwa i do kiedy, kiedy następna); poza oknem uwzględnia też
-  `[czujka.cisza]`.
+  ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, zgłoszenia z
+  Forgejo, pasujące linie pliku) i pokazuje wiadomość, którą dostałby bot.
+  Nikogo nie budzi i nie zmienia stanu. Okna ciszy go nie wstrzymują, ale
+  pokazuje ich stan teraz (czy cisza trwa i do kiedy, kiedy następna); poza
+  oknem uwzględnia też `[czujka.cisza]`.
 - `czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka
   NAZWA]`
   – granice okien ciszy (`okno_ciszy`) przez 8 dni od podanej daty, bez
@@ -634,6 +696,12 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   aplikacji. Nazwy folderów spoza ASCII (modified UTF-7) nie są kodowane.
 - Zulip: kanał po nazwie – zmiana nazwy kanału na serwerze wymaga zmiany pliku.
   Bez wzmianek (`@`) i bez kilku kanałów w jednej czujce.
+- Forgejo: jedno repozytorium na czujkę. Zgłoszenie przeniesione z innego
+  repozytorium albo zaimportowane z dawną datą założenia może nie zostać uznane
+  za nowe (lista jest czytana od najnowszych dat). Przy `zmiany`: zmiana treści
+  nie ma autora, więc edycja opisu przez bota też go obudzi; usunięty komentarz
+  i komentarz w zamkniętym zgłoszeniu nie budzą; wpis z sekundy odczytu nowego
+  zgłoszenia może przyjść drugi raz jako komentarz.
 - Plik budzi przy każdej zmianie niepustego zbioru pasujących linii, także gdy
   linii ubywa. Dowiązania są sprawdzane przed odczytem i po nim; podmiana
   dowiązania dokładnie w tej chwili nie jest wykluczona (odczyt i tak tylko w
@@ -691,5 +759,5 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
 deno task check && deno lint && deno fmt --check && deno task test
 ```
 
-Testy używają atrap serwera IMAP, Zulipa, Jev, `t3`, `config.ts` i zegara; nie
-łączą się z prawdziwymi usługami.
+Testy używają atrap serwera IMAP, Zulipa, Forgejo, Jev, `t3`, `config.ts` i
+zegara; nie łączą się z prawdziwymi usługami.

@@ -18,6 +18,7 @@ import { flotaSecrets } from "./secrets.ts";
 import { type Delivery, type State, StateStore } from "./state.ts";
 import {
   fakeConfigScript,
+  FakeForgejo,
   FakeImap,
   mail,
   script,
@@ -68,6 +69,7 @@ interface Env {
   zulip: { id: number; subject: string }[];
   /** Atrapa Zulipa chwilowo niedostępna (503). */
   zulipDown: { value: boolean };
+  forgejo: FakeForgejo;
   /** Własne budzenie (np. prawdziwy t3Waker na skryptach-atrapach). */
   wake?: Waker;
   /** Wywoływane przy każdym odczycie zegara przez źródła (np. przesuwa czas). */
@@ -75,6 +77,7 @@ interface Env {
 }
 
 const ZULIP_KEY = "klucz-zulip-tajny-123";
+const GIT_TOKEN = "token-git-tajny-123";
 
 /** Odpowiedź atrapy `GET /api/v1/messages` (kotwica, strony w przód i wstecz). */
 function zulipReply(env: Env, url: URL): Response {
@@ -131,21 +134,25 @@ async function setup(): Promise<Env> {
     "przyklad.zulip.site": "https://czat.example.com",
     "przyklad.zulip.email": "bot@example.com",
     "przyklad.zulip.api_key": ZULIP_KEY,
+    "przyklad.git.url": "https://git.example.com",
+    "przyklad.git.token": GIT_TOKEN,
   });
   const server = new FakeImap();
+  const clock = { now: 1_000_000 };
   const env: Env = {
     dir,
     bots,
     server,
     woken: [],
     logs: [],
-    clock: { now: 1_000_000 },
+    clock,
     wakeFails: { value: false },
     jev: { status: 200 },
     saveFails: { value: false },
     gate: {},
     zulip: [],
     zulipDown: { value: false },
+    forgejo: new FakeForgejo(clock),
     daemon: async () => {
       const deps: Deps = {
         secret: flotaSecrets(configTs),
@@ -161,9 +168,11 @@ async function setup(): Promise<Env> {
           env.sourceNow?.();
           return env.clock.now;
         },
-        fetch: (input) =>
+        fetch: (input, init) =>
           Promise.resolve(
-            new URL(String(input)).hostname === "czat.example.com"
+            new URL(String(input)).hostname === "git.example.com"
+              ? env.forgejo.fetch(input, init)
+              : new URL(String(input)).hostname === "czat.example.com"
               ? env.zulipDown.value
                 ? new Response("", { status: 503 })
                 : zulipReply(env, new URL(String(input)))
@@ -3689,4 +3698,153 @@ Deno.test("demon (C5-2): sygnał z przyszłym ponowieniem zastąpiony w trakcie 
     order,
     env.logs.join("\n"),
   );
+});
+
+/** Zgłoszenia co 3 h za dnia, w szabat cisza; 2026-12-11 to piątek. */
+const FORGEJO = (extra = "") => `
+[[czujka]]
+nazwa = "zgloszenia"
+watek = "bot-alfa"
+strefa = "UTC"
+o = ["06:50", "09:50", "12:50", "15:50", "18:50"]
+wiadomosc = "Przejrzyj zgłoszenia."
+
+[czujka.cisza]
+godziny = "06:00-21:00"
+szabat = { szerokosc = 35.0, dlugosc = 33.0, margines = 10 }
+
+[czujka.zrodlo]
+typ = "forgejo"
+konto = "przyklad.git"
+repo = "przyklad/projekt"
+${extra}
+`;
+
+async function forgejo(env: Env, now: string, extra = "") {
+  env.clock.now = iso(now);
+  await Deno.writeTextFile(`${env.bots}/alfa/czujki.toml`, FORGEJO(extra));
+  const d = await env.daemon();
+  await d.tick();
+  return d;
+}
+
+Deno.test("demon: forgejo – nocne zgłoszenia i restart dają rano jedno wybudzenie z linkami, puste okno nie budzi", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-09T20:00:00Z");
+  for (let n = 1; n <= 70; n++) env.forgejo.add(n);
+  const d = await forgejo(env, "2026-12-09T23:00:00Z");
+  const ws = d.state.watches["alfa/zgloszenia"];
+  assert(ws.cursor !== null, "punkt ustalony od razu, także w ciszy");
+  const asked = env.forgejo.requests.length;
+  env.clock.now = iso("2026-12-10T01:00:00Z");
+  env.forgejo.add(71, { title: "Nocne pierwsze" });
+  await d.tick();
+  env.clock.now = iso("2026-12-10T03:00:00Z");
+  env.forgejo.add(72, { title: "Nocne drugie" });
+  const again = await env.daemon();
+  await again.tick();
+  env.clock.now = iso("2026-12-10T06:49:00Z");
+  await again.tick();
+  assertEquals(env.woken, []);
+  assertEquals(env.forgejo.requests.length, asked, "w nocy bez odczytu");
+  env.clock.now = iso("2026-12-10T06:50:00Z");
+  for (let i = 0; i < 3; i++) await again.tick();
+  assertEquals(env.woken.length, 1);
+  const text = env.woken[0].text;
+  assertStringIncludes(text, "Nowe zgłoszenia: 2.");
+  assertStringIncludes(text, "#71");
+  assertStringIncludes(text, "Nocne drugie");
+  assertStringIncludes(
+    text,
+    "https://git.example.com/przyklad/projekt/issues/72",
+  );
+  assert(!text.includes("#70"));
+  // Puste okna: odczyt bez budzenia.
+  for (const t of ["09:50", "12:50"]) {
+    env.clock.now = iso(`2026-12-10T${t}:00Z`);
+    await again.tick();
+  }
+  assertEquals(env.woken.length, 1);
+  assertEquals(again.state.watches["alfa/zgloszenia"].failures, 0);
+  const saved = await Deno.readTextFile(`${env.dir}/dane/stan.json`);
+  assert(!(saved + env.logs.join("\n")).includes(GIT_TOKEN));
+});
+
+Deno.test("demon: forgejo – zaległa dostawa i ponowienie po błędzie czekają w nocy i w szabat", async () => {
+  const env = await setup();
+  env.clock.now = iso("2026-12-11T06:00:00Z");
+  const d = await forgejo(env, "2026-12-11T07:00:00Z");
+  // Piątek 12:50: odczyt się udaje, T3 nie działa do zachodu słońca.
+  env.forgejo.add(1);
+  env.wakeFails.value = true;
+  env.clock.now = iso("2026-12-11T12:50:00Z");
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  env.forgejo.add(2);
+  const asked = env.forgejo.requests.length;
+  for (
+    const t of [
+      "2026-12-11T15:50:00Z",
+      "2026-12-12T03:00:00Z",
+      "2026-12-12T09:50:00Z",
+    ]
+  ) {
+    env.clock.now = iso(t);
+    const again = await env.daemon();
+    await again.tick();
+    assertEquals(env.woken, [], t);
+  }
+  assertEquals(env.forgejo.requests.length, asked, "w szabat bez odczytu");
+  // Sobota po zachodzie: zaległa dostawa i nowe zgłoszenie, potem spokój.
+  env.clock.now = iso("2026-12-12T18:50:00Z");
+  const last = await env.daemon();
+  for (let i = 0; i < 3; i++) await last.tick();
+  const all = env.woken.map((w) => w.text).join("\n");
+  assertStringIncludes(all, "#1");
+  assertStringIncludes(all, "#2");
+  const count = env.woken.length;
+  env.clock.now = iso("2026-12-13T09:50:00Z");
+  await last.tick();
+  assertEquals(env.woken.length, count);
+  assertEquals(last.state.deliveries, []);
+});
+
+Deno.test("demon: forgejo – awaria serwera o terminie: ponowienie tego samego dnia, nic nie ginie", async () => {
+  const env = await setup();
+  const d = await forgejo(env, "2026-12-10T06:10:00Z");
+  env.forgejo.add(1);
+  env.forgejo.intercept = () => new Response(GIT_TOKEN, { status: 502 });
+  env.clock.now = iso("2026-12-10T06:50:00Z");
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.watches["alfa/zgloszenia"].failures, 1);
+  env.forgejo.intercept = undefined;
+  env.clock.now = iso("2026-12-10T07:30:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "#1");
+});
+
+Deno.test("demon: forgejo – utrata stanu: uwaga i nadrobienie, potem zwykły tryb", async () => {
+  const env = await setup();
+  await forgejo(env, "2026-12-10T06:10:00Z", "zmiany = true");
+  env.clock.now = iso("2026-12-10T07:00:00Z");
+  env.forgejo.add(1);
+  for (const f of ["stan.json", "stan.prev.json"]) {
+    await Deno.writeTextFile(`${env.dir}/dane/${f}`, "{zepsute");
+  }
+  await Deno.writeTextFile(
+    `${env.dir}/dane/odzyskiwanie.json`,
+    JSON.stringify({ since: "2026-12-09T09:50:00Z" }),
+  );
+  env.clock.now = iso("2026-12-10T09:50:00Z");
+  const d = await env.daemon();
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "Ciągłość przerwana");
+  assertStringIncludes(env.woken[0].text, "#1");
+  env.clock.now = iso("2026-12-10T12:50:00Z");
+  await d.tick();
+  assertEquals(env.woken.length, 1);
 });

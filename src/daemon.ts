@@ -708,7 +708,7 @@ export class Daemon {
     const ws = this.state.watches[watch.id];
     if (ws && ws.next > now) return;
     // W ciszy nie sprawdza; zaległy przebieg wykona się raz, po ciszy. Wyjątek:
-    // ustalenie punktu (bez wybudzenia) – „od teraz” poczty i Zulipa, by
+    // ustalenie punktu (bez wybudzenia) – „od teraz” poczty, Zulipa i Forgejo, by
     // wiadomości z czasu ciszy nie przepadły przed punktem ustalonym dopiero
     // po niej, a dla pliku sprawdzenie dostępu (stan zgłosi przebieg po
     // ciszy). Dopóki punktu nie ma (np. pierwsza próba się nie udała), próby

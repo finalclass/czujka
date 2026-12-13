@@ -6,6 +6,8 @@ import type { SecretReader } from "./types.ts";
 
 const KEY = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/;
 const known = new Set<string>();
+/** Wartości z config.toml, które nie są tajne (patrz {@link publicValue}). */
+const open = new Set<string>();
 
 /**
  * Spłaszczenie tekstu do wiadomości: znaki sterujące, formatujące i «» → odstęp,
@@ -23,6 +25,7 @@ export function flatten(text: string): string {
 export function redact(text: string): string {
   let out = text;
   for (const value of known) {
+    if (open.has(value)) continue;
     for (const variant of new Set([value, flatten(value)])) {
       if (variant.length >= 4) out = out.replaceAll(variant, "***");
     }
@@ -32,6 +35,14 @@ export function redact(text: string): string {
 
 export function rememberSecret(value: string): void {
   if (value) known.add(value);
+}
+
+/**
+ * Wartość przeczytana tą samą drogą co sekrety, ale jawna (np. adres serwera w
+ * odnośnikach do zgłoszeń): nie jest maskowana.
+ */
+export function publicValue(value: string): void {
+  open.add(value);
 }
 
 export function flotaSecrets(

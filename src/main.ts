@@ -780,7 +780,7 @@ async function installCmd(args: string[]): Promise<number> {
   }
   if (!endpoints.size) {
     console.log(
-      "Uwaga: żadna czujka nie wskazuje serwera (poczta, Zulip); po dodaniu czujek ponów `czujka-botow instaluj`.",
+      "Uwaga: żadna czujka nie wskazuje serwera (poczta, Zulip, Forgejo); po dodaniu czujek ponów `czujka-botow instaluj`.",
     );
   }
   const t3Environments = t3EnvironmentsPath();

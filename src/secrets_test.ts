@@ -1,5 +1,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { flotaSecrets, redact } from "./secrets.ts";
+import {
+  flotaSecrets,
+  publicValue,
+  redact,
+  rememberSecret,
+} from "./secrets.ts";
 import { fakeConfigScript } from "./testing/fakes.ts";
 
 Deno.test("secrets: czyta przez skrypt config.ts, błąd nie zawiera wartości, cache z TTL", async () => {
@@ -46,4 +51,14 @@ Deno.test("secrets: zawieszony skrypt config.ts kończy się po limicie czasu", 
     "Przekroczono czas odczytu klucza przyklad.mail.user",
   );
   assert(Date.now() - started < 10_000);
+});
+
+Deno.test("secrets: wartość jawna nie jest maskowana, sekret obok niej tak", () => {
+  rememberSecret("https://jawny.example.com");
+  rememberSecret("token-obok-adresu");
+  publicValue("https://jawny.example.com");
+  assertEquals(
+    redact("https://jawny.example.com/x token-obok-adresu"),
+    "https://jawny.example.com/x ***",
+  );
 });

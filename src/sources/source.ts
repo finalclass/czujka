@@ -2,6 +2,11 @@
 import type { PauseWindow } from "../okna_ciszy.ts";
 import { ConfigError, type SecretReader, type Source } from "../types.ts";
 import { FileSource, parseFileConfig } from "./file.ts";
+import {
+  forgejoSecretKeys,
+  ForgejoSource,
+  parseForgejoConfig,
+} from "./forgejo.ts";
 import { limitsSecretKeys, LimitsSource, parseLimits } from "./limity.ts";
 import { parseZulipConfig, zulipSecretKeys, ZulipSource } from "./zulip.ts";
 import {
@@ -16,7 +21,7 @@ export interface SourceDeps {
   connect?: Connect;
   /** Katalog bota (źródło `plik` czyta tylko w nim). */
   botDir?: string;
-  /** HTTP dla źródła `zulip` (w testach atrapa). */
+  /** HTTP dla źródeł `zulip`, `forgejo` i `limity` (w testach atrapa). */
   fetch?: typeof fetch;
   now?: () => number;
   /** Katalog danych demona (źródło `limity` trzyma w nim historię próbek). */
@@ -70,6 +75,13 @@ const SOURCES: Record<
     return {
       source: new ZulipSource(config, deps.secret, deps.fetch, deps.now),
       secretKeys: zulipSecretKeys(config),
+    };
+  },
+  forgejo: (raw, deps) => {
+    const config = parseForgejoConfig(raw);
+    return {
+      source: new ForgejoSource(config, deps.secret, deps.fetch, deps.now),
+      secretKeys: forgejoSecretKeys(config),
     };
   },
 };

@@ -261,3 +261,157 @@ fi
 echo '{"delivery":"queued"}'`,
   );
 }
+
+export interface FakeIssue {
+  number: number;
+  title: string;
+  body: string;
+  login: string;
+  state: "open" | "closed";
+  created: number;
+  updated: number;
+  labels: string[];
+  pull?: boolean;
+}
+
+/**
+ * Atrapa zgłoszeń Forgejo (tylko odczyt). Zmiany robione jej metodami podbijają
+ * `updated_at` zgłoszenia jak prawdziwy serwer; godziny wg `clock.now`.
+ */
+export class FakeForgejo {
+  repoId = 7;
+  issues: FakeIssue[] = [];
+  comments: {
+    id: number;
+    issue: number;
+    login: string;
+    body: string;
+    created: number;
+    updated: number;
+  }[] = [];
+  events: { id: number; issue: number; type: string; created: number }[] = [];
+  requests: { url: URL; init?: RequestInit }[] = [];
+  /** Odpowiedź zamiast zwykłej (błędy) albo zmiana stanu między stronami. */
+  intercept?: (url: URL) => Response | undefined | void;
+  pageLimit = 50;
+  private ids = 1000;
+
+  constructor(readonly clock: { now: number }) {}
+
+  add(number: number, o: Partial<FakeIssue> = {}): FakeIssue {
+    const issue: FakeIssue = {
+      number,
+      title: `Zgłoszenie ${number}`,
+      body: `Opis ${number}`,
+      login: "osoba",
+      state: "open",
+      created: this.clock.now,
+      updated: this.clock.now,
+      labels: [],
+      ...o,
+    };
+    this.issues.push(issue);
+    return issue;
+  }
+
+  find(number: number): FakeIssue {
+    const issue = this.issues.find((i) => i.number === number)!;
+    issue.updated = this.clock.now;
+    return issue;
+  }
+
+  comment(issue: number, body: string, login = "osoba") {
+    this.find(issue);
+    const now = this.clock.now;
+    const row = { issue, login, body, created: now, updated: now };
+    this.comments.push({ id: ++this.ids, ...row });
+    this.events.push({ id: this.ids, issue, type: "comment", created: now });
+    return this.comments.at(-1)!;
+  }
+
+  event(issue: number, type: "close" | "reopen" | "label"): void {
+    const row = this.find(issue);
+    if (type === "label") row.labels.push("etykieta");
+    else row.state = type === "close" ? "closed" : "open";
+    this.events.push({ id: ++this.ids, issue, type, created: this.clock.now });
+  }
+
+  readonly fetch = (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const url = new URL(String(input));
+    this.requests.push({ url, init });
+    return Promise.resolve(this.intercept?.(url) || this.reply(url));
+  };
+
+  private reply(url: URL): Response {
+    const path = url.pathname.replace("/api/v1/repos/przyklad/projekt", "");
+    const q = url.searchParams;
+    const iso = (ms: number) => new Date(ms).toISOString().slice(0, 19) + "Z";
+    const headers = { date: new Date(this.clock.now).toUTCString() };
+    const site = `${url.origin}/przyklad/projekt`;
+    const page = (rows: unknown[], total = true) => {
+      const size = Math.min(this.pageLimit, Number(q.get("limit") ?? 30));
+      const from = (Number(q.get("page") ?? 1) - 1) * size;
+      return Response.json(rows.slice(from, from + size), {
+        headers: total
+          ? { ...headers, "x-total-count": String(rows.length) }
+          : headers,
+      });
+    };
+    const since = Date.parse(q.get("since") ?? "1970-01-01T00:00:00Z");
+    if (path === "") {
+      return Response.json({ id: this.repoId, has_issues: true }, { headers });
+    }
+    if (path === "/issues") {
+      const rows = this.issues
+        .filter((i) => q.get("state") === "all" || i.state === q.get("state"))
+        .sort((a, b) => b.created - a.created || b.number - a.number)
+        .map((i) => ({
+          number: i.number,
+          title: i.title,
+          body: i.body,
+          user: { login: i.login, full_name: "" },
+          state: i.state,
+          labels: i.labels.map((name) => ({ name })),
+          created_at: iso(i.created),
+          updated_at: iso(i.updated),
+          pull_request: i.pull ? { merged: false } : null,
+        }));
+      return page(rows);
+    }
+    if (path === "/issues/comments") {
+      return page(
+        this.comments.filter((c) => c.updated >= since).map((c) => {
+          const pull = this.issues.find((i) => i.number === c.issue)?.pull;
+          return {
+            id: c.id,
+            user: { login: c.login },
+            body: c.body,
+            issue_url: pull ? "" : `${site}/issues/${c.issue}`,
+            pull_request_url: pull ? `${site}/pulls/${c.issue}` : "",
+            created_at: iso(c.created),
+            updated_at: iso(c.updated),
+          };
+        }),
+      );
+    }
+    const timeline = /^\/issues\/(\d+)\/timeline$/.exec(path);
+    if (timeline) {
+      const rows = this.events.filter((e) =>
+        e.issue === Number(timeline[1]) && e.created >= since
+      ).map((e) => ({
+        id: e.id,
+        type: e.type,
+        user: { login: "osoba" },
+        created_at: iso(e.created),
+      }));
+      // Prawdziwy serwer za końcem osi czasu zwraca `null`.
+      return rows.length ? page(rows) : new Response("null", {
+        headers: { ...headers, "x-total-count": "0" },
+      });
+    }
+    return new Response("{}", { status: 404 });
+  }
+}
