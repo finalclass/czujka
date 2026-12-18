@@ -8,6 +8,7 @@ import {
   parseForgejoConfig,
 } from "./forgejo.ts";
 import { limitsSecretKeys, LimitsSource, parseLimits } from "./limity.ts";
+import { SabbathSource } from "./szabat.ts";
 import { parseZulipConfig, zulipSecretKeys, ZulipSource } from "./zulip.ts";
 import {
   type Connect,
@@ -24,6 +25,8 @@ export interface SourceDeps {
   /** HTTP dla źródeł `zulip`, `forgejo` i `limity` (w testach atrapa). */
   fetch?: typeof fetch;
   now?: () => number;
+  /** Strefa IANA czujki. */
+  zone?: string;
   /** Katalog danych demona (źródło `limity` trzyma w nim historię próbek). */
   dataDir?: string;
   /** Identyfikator czujki `<bot>/<nazwa>`. */
@@ -42,6 +45,10 @@ const SOURCES: Record<
   string,
   (raw: Record<string, unknown>, deps: SourceDeps) => BuiltSource
 > = {
+  szabat: (raw, deps) => ({
+    source: new SabbathSource(raw, deps.zone, deps.now),
+    secretKeys: [],
+  }),
   poczta: (raw, deps) => {
     const config = parseMailConfig(raw);
     return {

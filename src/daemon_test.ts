@@ -21,12 +21,13 @@ import {
   FakeForgejo,
   FakeImap,
   mail,
+  sabbathWatch,
   script,
   t3Cli,
 } from "./testing/fakes.ts";
 import { AwaitsAnswerError, t3Waker, type Waker } from "./wake.ts";
 import type { Deps } from "./config.ts";
-import type { Quiet } from "./czas.ts";
+import { type Quiet, sunsetUtc } from "./czas.ts";
 
 const PASSWORD = "haslo-aplikacji-xyz";
 
@@ -3847,4 +3848,151 @@ Deno.test("demon: forgejo – utrata stanu: uwaga i nadrobienie, potem zwykły t
   env.clock.now = iso("2026-12-10T12:50:00Z");
   await d.tick();
   assertEquals(env.woken.length, 1);
+});
+
+const sabbathSunset = (day: number) =>
+  sunsetUtc(2026, 12, day, { latitude: 50, longitude: 20 });
+
+Deno.test("demon: dwa niezależne terminy szabatu, start tuż przed, restart i kolejny tydzień", async () => {
+  const env = await setup();
+  const fri = sabbathSunset(11) - 30 * 60_000;
+  const sat = sabbathSunset(12) + 30 * 60_000;
+  env.clock.now = fri - 1;
+  await Deno.writeTextFile(
+    `${env.bots}/alfa/czujki.toml`,
+    sabbathWatch("poczatek", -30) + sabbathWatch("koniec", 30),
+  );
+  let d = await env.daemon();
+  await d.tick();
+  assertEquals(d.state.watches["alfa/poczatek"].next, fri);
+  assertEquals(d.state.watches["alfa/koniec"].next, sat);
+  assertEquals(env.woken, []);
+  env.clock.now = fri;
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "Odnotuj poczatek.");
+  assertStringIncludes(env.woken[0].text, "zachod: «2026-12-11");
+  assertStringIncludes(env.woken[0].text, "przesuniecie: «-30 min»");
+  d = await env.daemon();
+  later(env, 5_000);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertEquals(
+    d.state.watches["alfa/poczatek"].next,
+    sabbathSunset(18) - 30 * 60_000,
+  );
+  env.clock.now = sat - 1;
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  // Postój obejmujący termin, wznowienie jeszcze w minucie terminu.
+  d = await env.daemon();
+  env.clock.now = sat + 1_000;
+  await d.tick();
+  assertEquals(env.woken.length, 2);
+  assertStringIncludes(env.woken[1].text, "Odnotuj koniec.");
+  assertStringIncludes(env.woken[1].text, "przesuniecie: «+30 min»");
+  env.clock.now = sabbathSunset(18) - 30 * 60_000 + 5_000;
+  await d.tick();
+  assertEquals(env.woken.length, 3);
+  assertEquals(d.state.deliveries, []);
+});
+
+Deno.test("demon: szabat od dodania, po długim postoju tylko aktualny termin", async () => {
+  const env = await setup();
+  const file = `${env.bots}/alfa/czujki.toml`;
+  await Deno.writeTextFile(file, sabbathWatch());
+  const d = await env.daemon();
+  env.clock.now = sabbathSunset(4) + 1;
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.watches["alfa/poczatek"].next, sabbathSunset(11));
+  // Dwa tygodnie postoju, termin sprzed minuty jeszcze ważny.
+  env.clock.now = sabbathSunset(18) + 60_000;
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "zachod: «2026-12-18");
+  env.clock.now = sabbathSunset(25) + 15 * 60_000;
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+});
+
+Deno.test("demon: szabat respektuje ciszę czujki i dziedziczone okno, zaległe wybudzenie wygasa", async () => {
+  const env = await setup();
+  const d = await env.daemon();
+  const file = `${env.bots}/alfa/czujki.toml`;
+  const window = `
+[[okno_ciszy]]
+strefa = "Europe/Warsaw"
+szerokosc = 50.0
+dlugosc = 20.0
+od = { dzien = "pt", zachod = -30 }
+do = { dzien = "sb", zachod = 5 }
+`;
+  await Deno.writeTextFile(
+    file,
+    window + sabbathWatch("poczatek", -30) + sabbathWatch("koniec"),
+  );
+  env.clock.now = sabbathSunset(11) - 31 * 60_000;
+  await d.tick();
+  later(env, 60_000);
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  assertEquals(env.woken, []);
+  env.clock.now = sabbathSunset(12);
+  await d.tick();
+  assertEquals(env.woken, []);
+  later(env, 5 * 60_000);
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertStringIncludes(env.woken[0].text, "Odnotuj koniec.");
+  assertEquals(d.state.deliveries, []);
+  await Deno.writeTextFile(
+    file,
+    sabbathWatch() + `
+[czujka.cisza]
+szabat = { szerokosc = 50.0, dlugosc = 20.0 }
+`,
+  );
+  await d.tick();
+  env.clock.now = sabbathSunset(18);
+  await d.tick();
+  assertEquals(d.state.watches["alfa/poczatek"].next, sabbathSunset(18));
+  assertEquals(d.state.deliveries, []);
+  env.clock.now = sabbathSunset(19) + 11 * 60_000;
+  await d.tick();
+  assertEquals(env.woken.length, 1);
+  assertEquals(d.state.watches["alfa/poczatek"].next, sabbathSunset(25));
+});
+
+Deno.test("demon: szabat, awaria T3 i restart – przypomnienie wygasa najpóźniej o zachodzie", async () => {
+  const env = await setup();
+  const file = `${env.bots}/alfa/czujki.toml`;
+  await Deno.writeTextFile(file, sabbathWatch("poczatek", -5));
+  env.clock.now = sabbathSunset(11) - 5 * 60_000;
+  env.wakeFails.value = true;
+  let d = await env.daemon();
+  await d.tick();
+  assertEquals(d.state.deliveries[0].attempts, 1);
+  assertEquals(d.state.deliveries[0].expires, sabbathSunset(11));
+  env.wakeFails.value = false;
+  env.clock.now = sabbathSunset(11);
+  d = await env.daemon();
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries, []);
+  // Zmiana planu również unieważnia wybudzenie oczekujące na dostawę.
+  env.clock.now = sabbathSunset(18) - 5 * 60_000;
+  env.wakeFails.value = true;
+  await d.tick();
+  assertEquals(d.state.deliveries.length, 1);
+  env.wakeFails.value = false;
+  await Deno.writeTextFile(file, sabbathWatch("poczatek", 5));
+  later(env, 30_000);
+  await d.tick();
+  assertEquals(env.woken, []);
+  assertEquals(d.state.deliveries, []);
+  assertEquals(
+    d.state.watches["alfa/poczatek"].next,
+    sabbathSunset(18) + 5 * 60_000,
+  );
 });

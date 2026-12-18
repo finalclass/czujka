@@ -2,18 +2,20 @@
 
 Demon dla botów T3. Pilnuje źródeł (skrzynka pocztowa IMAP, kanał albo
 wiadomości bezpośrednie w Zulipie, zgłoszenia w Forgejo, plik w katalogu bota,
-limity subskrypcji modeli) i budzi wątek bota dopiero wtedy, gdy pojawi się coś,
-co go dotyczy. Bot nie musi co kilka godzin sprawdzać tego w rutynie T3.
+limity subskrypcji modeli, początek lub koniec szabatu) i budzi wątek bota
+dopiero wtedy, gdy pojawi się coś, co go dotyczy. Bot nie musi co kilka godzin
+sprawdzać tego w rutynie T3.
 
 ## Jak działa
 
 1. Demon co kilka sekund przegląda `~/.t3/boty/*/czujki.toml` i sam wczytuje
    zmiany. Niczego w katalogach botów nie zapisuje.
-2. Każda czujka co `co` (domyślnie 2 min) albo o stałych godzinach `o` pyta
-   źródło o nowe elementy (poza oknem ciszy, jeśli je ustawiono). Przy poczcie
-   są to maile o UID większym niż ostatnio widziany; folder jest otwierany tylko
-   do odczytu (`EXAMINE`, `BODY.PEEK`), więc nic nie zostaje oznaczone jako
-   przeczytane. Pierwszy przebieg tylko ustawia punkt startowy.
+2. Czujka pyta źródło o nowe elementy w odstępach `co` (domyślnie 2 min) albo o
+   stałych godzinach `o`, poza ustawioną ciszą. Wyjątkiem jest `szabat`, który
+   sam wyznacza termin z zachodu słońca. Przy poczcie są to maile o UID większym
+   niż ostatnio widziany; folder jest otwierany tylko do odczytu (`EXAMINE`,
+   `BODY.PEEK`), więc nic nie zostaje oznaczone jako przeczytane. Pierwszy
+   przebieg tylko ustawia punkt startowy.
 3. Każdy nowy element przechodzi przez filtry po kolei, od najtańszego: `slowa`
    (słowa kluczowe), potem `jev` (model TypeSafe Jev). Element musi przejść
    wszystkie filtry.
@@ -32,23 +34,24 @@ co go dotyczy. Bot nie musi co kilka godzin sprawdzać tego w rutynie T3.
    walidator co odczyt, jest synchronizowany na dysk (`fsync` pliku i katalogu),
    a wiadomość idzie do T3 dopiero po nim. ID wybudzenia wynika z treści
    przebiegu, więc powtórzony przebieg nie dubluje wybudzenia. Gdy T3 nie
-   działa, wybudzenie czeka i jest ponawiane bez końca (30 s … 30 min); widać je
-   w `czujka-botow status`, usunąć można tylko poleceniem `czujka-botow porzuc`.
-   Każdy wpis kolejki ma też **wersję** (zapisaną w kolejce, w danych ponownej
-   oceny i w kursorze źródła); ID dla odbiorcy się nie zmienia. Gdy przebieg
-   przynosi nową treść wybudzenia o tym samym ID, wpis dostaje nową wersję.
-   Każda operacja asynchroniczna (ponowna ocena, wysyłka, wycofanie) po
-   zakończeniu sprawdza, czy jej wersja jest nadal aktualna: wynik dla wersji
-   już zastąpionej jest odrzucany, więc stara ocena nie usunie nowej treści.
-   Wysyłana jest tylko wersja trwale zapisana; przy błędzie zapisu nowa wersja
-   czeka na najbliższy udany zapis. Gdy w trakcie udanej wysyłki starej wersji
-   pojawiła się nowsza, ta nowsza jest uznawana za doręczoną (to samo ID).
-   Wycofanie (np. gdy wybudzenie straciło ważność) jest zapisywane w stanie
-   razem z wersją i nakładane na kursor źródła po każdym jego wczytaniu, także
-   po restarcie demona i po naprawie błędnego pliku bota – oznacza tylko
-   zgłoszenie tej wersji. Każde zgłoszenie wychodzi najwyżej raz i nie ginie,
-   dopóki jest aktualne i ważne. Stan i kolejka bez wersji (sprzed tej zmiany)
-   są przyjmowane bez zmian zachowania źródeł innych niż `limity`.
+   działa, wybudzenie czeka i jest ponawiane (30 s … 30 min). Widać je w
+   `czujka-botow status`. Sygnały `limity` i `szabat` wygasają, pozostałe
+   wybudzenia można usunąć poleceniem `czujka-botow porzuc`. Każdy wpis kolejki
+   ma też **wersję** (zapisaną w kolejce, w danych ponownej oceny i w kursorze
+   źródła); ID dla odbiorcy się nie zmienia. Gdy przebieg przynosi nową treść
+   wybudzenia o tym samym ID, wpis dostaje nową wersję. Każda operacja
+   asynchroniczna (ponowna ocena, wysyłka, wycofanie) po zakończeniu sprawdza,
+   czy jej wersja jest nadal aktualna: wynik dla wersji już zastąpionej jest
+   odrzucany, więc stara ocena nie usunie nowej treści. Wysyłana jest tylko
+   wersja trwale zapisana; przy błędzie zapisu nowa wersja czeka na najbliższy
+   udany zapis. Gdy w trakcie udanej wysyłki starej wersji pojawiła się nowsza,
+   ta nowsza jest uznawana za doręczoną (to samo ID). Wycofanie (np. gdy
+   wybudzenie straciło ważność) jest zapisywane w stanie razem z wersją i
+   nakładane na kursor źródła po każdym jego wczytaniu, także po restarcie
+   demona i po naprawie błędnego pliku bota – oznacza tylko zgłoszenie tej
+   wersji. Każde zgłoszenie wychodzi najwyżej raz i nie ginie, dopóki jest
+   aktualne i ważne. Stan i kolejka bez wersji (sprzed tej zmiany) są
+   przyjmowane bez zmian zachowania źródeł innych niż `limity`.
 6. Wątek docelowy jest brany z pliku bota czytanego ponownie tuż przed wysyłką;
    gdy katalogu botów albo pliku bota nie da się odczytać, wybudzenie czeka.
    Zmiany pliku są wykrywane po skrócie treści. Przed zatwierdzeniem wyniku
@@ -287,6 +290,59 @@ odrzucone przez filtry nie budzą. Twarde limity: 8 MiB pliku i 5000 pasujących
 linii; przekroczenie budzi bota uwagą (także samą, bez trafień; raz na zmianę
 stanu), nigdy nie przechodzi po cichu. Brak pliku to nie błąd: czujka czeka, aż
 powstanie.
+
+### Źródło `szabat`
+
+Wybierz jeden albo oba wpisy. Wstaw własny identyfikator wątku, strefę IANA i
+współrzędne w stopniach. Każdy wpis ma własną wiadomość i przesunięcie. Samo
+nadejście terminu budzi wątek. Źródło nie potrzebuje sieci, konta ani innych
+zdarzeń.
+
+```toml
+[[czujka]]
+nazwa = "przed-szabatem"
+watek = "bot-0000-przyklad"
+strefa = "Europe/Warsaw"
+wiadomosc = "Przypomnij o zbliżającym się początku szabatu."
+
+[czujka.zrodlo]
+typ = "szabat"
+moment = "poczatek"
+szerokosc = 50.0
+dlugosc = 20.0
+przesuniecie = -30   # 30 minut przed zachodem w piątek
+
+[[czujka]]
+nazwa = "po-szabacie"
+watek = "bot-0000-przyklad"
+strefa = "Europe/Warsaw"
+wiadomosc = "Sprawdź, co czekało do końca szabatu."
+
+[czujka.zrodlo]
+typ = "szabat"
+moment = "koniec"
+szerokosc = 50.0
+dlugosc = 20.0
+przesuniecie = +30   # 30 minut po zachodzie w sobotę
+```
+
+- Pomiń `przesuniecie` lub ustaw `0`, aby obudzić wątek o samym zachodzie.
+  Dozwolone są pełne minuty od −720 do +720. Nie podawaj `co`, `o` ani filtrów.
+- Demon liczy zachód jak w `okno_ciszy`, dla lokalnego piątku lub soboty.
+  Uwzględnia zmianę czasu i przesunięcie przez północ. Brak zachodu w wybranym
+  dniu tygodnia w bieżącym lub następnym roku to błąd czujki. Demon sprawdza,
+  czy termin nadszedł, co kilka sekund.
+- Po dodaniu lub zmianie planu czujka zaczyna od chwili wczytania. Po restarcie
+  pamięta termin. Wybudzenie jest ważne przez **15 minut od terminu**, a jeśli
+  miało przyjść przed zachodem, wygasa najpóźniej o zachodzie. Dotyczy to też
+  postojów, ponawiania dostawy i obu rodzajów ciszy. Przykładowo,
+  `[czujka.cisza]` obejmująca cały szabat wyciszy wybudzenie o piątkowym
+  zachodzie. Zmiana planu unieważnia poprzednią oczekującą dostawę.
+- Zapisz przykład poza katalogiem botów i sprawdź terminy bez wybudzeń.
+  `czujka-botow sprawdz przyklad.toml --bez-t3` pokaże najbliższy termin, a
+  `czujka-botow test przyklad.toml` pokaże pięć kolejnych, wpływ ciszy i
+  przykład wiadomości na pierwszy termin. W pliku z innymi źródłami wybierz tę
+  czujkę przez `test <plik> --czujka przed-szabatem`.
 
 ### Źródło `limity`
 
@@ -671,10 +727,10 @@ okno_ciszy = []                      # ta czujka budzi także w oknach pliku
   (`--no-answer`).
 - `czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]` – ocenia
   ostatnie N elementów (maile z 30 dni, wiadomości z Zulipa, zgłoszenia z
-  Forgejo, pasujące linie pliku) i pokazuje wiadomość, którą dostałby bot.
-  Nikogo nie budzi i nie zmienia stanu. Okna ciszy go nie wstrzymują, ale
-  pokazuje ich stan teraz (czy cisza trwa i do kiedy, kiedy następna); poza
-  oknem uwzględnia też `[czujka.cisza]`.
+  Forgejo, pasujące linie pliku) i pokazuje wiadomość, którą dostałby bot. Dla
+  `szabat` pokazuje N nadchodzących terminów. Nikogo nie budzi i nie zmienia
+  stanu. Okna ciszy go nie wstrzymują, ale pokazuje ich stan teraz (czy cisza
+  trwa i do kiedy, kiedy następna); poza oknem uwzględnia też `[czujka.cisza]`.
 - `czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka
   NAZWA]`
   – granice okien ciszy (`okno_ciszy`) przez 8 dni od podanej daty, bez

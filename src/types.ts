@@ -82,7 +82,17 @@ export interface PollResult {
   expires?: number;
 }
 
+/** Źródło o własnych terminach zamiast `co`/`o`. Kursor to pierwsza
+ * nieprzetworzona chwila (ms), także przy pierwszym wczytaniu w ciszy. */
+export interface EventCalendar {
+  plan: string;
+  zone: string;
+  /** Najbliższe zdarzenie od `from` włącznie. */
+  next(from: number): { at: number; expires: number; item: Item };
+}
+
 export interface Source {
+  readonly calendar?: EventCalendar;
   /** Opis do logu i statusu, bez sekretów, np. `poczta: konto x, folder INBOX`. */
   readonly description: string;
   /**

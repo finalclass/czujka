@@ -49,7 +49,7 @@ const USAGE =
 Polecenia:
   czujka-botow sprawdz <czujki.toml> [--bez-t3]   sprawdza plik, klucze Floty i wątek
   czujka-botow test <czujki.toml> [--ostatnie N] [--czujka NAZWA]
-                                                  ocenia ostatnie elementy; nikogo nie budzi
+                                                  ocenia ostatnie elementy lub pokazuje terminy szabatu, nikogo nie budzi
   czujka-botow test <czujki.toml> --cisza-na RRRR-MM-DD[THH:MM] [--czujka NAZWA]
                                                   granice okien ciszy od tej chwili przez 8 dni
   czujka-botow status                             stan demona, czujek i kolejki wybudzeń
@@ -91,29 +91,47 @@ function absolute(path: string): string {
   return path.startsWith("/") ? path : `${Deno.cwd()}/${path}`;
 }
 
+/** Zdarzenie o określonym terminie może stracić ważność w ciszy. */
+function eventLine(watch: Watch, at: number, expires: number): string {
+  const zone = watch.source.calendar!.zone;
+  const out = wakeFrom(watch, at);
+  const note = out === at
+    ? ""
+    : typeof out === "number" && out < expires
+    ? ` (po ciszy od ${formatLocal(out, zone)})`
+    : " (cisza, brak wybudzenia w terminie ważności)";
+  return `${formatLocal(at, zone)}${note}`;
+}
+
 /** Plan przebiegów i okno ciszy czujki, z informacją, czy trwa cisza. */
 function planLines(watch: Watch, now = Date.now()): string[] {
+  const event = watch.source.calendar?.next(now);
   const lines = [
     `  plan: ${
-      watch.schedule
+      event
+        ? `najbliższy termin ${eventLine(watch, event.at, event.expires)}`
+        : watch.schedule
         ? describeSchedule(watch.schedule)
         : `co ${watch.intervalMs / 1000}s`
     }`,
   ];
   if (watch.quiet) {
+    const later = event
+      ? "potem sprawdzi ważność terminu"
+      : "potem nadrobi jednym wybudzeniem";
     lines.push(`  okno: ${describeQuiet(watch.quiet)}`);
     const quiet = quietState(watch.quiet, now);
     if (quiet?.unknown) {
       lines.push(
         `  W CISZY (${quiet.reason}) do nieznanej chwili (sprawdzi ponownie ${
           formatLocal(quiet.until, watch.quiet.zone)
-        }): nie sprawdza i nie budzi; potem nadrobi jednym wybudzeniem`,
+        }): nie sprawdza i nie budzi; ${later}`,
       );
     } else if (quiet) {
       lines.push(
         `  W CISZY (${quiet.reason}) do ${
           formatLocal(quiet.until, watch.quiet.zone)
-        }: nie sprawdza i nie budzi; potem nadrobi jednym wybudzeniem`,
+        }: nie sprawdza i nie budzi; ${later}`,
       );
     }
   }
@@ -536,6 +554,28 @@ async function test(args: string[]): Promise<number> {
   const pauseAt = opts.get("--cisza-na");
   if (typeof pauseAt === "string") return showPauses(watches, pauseAt);
   for (const watch of watches) {
+    const calendar = watch.source.calendar;
+    if (calendar) {
+      console.log(
+        `== ${watch.id} (najbliższe terminy, bez budzenia i bez zmiany stanu)`,
+      );
+      let event = calendar.next(Date.now());
+      const first = event.item;
+      for (let n = 0; n < count; n++) {
+        if (n) event = calendar.next(event.at + 1);
+        console.log(`  ${eventLine(watch, event.at, event.expires)}`);
+      }
+      console.log("\n-- przykład wiadomości na pierwszy termin:\n");
+      console.log(formatMessage({
+        watchId: watch.id,
+        deliveryId: "test",
+        instruction: watch.instruction,
+        origin: { kind: watch.source.description, parts: [] },
+        matches: [{ item: first, verdicts: [] }],
+        notes: [],
+      }));
+      continue;
+    }
     console.log(
       `== ${watch.id} (ostatnie ${count}, bez budzenia i bez zmiany stanu${
         watch.quiet || watch.pauses ? "; cisza nie wstrzymuje testu" : ""
@@ -644,7 +684,13 @@ async function status(): Promise<number> {
       }`,
     );
     console.log(
-      `  następny: ${ws?.next ? new Date(ws.next).toISOString() : "zaraz"}`,
+      `  następny: ${
+        ws?.next
+          ? new Date(ws.next).toISOString()
+          : watch?.source.calendar
+          ? "jeszcze nie zaplanowano"
+          : "zaraz"
+      }`,
     );
     if (ws?.error) {
       console.log(`  błąd (${ws.failures}× z rzędu): ${ws.error}`);
@@ -654,7 +700,11 @@ async function status(): Promise<number> {
     console.log(
       `Wybudzenie ${d.id} dla ${d.watch} czeka od ${
         new Date(d.created).toISOString()
-      } (prób: ${d.attempts}, następna: ${new Date(d.next).toISOString()})${
+      } (prób: ${d.attempts}, następna: ${new Date(d.next).toISOString()}${
+        d.expires !== undefined
+          ? `, ważne do ${new Date(d.expires).toISOString()}`
+          : ""
+      })${
         d.awaitsAnswer !== undefined
           ? `: wątek od ${
             new Date(d.awaitsAnswer).toISOString()
@@ -667,7 +717,7 @@ async function status(): Promise<number> {
   }
   if (state.deliveries.length) {
     console.log(
-      "Demon ponawia bez końca. Porzucić: zatrzymaj usługę, potem `czujka-botow porzuc <id>`.",
+      "Demon ponawia do końca ważności lub bez końca. Porzucić: zatrzymaj usługę, potem `czujka-botow porzuc <id>`.",
     );
   }
   if (!ids.length && !Object.keys(state.files).length) {

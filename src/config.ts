@@ -37,7 +37,7 @@ export interface Watch {
   schedule?: Schedule;
   /** Okno ciszy: poza nim czujka nie sprawdza i nie budzi. */
   quiet?: Quiet;
-  /** Odcisk planu przebiegów (`co` albo `o` ze strefą); zmiana przelicza termin. */
+  /** Odcisk planu przebiegów (`co`, `o` ze strefą lub kalendarz źródła). */
   plan: string;
   instruction: string;
   source: Source;
@@ -229,9 +229,15 @@ function parseWatch(
     : parsePauses(r.okno_ciszy);
   const built = buildSource(r.zrodlo, {
     ...deps,
+    zone,
     watchId: `${bot}/${r.nazwa}`,
     ...(pauses.length ? { pauses } : {}),
   });
+  if (
+    built.source.calendar && (r.co !== undefined || schedule || filters.length)
+  ) {
+    throw new ConfigError("zrodlo szabat: nie podawaj co, o ani filtrów");
+  }
   const filterList = filters.map((f) => buildFilter(f, deps));
   const usesJev = filters.some((f) =>
     (f as Record<string, unknown>)?.typ === "jev"
@@ -251,7 +257,8 @@ function parseWatch(
     ...(schedule ? { schedule } : {}),
     ...(quiet ? { quiet } : {}),
     ...(pauses.length ? { pauses } : {}),
-    plan: schedule ? `o ${JSON.stringify(schedule)}` : `co ${intervalMs}`,
+    plan: built.source.calendar?.plan ??
+      (schedule ? `o ${JSON.stringify(schedule)}` : `co ${intervalMs}`),
     instruction: instruction.trim(),
     source: built.source,
     filters: filterList,

@@ -416,7 +416,7 @@ export class Daemon {
       const { watches, broken } = parseBot(
         bot,
         text,
-        this.options.deps,
+        { now: this.now, ...this.options.deps },
         `${this.options.botsDir}/${bot}`,
       );
       this.files.set(bot, { stamp, watches, broken });
@@ -545,8 +545,9 @@ export class Daemon {
    * gdy harmonogramu nie da się obliczyć, kolejna próba za kwadrans.
    */
   private nextRun(watch: Watch, now: number): number {
-    if (!watch.schedule) return now + watch.intervalMs;
     try {
+      if (watch.source.calendar) return watch.source.calendar.next(now + 1).at;
+      if (!watch.schedule) return now + watch.intervalMs;
       return nextSlot(watch.schedule, now);
     } catch (error) {
       this.log(
@@ -580,6 +581,21 @@ export class Daemon {
 
   private plan(watch: Watch, now: number): boolean {
     const ws = this.state.watches[watch.id];
+    if (ws?.plan === watch.plan || this.running.has(watch.id)) return false;
+    if (watch.source.calendar) {
+      // Nowy kalendarz zaczyna od chwili wczytania, bez nadrabiania
+      // terminów sprzed dodania lub zmiany planu. Także w ciszy.
+      this.state.watches[watch.id] = {
+        ...ws,
+        cursor: now,
+        next: this.nextRun(watch, now - 1),
+        plan: watch.plan,
+        failures: 0,
+        error: undefined,
+        seriesStart: undefined,
+      };
+      return true;
+    }
     if (!ws) {
       if (!watch.schedule || watch.source.startsNow) return false;
       this.state.watches[watch.id] = {
@@ -590,7 +606,6 @@ export class Daemon {
       };
       return true;
     }
-    if (ws.plan === watch.plan || this.running.has(watch.id)) return false;
     this.state.watches[watch.id] = {
       ...ws,
       next: Math.min(ws.next, this.nextRun(watch, now)),
@@ -915,7 +930,10 @@ export class Daemon {
         ? this.now() + backoff(failures)
         : result.more
         ? this.now() + this.tickMs
-        : this.nextRun(watch, watch.schedule ? started : this.now()),
+        : this.nextRun(
+          watch,
+          watch.schedule || watch.source.calendar ? started : this.now(),
+        ),
       failures,
       plan: watch.plan,
       // Seria trwa (kolejna porcja albo ponowienie po błędzie w jej trakcie).

@@ -415,3 +415,21 @@ export class FakeForgejo {
     return new Response("{}", { status: 404 });
   }
 }
+
+/** Fikcyjne miejsce i wątek, wspólne dla testów kalendarza i CLI. */
+export function sabbathWatch(moment = "poczatek", minutes = 0): string {
+  return `
+[[czujka]]
+nazwa = "${moment}"
+watek = "bot-alfa"
+strefa = "Europe/Warsaw"
+wiadomosc = "Odnotuj ${moment}."
+
+[czujka.zrodlo]
+typ = "szabat"
+moment = "${moment}"
+szerokosc = 50.0
+dlugosc = 20.0
+przesuniecie = ${minutes > 0 ? "+" : ""}${minutes}
+`;
+}

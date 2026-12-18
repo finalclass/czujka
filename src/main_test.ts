@@ -11,7 +11,7 @@ import { pausedAt } from "./okna_ciszy.ts";
 import { quietState } from "./czas.ts";
 import { StateStore } from "./state.ts";
 import { pin, pinnedPaths } from "./pinned.ts";
-import { t3Cli, t3Wrapped } from "./testing/fakes.ts";
+import { sabbathWatch, t3Cli, t3Wrapped } from "./testing/fakes.ts";
 
 const TOML = `
 [[czujka]]
@@ -771,4 +771,51 @@ sciezka = "zadania.md"
       two(active)
     }:00 (UTC) (po oknie i ciszy czujki)`,
   );
+});
+
+Deno.test("szabat: sprawdz, status i podgląd rozpoznają wyciszony termin bez T3, sekretów i zapisów", async () => {
+  const root = await Deno.makeTempDir();
+  const bot = `${root}/boty/alfa`;
+  await Deno.mkdir(bot, { recursive: true });
+  const file = `${bot}/czujki.toml`;
+  const env = {
+    CZUJKA_JEDNOSTKA: `${root}/czujka.service`,
+    CZUJKA_FLOTA_CONFIG_TS: `${root}/brak-config.ts`,
+    CZUJKA_BOTY: `${root}/boty`,
+    CZUJKA_DANE: `${root}/dane`,
+    CZUJKA_T3: `${root}/brak-t3`,
+  };
+  await Deno.mkdir(env.CZUJKA_DANE);
+  await Deno.writeTextFile(
+    file,
+    sabbathWatch("poczatek", -30) + `
+[czujka.cisza]
+dni = "sb"
+` + sabbathWatch("koniec", 30),
+  );
+  const run = (args: string[]) =>
+    captured(() => withEnv(env, () => main(args)));
+  for (const args of [["sprawdz", file, "--bez-t3"], ["status"]]) {
+    const { code, out } = await run(args);
+    assertEquals(code, 0);
+    assertStringIncludes(out, "szabat: początek szabatu");
+    assertStringIncludes(out, "szabat: koniec szabatu");
+    assertStringIncludes(out, "plan: najbliższy termin");
+    assertStringIncludes(out, "cisza, brak wybudzenia w terminie ważności");
+    assert(!out.includes("co 120s"));
+  }
+  const { code, out } = await run([
+    "test",
+    file,
+    "--czujka",
+    "poczatek",
+    "--ostatnie",
+    "2",
+  ]);
+  assertEquals(code, 0);
+  assertEquals(out.match(/brak wybudzenia/g)?.length, 2);
+  assertEquals(out.match(/Dostawa: test/g)?.length, 1);
+  assertStringIncludes(out, "Odnotuj poczatek.");
+  assert(!out.includes("koniec szabatu"));
+  assertEquals(Array.from(Deno.readDirSync(env.CZUJKA_DANE)), []);
 });

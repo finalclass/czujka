@@ -239,7 +239,7 @@ export function localSunset(
     ) return t;
   }
   throw new Error(
-    `Brak zachodu słońca ${isoDate(date)} w miejscu okna ciszy.`,
+    `Brak zachodu słońca ${isoDate(date)} w tym miejscu.`,
   );
 }
 
